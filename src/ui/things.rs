@@ -1383,14 +1383,15 @@ fn still_fallback_pose_note(e: &Ent, info: &crate::scene::ModelInfo) -> Option<&
 }
 
 /// How a model behaves in the game: three choices, each refused when the model or entity cannot do it.
-pub fn model_kind(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: &Ent, m: &str, info: &crate::scene::ModelInfo) {
+/// `rope_name`: the thing's name is used by rope ends only ([`crate::rope::rope_only_name`]).
+pub fn model_kind(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: &Ent, m: &str, info: &crate::scene::ModelInfo, rope_name: bool) {
     let class = e.class().to_ascii_lowercase();
     let now = things::model_kind_now(e);
     let phy = u.thing.phy.get(m).copied();
     theme::section(ui, "Как ведёт себя в игре");
     let native_static = things::can_native_static_ent(e, info);
     let legacy_bad_static = class == "prop_static" && info.ok && !things::can_native_static(info);
-    let conflict = things::still_conflict(e);
+    let conflict = things::still_conflict_for(e, rope_name);
     let no_static = if !info.ok {
         Some("Модель не загрузилась: неподвижный режим недоступен")
     } else {
@@ -1426,7 +1427,7 @@ pub fn model_kind(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: 
         p.galley(egui::pos2(r.left() + 28.0, r.top() + 22.0), g, TEXT_DIM);
         theme::mark(ui.ctx(), format!("card:kind:{i}"), r);
         if resp.clicked() && enabled && !on {
-            if let Ok(plan) = things::model_kind_plan(e, info, phy, i) {
+            if let Ok(plan) = things::model_kind_plan_for(e, rope_name, info, phy, i) {
                 actions.push(Action::Set { ids: None, model: None, skin: None, class: Some(plan.class), kv: plan.kv });
             }
         }
@@ -1439,7 +1440,7 @@ pub fn model_kind(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: 
         };
         ui.colored_label(theme::ERROR, msg);
         if conflict.is_none() && ui.small_button("Сделать неподвижной безопасно").clicked() {
-            if let Ok(plan) = things::model_kind_plan(e, info, phy, 0) {
+            if let Ok(plan) = things::model_kind_plan_for(e, rope_name, info, phy, 0) {
                 actions.push(Action::Set { ids: None, model: None, skin: None, class: Some(plan.class), kv: plan.kv });
             }
         }
@@ -1447,6 +1448,9 @@ pub fn model_kind(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: 
         ui.colored_label(theme::ERROR, w);
     } else if phy == Some(false) {
         ui.label(egui::RichText::new("У модели нет формы для столкновений: сквозь неё можно пройти.").size(12.0).color(WARN));
+    }
+    if rope_name && now != 0 && conflict.is_none() {
+        ui.label(egui::RichText::new("Подвижной её сделала привязка верёвки. Выберите «Неподвижная»: верёвка останется на месте.").size(12.0).color(TEXT_DIM));
     }
     if let Some(note) = still_fallback_pose_note(e, info) {
         ui.label(egui::RichText::new(note).size(12.0).color(WARN));

@@ -523,6 +523,21 @@ fn transform(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64,
     }
 }
 
+fn rope_name_cached(doc: &crate::doc::Doc, id: u64) -> bool {
+    thread_local! {
+        static LAST: std::cell::Cell<Option<(u64, u64, bool)>> = const { std::cell::Cell::new(None) };
+    }
+    let key = (doc.heads_rev(), id);
+    LAST.with(|c| match c.get() {
+        Some((r, i, v)) if (r, i) == key => v,
+        _ => {
+            let v = crate::rope::rope_only_name(doc, id).is_some();
+            c.set(Some((key.0, key.1, v)));
+            v
+        }
+    })
+}
+
 fn single(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor::Editor, id: u64, e: &Ent, mut c: CardCtx) {
     let model = scene::prop_model(e);
     let skin = e.get("skin").and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(0);
@@ -546,7 +561,9 @@ fn single(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor
     let is_model_door = crate::modeldoor::controller_of(&ed.doc, id).is_some();
     if let (Some(m), Some(info), true, false) = (&model, &info, regular_prop, is_model_door) {
         theme::rule(ui);
-        super::things::model_kind(ui, u, actions, e, m, info);
+        // the scan reads the whole map: only for a named model, once per change of the map's entities
+        let rope_name = crate::things::still_conflict(e) == Some(crate::things::StillConflict::Named) && rope_name_cached(&ed.doc, id);
+        super::things::model_kind(ui, u, actions, e, m, info, rope_name);
     }
     if let (Some(m), Some(info), false) = (&model, &info, u.simple) {
         theme::rule(ui);

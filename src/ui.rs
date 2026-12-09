@@ -1536,7 +1536,7 @@ fn set_ghost(world: &mut World, want: Option<&str>) {
                 }
             }
             let g = want.map(|w| {
-                let e = editor::spawn_model(world, w, 0, Transform::IDENTITY, None);
+                let e = editor::spawn_placed_model(world, w, Transform::IDENTITY);
                 world.entity_mut(e).insert((Ghost, Visibility::Hidden));
                 (e, w.to_string())
             });

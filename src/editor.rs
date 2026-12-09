@@ -419,8 +419,12 @@ pub fn kind_of(e: &Ent) -> Kind {
     }
 }
 
+/// The pose the game shows the prop in. vbsp bakes a prop_static from the vertices as stored (the rest pose);
+/// every other prop is an animating entity and stands in frame 0 of its first sequence, which on many models
+/// turns the root bone (a model made in Blender often lies a quarter turn off its rest pose there).
 pub fn pose_of(e: &Ent) -> crate::model::ModelPose {
-    if crate::things::is_still_override(e) {
+    let class = e.class();
+    if crate::things::is_regular_prop_class(class) && !class.eq_ignore_ascii_case("prop_static") {
         crate::model::ModelPose::Seq0
     } else {
         crate::model::ModelPose::Rest
@@ -431,6 +435,18 @@ pub fn pose_of(e: &Ent) -> crate::model::ModelPose {
 /// preview and catalogue thumbnails.
 pub fn spawn_model(world: &mut World, path: &str, skin: usize, tf: Transform, layers: Option<RenderLayers>) -> Entity {
     spawn_model_with(world, path, skin, &[], crate::model::ModelPose::Rest, (tf, Visibility::default()), layers)
+}
+
+/// [`spawn_model`] in the pose the model will stand in once placed with its default class: a model that can
+/// be a prop_static at rest, any other as the animating prop it becomes ([`pose_of`]).
+pub fn spawn_placed_model(world: &mut World, path: &str, tf: Transform) -> Entity {
+    let e = spawn_model(world, path, 0, tf, None);
+    let posed = world.get_resource::<Lib>().and_then(|l| l.models.get(path)).is_some_and(|m| m.info.ok && (!m.info.static_prop || m.info.physics_only));
+    if !posed {
+        return e;
+    }
+    world.entity_mut(e).despawn();
+    spawn_model_with(world, path, 0, &[], crate::model::ModelPose::Seq0, (tf, Visibility::default()), None)
 }
 
 /// [`spawn_model`] with the root's own components given at once, so the root is not moved between
@@ -1801,11 +1817,11 @@ mod tests {
     }
 
     #[test]
-    fn still_override_uses_seq0_mesh_bounds_and_bvh_while_ordinary_and_spawn_model_keep_rest() {
+    fn the_preview_pose_follows_the_class_written() {
         let path = "models/test/posed.mdl";
         let vmf = format!(
             "world\n{{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n}}\n\
-             entity\n{{\n\t\"id\" \"10\"\n\t\"classname\" \"prop_dynamic\"\n\t\"model\" \"{path}\"\n\t\"origin\" \"0 0 0\"\n}}\n\
+             entity\n{{\n\t\"id\" \"10\"\n\t\"classname\" \"prop_static\"\n\t\"model\" \"{path}\"\n\t\"origin\" \"0 0 0\"\n}}\n\
              entity\n{{\n\t\"id\" \"11\"\n\t\"classname\" \"prop_dynamic_override\"\n\t\"model\" \"{path}\"\n\t\"origin\" \"0 0 0\"\n\t\"rh_still\" \"1\"\n}}\n"
         );
         let mut w = live(Doc::from_text("x.vmf".into(), vmf).unwrap());
@@ -1889,15 +1905,30 @@ mod tests {
         assert_eq!(hit_rest.id, Some(10));
         assert_eq!(hit_seq0.id, Some(11));
 
-        // Common spawn_model (thumbnails/ghosts) always stays in Rest pose
+        // thumbnails stay at rest; the placement ghost of a model with no $staticprop stands as it will once placed
         let thumb_root = spawn_model(&mut w, path, 0, Transform::IDENTITY, None);
         assert_eq!(child_mesh_and_mat(&mut w, thumb_root).0, rest_h);
+        let ghost = spawn_placed_model(&mut w, path, Transform::IDENTITY);
+        assert_eq!(child_mesh_and_mat(&mut w, ghost).0, seq0_h);
 
-        // Switching entity 11 out of stationary override invalidates mesh/bounds/BVH back to Rest; undo restores Seq0
+        // a prop_dynamic plays its first sequence in the game just as the stationary override does
         let mut back_dyn = w.resource::<Editor>().doc.get(11).cloned().unwrap();
         back_dyn.set("classname", "prop_dynamic");
         back_dyn.remove(crate::things::STILL_KEY);
         apply(&mut w, "Свойства", vec![(11, Some(back_dyn))]).unwrap();
+        let root11_dyn = w.resource::<Ents>().roots[&11];
+        assert_eq!(child_mesh_and_mat(&mut w, root11_dyn).0, seq0_h);
+        assert_eq!(w.resource::<Ents>().pick[&11].local_min, seq0_min);
+        for class in ["prop_physics", "prop_dynamic_override"] {
+            let mut e = w.resource::<Editor>().doc.get(11).cloned().unwrap();
+            e.set("classname", class);
+            assert_eq!(pose_of(&e), crate::model::ModelPose::Seq0, "{class}");
+        }
+
+        // a prop_static is baked from the stored vertices: rest pose; undo brings the posed one back
+        let mut to_static = w.resource::<Editor>().doc.get(11).cloned().unwrap();
+        to_static.set("classname", "prop_static");
+        apply(&mut w, "Свойства", vec![(11, Some(to_static))]).unwrap();
         let root11_rest = w.resource::<Ents>().roots[&11];
         assert_eq!(child_mesh_and_mat(&mut w, root11_rest).0, rest_h);
         assert_eq!(w.resource::<Ents>().pick[&11].local_min, rest_min);

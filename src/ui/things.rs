@@ -167,7 +167,7 @@ fn kind_matches(k: &Kind, words: &[String]) -> bool {
 
 fn hay_matches(hay: &str, words: &[String]) -> bool {
     let hay = hay.to_lowercase();
-    words.iter().all(|w| crate::gameobj::word_in(&hay, w))
+    words.iter().all(|w| crate::gameobj::word_in(&hay, w) || crate::findwords::text_means(&hay, w))
 }
 
 /// A tile of the catalogue that is not a thing of this tool: it takes the tool that places it.

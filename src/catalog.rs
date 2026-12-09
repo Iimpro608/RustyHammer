@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::assets::Lib;
 use crate::editor::{self, Ents};
+use crate::findwords::{self, Query};
 use crate::owner::{self, Proc};
 use crate::render::WfMaterial;
 use crate::scene::{self, AssetBatch};
@@ -144,6 +145,8 @@ pub struct Catalog {
     pub export_error: Option<String>,
     /// Search words of every model, for (rev, loads, item count).
     words: Mutex<Option<((u64, u64, usize), HashMap<String, Words>)>>,
+    /// The last query read for meaning: tooltips and reports ask for the same one many times.
+    query: Mutex<Option<(String, Arc<Query>)>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -375,6 +378,75 @@ struct Words {
     names: Vec<String>,
     cat: Vec<String>,
     tags: Vec<String>,
+    meaning: findwords::Meaning,
+}
+
+/// The plain search's rank on the meaning search's scale: a word of the name stays first, a tag or category
+/// word comes after what the thing is, a bare substring last.
+fn old_tier(r: u8) -> u8 {
+    match r {
+        0 => 0,
+        1 => 1,
+        2 | 3 => 6,
+        4 => 7,
+        _ => 9,
+    }
+}
+
+impl Words {
+    /// (worst word, sum over words), lower is better. The whole query as the plain search reads it, or every
+    /// word of it by itself (by the plain rules or by meaning), whichever is better.
+    fn score(&self, path: &str, q: &str, query: &Query, d: &findwords::Dict) -> Option<(u8, u16)> {
+        // one word as typed: the whole query is that word, ranked below anyway
+        let single = query.words.len() == 1 && query.words[0].typed == q;
+        let whole = if single { None } else { self.rank(path, q).map(old_tier).map(|t| (t, t as u16)) };
+        let mut per = Some((0u8, 0u16));
+        for w in &query.words {
+            let old = self.plain(path, w);
+            let new = d.tier(&self.meaning, w).map(|t| t.0);
+            match (old.into_iter().chain(new).min(), per.as_mut()) {
+                (Some(t), Some(p)) => {
+                    p.0 = p.0.max(t);
+                    p.1 += t as u16;
+                }
+                _ => {
+                    per = None;
+                    break;
+                }
+            }
+        }
+        if query.words.is_empty() {
+            per = None;
+        }
+        match (whole, per) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// The plain rank of one query word: as typed, and as read in the other layout or from Latin letters.
+    fn plain(&self, path: &str, w: &findwords::QWord) -> Option<u8> {
+        let mut best = self.rank(path, &w.typed);
+        for f in w.forms.iter().filter(|f| **f != w.typed) {
+            best = best.into_iter().chain(self.rank(path, f)).min();
+        }
+        best.map(old_tier)
+    }
+
+    /// «дерево → oak_large.mdl» for each word the model answers by meaning rather than by its shown name.
+    fn why(&self, path: &str, query: &Query, d: &findwords::Dict) -> Vec<String> {
+        let mut out = Vec::new();
+        for w in &query.words {
+            let old = self.plain(path, w);
+            let Some((t, r)) = d.tier(&self.meaning, w) else { continue };
+            if t == 0 || old.is_some_and(|o| o <= t) {
+                continue;
+            }
+            let word = w.read_as.clone().unwrap_or_else(|| w.raw.clone());
+            out.push(format!("{word} → {}", d.reason_text(&self.meaning, r, path)));
+        }
+        out
+    }
 }
 
 impl Words {
@@ -427,6 +499,49 @@ mod word_tests {
         assert!(!word_form("столешница", "стол"));
         assert!(!word_form("тумбочка", "бочка"));
         assert!(!word_form("заборчик", "забор"));
+    }
+
+    fn words(path: &str, noun: &str, tags: &[&str]) -> super::Words {
+        let tags: Vec<String> = tags.iter().map(|t| t.to_string()).collect();
+        let mut w = super::Words { name: format!(" {noun}"), names: super::split_words(noun), ..Default::default() };
+        for t in &tags {
+            w.tags.extend(super::split_words(&crate::tagger::label(t).to_lowercase()));
+        }
+        w.meaning = crate::findwords::dict().meaning(&crate::findwords::Facts { path, title: noun, tags: &tags, ..Default::default() });
+        w
+    }
+
+    fn score(w: &super::Words, path: &str, q: &str) -> Option<(u8, u16)> {
+        let d = crate::findwords::dict();
+        w.score(path, q, &crate::findwords::Query::new(q, d), d)
+    }
+
+    #[test]
+    fn plain_results_stay_and_meaning_ranks_them() {
+        // whatever the plain search found is still there: a bare substring of the path, a tag word
+        let trash = "models/props_trainstation/trashcan_indoor001a.mdl";
+        assert!(score(&words(trash, "", &[]), trash, "ash").is_some());
+        assert!(score(&words(trash, "", &[]), trash, "can_ind").is_some());
+        let table = "models/props_c17/furnituretable001a.mdl";
+        let t = words(table, "стол", &["kind_furniture", "mat_wood"]);
+        assert!(score(&t, table, "дерево").is_some());
+        // a tree before a wooden table for «дерево»; the Russian-named tree first of all
+        let oak = "models/props_foliage/oak_tree01.mdl";
+        let o = words(oak, "дуб", &["kind_tree", "mat_wood"]);
+        let ru = words("models/x/a.mdl", "дерево", &["kind_tree"]);
+        let (s_ru, s_oak, s_table) = (score(&ru, "models/x/a.mdl", "дерево"), score(&o, oak, "дерево"), score(&t, table, "дерево"));
+        assert!(s_ru < s_oak && s_oak < s_table, "{s_ru:?} {s_oak:?} {s_table:?}");
+        // the trash can is far behind real ash trees for «ash»
+        let ash = "models/props_foliage/ah_ash_tree_small001.mdl";
+        assert!(score(&words(ash, "", &[]), ash, "ash") < score(&words(trash, "", &[]), trash, "ash"));
+        // several words: each must match, by any rule
+        assert!(score(&t, table, "стол деревянный").is_some());
+        assert!(score(&t, table, "стол железный").is_none());
+        // «тумбочка» for «бочка» stays, after barrels
+        let tumb = words("models/x/nightstand.mdl", "тумбочка", &[]);
+        let barrel = words("models/x/barrel01.mdl", "", &[]);
+        assert!(score(&tumb, "models/x/nightstand.mdl", "бочка").is_some());
+        assert!(score(&barrel, "models/x/barrel01.mdl", "бочка") < score(&tumb, "models/x/nightstand.mdl", "бочка"));
     }
 
     #[test]
@@ -502,6 +617,7 @@ impl Catalog {
             loads: 0,
             export_error: None,
             words: Mutex::new(None),
+            query: Mutex::new(None),
         };
         if let Ok(t) = std::fs::read_to_string(prefs_file()) {
             if let Ok(p) = serde_json::from_str::<Prefs>(&t) {
@@ -978,15 +1094,58 @@ impl Catalog {
             }
             return found;
         }
+        let d = findwords::dict();
+        let query = self.query_of(&q);
+        let mut idx = self.words_index();
+        let words = &idx.as_mut().unwrap().1;
+        let mut ranked: Vec<((u8, u16), &Item)> = found.drain(..).filter_map(|i| words.get(&i.path).and_then(|w| w.score(&i.path, &q, &query, d)).map(|r| (r, i))).collect();
+        ranked.sort_by_key(|(r, i)| (*r, addon(i)));
+        ranked.into_iter().map(|(_, i)| i).collect()
+    }
+
+    fn query_of(&self, q: &str) -> Arc<Query> {
+        let mut last = self.query.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, v)) = last.as_ref().filter(|(k, _)| k == q) {
+            return v.clone();
+        }
+        let v = Arc::new(Query::new(q, findwords::dict()));
+        *last = Some((q.to_string(), v.clone()));
+        v
+    }
+
+    fn words_index(&self) -> std::sync::MutexGuard<'_, Option<((u64, u64, usize), HashMap<String, Words>)>> {
         let mut idx = self.words.lock().unwrap_or_else(|e| e.into_inner());
         let key = (self.rev, self.loads, self.items.len());
         if idx.as_ref().is_none_or(|(k, _)| *k != key) {
+            let t = Instant::now();
             *idx = Some((key, self.items.iter().map(|i| (i.path.clone(), self.words_of(&i.path))).collect()));
+            crate::wlog!("поиск каталога: слова {} моделей, {:.0} мс", self.items.len(), t.elapsed().as_secs_f64() * 1000.0);
         }
-        let words = &idx.as_ref().unwrap().1;
-        let mut ranked: Vec<(u8, &Item)> = found.drain(..).filter_map(|i| words.get(&i.path).and_then(|w| w.rank(&i.path, &q)).map(|r| (r, i))).collect();
-        ranked.sort_by_key(|(r, i)| (*r, addon(i)));
-        ranked.into_iter().map(|(_, i)| i).collect()
+        idx
+    }
+
+    /// Whether a model answers a query by name or by meaning, for lists other than the catalogue's.
+    pub fn answers(&self, path: &str, q: &str, query: &Query) -> bool {
+        let d = findwords::dict();
+        let idx = self.words_index();
+        match idx.as_ref().and_then(|(_, m)| m.get(path)) {
+            Some(w) => w.score(path, q, query, d).is_some(),
+            None => self.words_of(path).score(path, q, query, d).is_some(),
+        }
+    }
+
+    /// Why a model is in the results of `query` when its shown name does not say it: «найдено по: дерево →
+    /// oak_large.mdl». None when the name or the plain search explains it.
+    pub fn why(&self, path: &str, query: &str) -> Option<String> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return None;
+        }
+        let d = findwords::dict();
+        let query = self.query_of(&q);
+        let idx = self.words_index();
+        let parts = idx.as_ref().and_then(|(_, m)| m.get(path)).map(|w| w.why(path, &query, d)).unwrap_or_default();
+        (!parts.is_empty()).then(|| format!("{} {}", findwords::say("найдено по:", "found by:"), parts.join("; ")))
     }
 
     fn words_of(&self, path: &str) -> Words {
@@ -1001,9 +1160,22 @@ impl Catalog {
         if let Some(i) = self.item(path) {
             w.cat = split_words(&i.cat_label.to_lowercase());
         }
-        for t in self.tags_of(path) {
-            w.tags.extend(split_words(&tagger::label(&t).to_lowercase()));
+        let tags = self.tags_of(path);
+        for t in &tags {
+            w.tags.extend(split_words(&tagger::label(t).to_lowercase()));
         }
+        let item = self.item(path);
+        let auto = self.tags.get(path);
+        let tall = item.map(|i| i.hi[2] - i.lo[2]).filter(|h| *h > 1.0).or_else(|| auto.map(|a| a.tall)).unwrap_or(0.0);
+        w.meaning = findwords::dict().meaning(&findwords::Facts {
+            path,
+            title: &w.name,
+            tags: &tags,
+            cat_label: item.map_or("", |i| i.cat_label.as_str()),
+            pack_title: item.map_or("", |i| i.pack_title.as_str()),
+            look: auto.map_or(&[][..], |a| a.look.as_slice()),
+            tall,
+        });
         w
     }
 

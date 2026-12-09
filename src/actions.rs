@@ -1408,7 +1408,7 @@ fn status(world: &mut World) -> Value {
         }
     }
     if let Some(c) = world.get_resource::<Catalog>() {
-        v["catalog"] = json!({"ready": c.ready(), "models": c.items.len(), "stock_only": c.export_error.is_some(), "stock": c.items.iter().filter(|i| i.pack == crate::stock::PACK).count(), "addons": c.items.iter().filter(|i| i.pack == crate::catalog::ADDON_PACK).count(), "addons_shown": c.items.iter().filter(|i| i.pack == crate::catalog::ADDON_PACK && !i.banned).count(), "sources": c.sources().into_iter().map(|(k, n)| json!([k, n])).collect::<Vec<_>>(), "thumbs_pending": c.pending_thumbs(), "thumbs_rendered": c.rendered, "thumbs_ready": c.thumbs.values().filter(|s| matches!(s, crate::catalog::ThumbState::Ready(_))).count()});
+        v["catalog"] = json!({"ready": c.ready(), "models": c.items.len(), "stock_only": c.export_error.is_some(), "stock": c.items.iter().filter(|i| i.pack == crate::stock::PACK).count(), "addons": c.items.iter().filter(|i| i.pack == crate::catalog::ADDON_PACK).count(), "addons_shown": c.items.iter().filter(|i| i.pack == crate::catalog::ADDON_PACK && !i.banned).count(), "sources": c.sources().into_iter().map(|(k, n)| json!([k, n])).collect::<Vec<_>>(), "thumbs_pending": c.pending_thumbs(), "thumbs_rendered": c.rendered, "tags": match c.tag_state { crate::catalog::TagState::Idle => "idle", crate::catalog::TagState::Running => "running", crate::catalog::TagState::Done(..) => "done" }, "thumbs_ready": c.thumbs.values().filter(|s| matches!(s, crate::catalog::ThumbState::Ready(_))).count()});
     }
     if world.contains_resource::<Editor>() {
         v["layers"] = layers_json(world);
@@ -2963,7 +2963,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                     .map(|i| {
                         json!({"model": i.path, "title": c.display(&i.path), "pack": i.pack_title, "cat": i.cat, "cat_label": i.cat_label, "static": i.static_prop,
                                "class": if i.static_prop {"prop_static"} else {"prop_dynamic"}, "hidden_by_default": i.banned || i.cat == "sky",
-                               "on_map": i.on_map, "favorite": c.favorites.contains(&i.path)})
+                               "on_map": i.on_map, "favorite": c.favorites.contains(&i.path), "why": c.why(&i.path, query.as_deref().unwrap_or(""))})
                     })
                     .collect();
                 let cats: Vec<Value> = c.cats.iter().chain(c.bans.iter()).map(|x| json!({"code": x.code, "label": x.label})).collect();

@@ -14,7 +14,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-const BUILTIN: &str = include_str!("findwords.txt");
+pub const BUILTIN: &str = include_str!("findwords.txt");
 
 /// What a query word means for one concept, best first.
 const DIRECT: u8 = 1;
@@ -297,7 +297,7 @@ const EN_KEYS: &str = "qwertyuiop[]asdfghjkl;'zxcvbnm,.`";
 const RU_KEYS: &str = "йцукенгшщзхъфывапролджэячсмитьбюё";
 
 /// The same keys pressed in the other keyboard layout: «lthtdj» → «дерево», «,jxrf» → «бочка», «екуу» → «tree».
-fn other_layout(w: &str) -> Option<String> {
+pub fn other_layout(w: &str) -> Option<String> {
     let en: Vec<char> = EN_KEYS.chars().collect();
     let ru: Vec<char> = RU_KEYS.chars().collect();
     let to_ru = w.chars().all(|c| en.contains(&c));
@@ -336,7 +336,7 @@ fn translit(w: &str) -> Option<String> {
 }
 
 /// At most one letter wrong, missing, extra or two letters swapped.
-fn one_edit(a: &[char], b: &[char]) -> bool {
+pub fn one_edit(a: &[char], b: &[char]) -> bool {
     let (n, m) = (a.len(), b.len());
     if n.abs_diff(m) > 1 {
         return false;

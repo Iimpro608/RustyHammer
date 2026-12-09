@@ -2408,7 +2408,9 @@ pub fn pointing(ctx: &egui::Context) -> bool {
 }
 
 const LINKS: &str = "wf_lesson_links";
-const ASK: &str = "wf_start_lesson";
+pub const ASK: &str = "wf_start_lesson";
+/// Id, title and what it is about of every lesson, for the command search.
+pub const TITLES: &str = "wf_lesson_titles";
 
 /// The lessons that teach each tool, for its «Справочник» card: (tool id, lesson id, lesson title).
 pub fn links(ctx: &egui::Context) -> Vec<(String, String, String)> {
@@ -2465,6 +2467,11 @@ pub fn system(
     }
     let links: Vec<(String, String, String)> = l.list.iter().flat_map(|x| x.guide.iter().map(move |g| (g.clone(), x.id.clone(), x.title.clone()))).collect();
     ctx.data_mut(|d| d.insert_temp(egui::Id::new(LINKS), links));
+    let titles = egui::Id::new(TITLES);
+    if ctx.data(|d| d.get_temp::<std::sync::Arc<Vec<(String, String, String)>>>(titles)).is_none_or(|t| t.len() != l.list.len()) {
+        let t: Vec<(String, String, String)> = l.list.iter().map(|x| (x.id.clone(), x.title.clone(), x.about.clone())).collect();
+        ctx.data_mut(|d| d.insert_temp(titles, std::sync::Arc::new(t)));
+    }
     if l.picker {
         picker(&ctx, &mut l, &settings, &mut actions);
     }

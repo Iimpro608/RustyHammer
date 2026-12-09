@@ -102,6 +102,35 @@ const PAGE_W: f32 = 520.0;
 /// The name column of the settings rows: their names are longer than the tool panels'.
 const NAME_W: f32 = 180.0;
 
+/// A setting row as the command search lists it.
+pub struct Row {
+    pub sec: &'static str,
+    pub sec_name: &'static str,
+    pub field: &'static str,
+    pub label: &'static str,
+    pub note: &'static str,
+    pub words: &'static str,
+}
+
+/// The sections: code and name.
+pub fn sections() -> impl Iterator<Item = (&'static str, &'static str)> {
+    SECS.iter().map(|s| (s.0, s.1))
+}
+
+/// Every row of the window, in its order.
+pub fn rows() -> impl Iterator<Item = Row> {
+    ITEMS.iter().map(|i| Row { sec: i.sec, sec_name: SECS.iter().find(|s| s.0 == i.sec).map_or("", |s| s.1), field: i.field, label: i.label, note: i.note, words: i.words })
+}
+
+/// The window opens next on this section, without the search left from before.
+pub fn open_at(ctx: &egui::Context, sec: &str) {
+    let i = SECS.iter().position(|s| s.0 == sec).unwrap_or(0);
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::new("settings_sec"), i);
+        d.insert_temp(egui::Id::new("settings_find"), String::new());
+    });
+}
+
 fn find_words(find: &str) -> Vec<String> {
     find.split_whitespace().map(str::to_lowercase).collect()
 }

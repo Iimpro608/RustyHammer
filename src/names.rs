@@ -268,8 +268,47 @@ pub fn key_ru(key: &str) -> Option<&'static str> {
         "start_active" => "Сразу включено",
         "wf_edit" => "Правка владельца",
         "rh_still" => "Неподвижная (режим)",
+        "rh_name" => "Подпись в редакторе",
+        "rh_mech" => "Тип механизма",
+        "rh_hinge_side" => "Сторона петель",
+        "rh_leaf" => "Створка проёма",
+        "rh_set" => "Набор сменных частей",
+        "distance" => "Угол / ход",
+        "speed" => "Скорость",
+        "wait" => "Задержка закрытия",
+        "forceclosed" => "Закрывать силой",
+        "solidbsp" => "Столкновения блока",
         _ => return None,
     })
+}
+
+/// Russian caption (if known) and hover tooltip with the raw VMF key name for key-value tables.
+pub fn key_caption_and_tip(key: &str) -> (Option<String>, String) {
+    let low = key.to_ascii_lowercase();
+    if let Some(slot) = crate::slots::index_of(&low) {
+        return (
+            Some(format!("Материал модели {}", slot + 1)),
+            format!("{key} — замена материала модели (слот {slot}: исходный>новый)"),
+        );
+    }
+    match low.as_str() {
+        "classname" => (
+            Some("Класс".into()),
+            format!("{key} — игровой класс объекта. Меняется через настройки карточки"),
+        ),
+        "model" => (
+            Some("Модель".into()),
+            format!("{key} — путь к файлу модели (.mdl)"),
+        ),
+        "ropematerial" => (
+            Some("Материал верёвки".into()),
+            format!("{key} — путь к материалу верёвки"),
+        ),
+        _ => match key_ru(key) {
+            Some(ru) => (Some(ru.to_string()), format!("{key} — {ru}")),
+            None => (None, format!("Ключ VMF: {key}")),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -290,5 +329,24 @@ mod plural_tests {
         assert_eq!(super::num(123.40000152, 0), "123");
         assert_eq!(super::num(1.5049999, 2), "1,5");
         assert_eq!(super::num(-0.001, 2), "0");
+    }
+
+    #[test]
+    fn key_captions_cover_model_and_material_swaps() {
+        let (cap, tip) = super::key_caption_and_tip("model");
+        assert_eq!(cap.as_deref(), Some("Модель"));
+        assert!(tip.contains("model"));
+
+        let (cap, tip) = super::key_caption_and_tip("rh_mat1");
+        assert_eq!(cap.as_deref(), Some("Материал модели 2"));
+        assert!(tip.contains("rh_mat1"));
+
+        let (cap, tip) = super::key_caption_and_tip("rh_mat2");
+        assert_eq!(cap.as_deref(), Some("Материал модели 3"));
+        assert!(tip.contains("rh_mat2"));
+
+        let (cap, tip) = super::key_caption_and_tip("classname");
+        assert_eq!(cap.as_deref(), Some("Класс"));
+        assert!(tip.contains("classname"));
     }
 }

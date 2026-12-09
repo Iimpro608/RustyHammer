@@ -854,6 +854,12 @@ pub(crate) fn apply_hand_edit(world: &mut World, label: &str, solids: Vec<SolidC
 
 /// [`apply_hand_edit`] with entity changes in the same step.
 pub(crate) fn apply_hand_edit_ents(world: &mut World, label: &str, solids: Vec<SolidChange>, ids: &[u64], ents: Vec<(u64, Option<Ent>)>) -> Result<(Vec<u64>, usize), String> {
+    {
+        let ed = world.resource::<Editor>();
+        if solids.iter().any(|(sid, _, o)| crate::modeldoor::is_controller_solid(&ed.doc, *sid, o)) {
+            return Err(crate::modeldoor::HAND_EDIT_REFUSAL.into());
+        }
+    }
     let (solids, mut leaves, renames, parts) = release_parts(world, solids);
     leaves.extend(ents);
     let mechs = crate::mech::owners_moving(world, &solids.iter().filter(|s| s.1.is_some()).map(|s| s.0).collect());
@@ -2584,6 +2590,21 @@ fn carried(world: &World, since: u64) -> Carried {
         hosts.push((a, c, cs));
         out.solids.extend(ids);
     }
+    // a converted model door carries both halves together when taken along with a building
+    for mid in out.points.clone() {
+        if let Some(sid) = crate::modeldoor::solid_of_model(&ed.doc, mid) {
+            if !skip.contains(&sid) && !out.solids.contains(&sid) {
+                out.solids.push(sid);
+            }
+        }
+    }
+    for sid in out.solids.clone() {
+        if let Some(mid) = crate::modeldoor::model_of_solid(&ed.doc, sid) {
+            if !hidden.contains(&mid) && !out.points.contains(&mid) {
+                out.points.push(mid);
+            }
+        }
+    }
     out
 }
 
@@ -2636,11 +2657,20 @@ fn with_pairs(world: &World, ids: impl IntoIterator<Item = u64>) -> Vec<u64> {
 /// point entities, deduplicated and restricted to live point entities.
 fn selected_and_carried(world: &World) -> Vec<u64> {
     let doc = &world.resource::<Editor>().doc;
-    let mut out: Vec<u64> = world.resource::<BrushSel>().carried.iter().copied().filter(|id| doc.is_point(*id)).collect();
+    let bs = world.resource::<BrushSel>();
+    let mut out: Vec<u64> = bs.carried.iter().copied().filter(|id| doc.is_point(*id)).collect();
     if let Some(sel) = world.get_resource::<Selection>() {
         for id in &sel.ids {
             if doc.is_point(*id) && !out.contains(id) {
                 out.push(*id);
+            }
+        }
+    }
+    // a model-door controller brush always carries its paired visual model, even when selected alone
+    for sid in bs.ids.iter().chain(&bs.carried_solids) {
+        if let Some(mid) = crate::modeldoor::model_of_solid(doc, *sid) {
+            if !out.contains(&mid) {
+                out.push(mid);
             }
         }
     }
@@ -2703,6 +2733,13 @@ fn delete_plan(world: &mut World, things: bool) -> DeletePlan {
     };
     {
         let ed = world.resource::<Editor>();
+        for (sid, _, _) in &solids {
+            if let Some(mid) = crate::modeldoor::model_of_solid(&ed.doc, *sid) {
+                if !carried.contains(&mid) {
+                    carried.push(mid);
+                }
+            }
+        }
         let hidden = &world.resource::<crate::editor::ViewState>().hidden;
         let gone: HashSet<u64> = solids.iter().filter_map(|(id, _, _)| ed.doc.solid(*id)).flat_map(crate::carry::side_ids).collect();
         for (id, e) in ed.doc.points() {
@@ -2851,7 +2888,7 @@ pub(crate) fn commit_moves(world: &mut World, label: &str, moves: Vec<(Vec<u64>,
     if moves.iter().all(|g| g.0.is_empty()) {
         return Err("no brushes selected".into());
     }
-    let carried = if carry_all { selected_and_carried(world) } else { world.resource::<BrushSel>().carried.clone() };
+    let mut carried = if carry_all { selected_and_carried(world) } else { world.resource::<BrushSel>().carried.clone() };
     let mut moves = moves;
     // a built wall or room taken whole takes the plinth it stands on
     {
@@ -2891,7 +2928,7 @@ pub(crate) fn commit_moves(world: &mut World, label: &str, moves: Vec<(Vec<u64>,
             }
         }
     }
-    let carrier: Vec<Option<usize>> = if carry_all && moves.len() == 1 {
+    let mut carrier: Vec<Option<usize>> = if carry_all && moves.len() == 1 {
         vec![Some(0); carried.len()]
     } else {
         let b = world.resource::<Brushes>();
@@ -2912,6 +2949,21 @@ pub(crate) fn commit_moves(world: &mut World, label: &str, moves: Vec<(Vec<u64>,
             })
             .collect()
     };
+    {
+        let doc = &world.resource::<Editor>().doc;
+        for (g, (ids, _)) in moves.iter().enumerate() {
+            for sid in ids {
+                if let Some(mid) = crate::modeldoor::model_of_solid(doc, *sid) {
+                    if let Some(pos) = carried.iter().position(|id| *id == mid) {
+                        carrier[pos] = Some(g);
+                    } else {
+                        carried.push(mid);
+                        carrier.push(Some(g));
+                    }
+                }
+            }
+        }
+    }
     let (mut solids, mut ents, mut remap, mut mechs, mut released) = (Vec::new(), Vec::new(), HashMap::new(), Vec::new(), 0);
     for (g, (ids, m)) in moves.iter().enumerate() {
         let mine: Vec<u64> = carried.iter().zip(&carrier).filter(|(_, c)| **c == Some(g)).map(|(id, _)| *id).collect();
@@ -2923,7 +2975,10 @@ pub(crate) fn commit_moves(world: &mut World, label: &str, moves: Vec<(Vec<u64>,
         // must never reach the file
         if brushedit::free_turn(m) {
             let ed = world.resource::<Editor>();
-            for (id, t, _) in &s {
+            for (id, t, o) in &s {
+                if crate::modeldoor::is_controller_solid(&ed.doc, *id, o) {
+                    continue;
+                }
                 if let (Some(new), Some(old)) = (t.as_deref(), ed.doc.solid(*id)) {
                     if brushedit::face_count(new) < brushedit::face_count(old) {
                         return Err("Так не повернуть: у блока пропала бы грань — он слишком тонкий для такого угла. Поверните на угол, кратный 90°, или сделайте блок толще".into());
@@ -3172,7 +3227,16 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 let expanded = if r.exact {
                     ids
                 } else {
-                    world.get_resource::<crate::tools::Groups>().map_or_else(|| ids.clone(), |g| g.expand(&ids))
+                    let mut v = world.get_resource::<crate::tools::Groups>().map_or_else(|| ids.clone(), |g| g.expand(&ids));
+                    let doc = &world.resource::<Editor>().doc;
+                    for id in v.clone() {
+                        if let Some(mid) = crate::modeldoor::model_of_solid(doc, id) {
+                            if !v.contains(&mid) {
+                                v.push(mid);
+                            }
+                        }
+                    }
+                    v
                 };
                 let (pts, sols) = crate::tools::split_members(&world.resource::<Editor>().doc, &expanded);
                 if r.remove {
@@ -3245,7 +3309,16 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let expanded = if r.exact {
                 base_ids
             } else {
-                world.get_resource::<crate::tools::Groups>().map_or_else(|| base_ids.clone(), |g| g.expand(&base_ids))
+                let mut v = world.get_resource::<crate::tools::Groups>().map_or_else(|| base_ids.clone(), |g| g.expand(&base_ids));
+                let doc = &world.resource::<Editor>().doc;
+                for id in v.clone() {
+                    if let Some(mid) = crate::modeldoor::model_of_solid(doc, id) {
+                        if !v.contains(&mid) {
+                            v.push(mid);
+                        }
+                    }
+                }
+                v
             };
             let (pts, sols) = crate::tools::split_members(&world.resource::<Editor>().doc, &expanded);
             if r.remove {
@@ -4733,7 +4806,9 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                                         // the copy is a thing of its own: its keys stand where it does, under a name
                                         // of its own; what it does stays (a second button for the same door)
                                         let mut h = crate::doc::Head { kv, conn };
-                                        tilted |= crate::mech::carry_keys(&mut h, &m);
+                                        if !crate::modeldoor::is_controller(&h) {
+                                            tilted |= crate::mech::carry_keys(&mut h, &m);
+                                        }
                                         rename(&mut names, &mut h);
                                         linked |= !h.conn.is_empty();
                                         SolidOwner::New { id, kv: h.kv, conn: h.conn }
@@ -4899,8 +4974,9 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 let own: HashSet<u64> = ids.iter().copied().chain(plinths_of_sel(world)).collect();
                 let sel_ents: HashSet<u64> = world.get_resource::<Selection>().map(|s| s.ids.iter().copied().collect()).unwrap_or_default();
                 let ed = world.resource::<Editor>();
+                let door_models: HashSet<u64> = ids.iter().filter_map(|sid| crate::modeldoor::model_of_solid(&ed.doc, *sid)).collect();
                 // only what is removed counts: a built wall written again round a deleted part stays
-                let extra = |p: &DeletePlan| p.1.iter().filter(|e| e.1.is_none() && !sel_ents.contains(&e.0) && !owners.iter().any(|o| o.0 == e.0)).count() + things_of(ed, &p.0.iter().filter(|s| s.1.is_none() && !own.contains(&s.0)).map(|s| s.0).collect::<Vec<_>>());
+                let extra = |p: &DeletePlan| p.1.iter().filter(|e| e.1.is_none() && !sel_ents.contains(&e.0) && !door_models.contains(&e.0) && !owners.iter().any(|o| o.0 == e.0)).count() + things_of(ed, &p.0.iter().filter(|s| s.1.is_none() && !own.contains(&s.0)).map(|s| s.0).collect::<Vec<_>>());
                 let (a, o) = (extra(&all), extra(&only));
                 if a > 0 || o > 0 {
                     world.resource_mut::<BrushSel>().ask_delete = Some((ids.len(), a, o));

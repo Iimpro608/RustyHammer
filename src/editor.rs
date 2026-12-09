@@ -572,6 +572,9 @@ pub fn relayer(world: &mut World) {
 
 /// Brings the visual of one entity in line with the document.
 pub fn sync(world: &mut World, id: u64) {
+    if !world.contains_resource::<Ents>() {
+        return;
+    }
     let want = {
         let ed = world.resource::<Editor>();
         if ed.doc.is_point(id) { ed.doc.get(id).cloned() } else { None }
@@ -593,6 +596,9 @@ pub fn sync(world: &mut World, id: u64) {
         }
         (have, Some(e)) => {
             let kind = kind_of(&e);
+            if matches!(kind, Kind::Model { .. }) && !world.contains_resource::<Lib>() {
+                return;
+            }
             let pose = pose_of(&e);
             if let Some(root) = have {
                 let same = world.get::<Kind>(root).map(|k| *k == kind).unwrap_or(false)
@@ -668,95 +674,7 @@ pub fn apply_stroke(world: &mut World, label: &str, states: Vec<(u64, Option<Ent
 
 /// [`apply_stroke`] with keyvalues and outputs of brush entities in the same step: (id, before, after).
 pub fn apply_full(world: &mut World, label: &str, states: Vec<(u64, Option<Ent>)>, heads: Vec<(u64, crate::doc::Head, crate::doc::Head)>, stroke: Option<u64>) -> Result<Vec<u64>, String> {
-    if states.is_empty() && heads.is_empty() {
-        return Ok(Vec::new());
-    }
-    crate::collab::client::allow_edit(world)?;
-    let mut changes = Vec::new();
-    let mut brushes = Vec::new();
-    let mut states = states;
-    let wait = crate::collab::client::waiting_for_ids(world);
-    {
-        let mut ed = world.resource_mut::<Editor>();
-        crate::ladder::follow(&mut ed.doc, &mut states);
-        if wait { check_existing(&ed.doc, &states, &[])?; }
-        for (id, after) in states {
-            let before = ed.doc.get(id).cloned();
-            if before.is_some() && after.is_none() && !ed.doc.is_point(id) {
-                return Err(format!("{id}: a brush entity goes away with its brushes"));
-            }
-            if before == after {
-                continue;
-            }
-            changes.push(Change { id, before, after });
-        }
-        for (i, (id, _, h)) in heads.iter().enumerate() {
-            match ed.doc.set_head(*id, h) {
-                Ok(s) => brushes.extend(s),
-                Err(e) => {
-                    for (id, before, _) in heads[..i].iter().rev() {
-                        let _ = ed.doc.set_head(*id, before);
-                    }
-                    return Err(e);
-                }
-            }
-        }
-        for (k, c) in changes.iter().enumerate() {
-            if let Err(e) = ed.doc.put(c.id, c.after.clone()) {
-                for c in changes[..k].iter().rev() {
-                    let _ = ed.doc.put(c.id, c.before.clone());
-                }
-                for (id, before, _) in heads.iter().rev() {
-                    let _ = ed.doc.set_head(*id, before);
-                }
-                return Err(e);
-            }
-        }
-        if !changes.is_empty() || !heads.is_empty() {
-            ed.revision += 1;
-        }
-        for c in &changes {
-            ed.retouch(c.id, &c.before);
-        }
-        // the step keeps what the document holds now (its id key, what retouch added): shared editing goes
-        // back over a step only while the things are as it left them, compared with this
-        for c in changes.iter_mut() {
-            c.after = ed.doc.get(c.id).cloned();
-        }
-    }
-    if !brushes.is_empty() {
-        crate::brushes::changed(world, &brushes);
-    }
-    let ids: Vec<u64> = changes.iter().map(|c| c.id).collect();
-    for id in &ids {
-        sync(world, *id);
-    }
-    {
-        let mut sel = world.resource_mut::<Selection>();
-        for c in &changes {
-            if c.after.is_none() {
-                sel.ids.remove(&c.id);
-            }
-        }
-    }
-    if !changes.is_empty() || !heads.is_empty() {
-        let mut h = world.resource_mut::<History>();
-        h.redo.clear();
-        h.branch += 1;
-        match h.undo.last_mut() {
-            Some(g) if stroke.is_some() && g.stroke == stroke && g.label == label => {
-                g.changes.extend(changes);
-                for (id, before, after) in heads {
-                    match g.heads.iter_mut().find(|c| c.0 == id) {
-                        Some(c) => c.2 = after,
-                        None => g.heads.push((id, before, after)),
-                    }
-                }
-            }
-            _ => h.undo.push(Group { label: label.to_string(), changes, stroke, heads, ..Default::default() }),
-        }
-    }
-    Ok(ids)
+    apply_mixed_inner(world, label, states, Vec::new(), heads, stroke, Vec::new(), None).map(|(_, _, ids)| ids)
 }
 
 /// Keyvalues of brush entities changed as part of the last undo step (their brushes moved in it).
@@ -846,7 +764,7 @@ pub fn join_states(world: &mut World, states: Vec<(u64, Option<Ent>)>) -> Result
 
 /// Point entities and brushes changed as one undo step: (id, new state) for each.
 pub fn apply_mixed(world: &mut World, label: &str, ents: Vec<(u64, Option<Ent>)>, solids: Vec<(u64, Option<String>, crate::doc::SolidOwner)>) -> Result<(), String> {
-    apply_mixed_inner(world, label, ents, solids, None, Vec::new(), None).map(|_| ())
+    apply_mixed_inner(world, label, ents, solids, Vec::new(), None, Vec::new(), None).map(|_| ())
 }
 
 /// Like [`apply_mixed`], marking the undo step as a strict structural ground-size transaction.
@@ -858,7 +776,7 @@ pub fn apply_mixed_strict(
     solids: Vec<(u64, Option<String>, crate::doc::SolidOwner)>,
 ) -> Result<Option<u64>, String> {
     let sid = STRICT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let (_, changed) = apply_mixed_inner(world, label, ents, solids, None, Vec::new(), Some(sid))?;
+    let (_, changed, _) = apply_mixed_inner(world, label, ents, solids, Vec::new(), None, Vec::new(), Some(sid))?;
     Ok(changed.then_some(sid))
 }
 
@@ -871,7 +789,7 @@ pub fn apply_mixed_groups(
     solids: Vec<(u64, Option<String>, crate::doc::SolidOwner)>,
     groups: Vec<Vec<u64>>,
 ) -> Result<usize, String> {
-    apply_mixed_inner(world, label, ents, solids, None, groups, None).map(|(n, _)| n)
+    apply_mixed_inner(world, label, ents, solids, Vec::new(), None, groups, None).map(|(n, _, _)| n)
 }
 
 fn check_existing(doc: &Doc, ents: &[(u64, Option<Ent>)], solids: &[(u64, Option<String>, crate::doc::SolidOwner)]) -> Result<(), String> {
@@ -898,7 +816,7 @@ pub fn apply_mixed_stroke(
     solids: Vec<(u64, Option<String>, crate::doc::SolidOwner)>,
     stroke: Option<u64>,
 ) -> Result<(), String> {
-    apply_mixed_inner(world, label, ents, solids, stroke, Vec::new(), None).map(|_| ())
+    apply_mixed_inner(world, label, ents, solids, Vec::new(), stroke, Vec::new(), None).map(|_| ())
 }
 
 fn apply_mixed_inner(
@@ -906,28 +824,32 @@ fn apply_mixed_inner(
     label: &str,
     ents: Vec<(u64, Option<Ent>)>,
     solids: Vec<(u64, Option<String>, crate::doc::SolidOwner)>,
+    heads: Vec<(u64, crate::doc::Head, crate::doc::Head)>,
     stroke: Option<u64>,
     groups: Vec<Vec<u64>>,
     strict_id: Option<u64>,
-) -> Result<(usize, bool), String> {
-    if ents.is_empty() && solids.is_empty() {
-        return Ok((0, false));
+) -> Result<(usize, bool, Vec<u64>), String> {
+    if ents.is_empty() && solids.is_empty() && heads.is_empty() {
+        return Ok((0, false, Vec::new()));
     }
     crate::collab::client::allow_edit(world)?;
     let mut changes = Vec::new();
     let mut sch = Vec::new();
+    let mut head_changes: Vec<(u64, crate::doc::Head, crate::doc::Head)> = Vec::new();
+    let mut head_brushes: Vec<u64> = Vec::new();
     let mut shells: Vec<Shell> = Vec::new();
     let mut ents = ents;
+    let mut solids = solids;
+    let mut heads = heads;
+    let mut groups = groups;
     let wait = crate::collab::client::waiting_for_ids(world);
+    let door_infos = crate::modeldoor::preload_infos(world, &ents, &solids, &heads);
     let mut added_groups: Vec<Vec<u64>> = Vec::new();
-    let mut group_res = if !groups.is_empty() {
-        Some(world.remove_resource::<crate::tools::Groups>().unwrap_or_default())
-    } else {
-        None
-    };
+    let mut group_res = world.remove_resource::<crate::tools::Groups>();
     let apply_res: Result<(), String> = (|| {
         let mut ed = world.resource_mut::<Editor>();
         crate::ladder::follow(&mut ed.doc, &mut ents);
+        crate::modeldoor::follow(&mut ed.doc, &door_infos, &mut ents, &mut solids, &mut heads, &mut groups)?;
         if wait { check_existing(&ed.doc, &ents, &solids)?; }
         for (id, after) in ents {
             let before = ed.doc.get(id).cloned();
@@ -953,6 +875,11 @@ fn apply_mixed_inner(
                 sch.push(SolidChange { id, before, after, owner });
             }
         }
+        for (id, before, after) in heads {
+            if before != after {
+                head_changes.push((id, before, after));
+            }
+        }
         // all of it or none: what went in is taken back when a later part fails
         let mut put = 0;
         let mut res = changes.iter().try_for_each(|c| {
@@ -974,20 +901,32 @@ fn apply_mixed_inner(
                 Ok(())
             });
         }
-        let mut before_groups = None;
+        // after the brushes: a new brush entity lives in its brushes
+        let mut heads_done = 0;
         if res.is_ok() {
-            if let Some(gr) = group_res.as_mut() {
-                before_groups = Some((gr.list.clone(), gr.of.clone()));
-                added_groups = gr.add_groups(&ed.doc, &groups);
-                if !added_groups.is_empty() {
-                    res = crate::tools::persist_groups(gr, &mut ed.doc);
-                }
+            res = head_changes.iter().try_for_each(|(id, _, h)| {
+                let s = ed.doc.set_head(*id, h)?;
+                head_brushes.extend(s);
+                heads_done += 1;
+                Ok(())
+            });
+        }
+        let mut before_groups = None;
+        if res.is_ok() && !groups.is_empty() {
+            let gr = group_res.get_or_insert_with(Default::default);
+            before_groups = Some((gr.list.clone(), gr.of.clone()));
+            added_groups = gr.add_groups(&ed.doc, &groups);
+            if !added_groups.is_empty() {
+                res = crate::tools::persist_groups(gr, &mut ed.doc);
             }
         }
         if let Err(e) = res {
             if let (Some(gr), Some((list, of))) = (group_res.as_mut(), before_groups) {
                 gr.list = list;
                 gr.of = of;
+            }
+            for (id, before, _) in head_changes[..heads_done].iter().rev() {
+                let _ = ed.doc.set_head(*id, before);
             }
             for c in done.into_iter().rev() {
                 let _ = ed.doc.put_solid(c.id, c.before.clone());
@@ -1004,7 +943,7 @@ fn apply_mixed_inner(
             ed.doc.prune_unchanged_net();
             return Err(e);
         }
-        if !changes.is_empty() || !sch.is_empty() || !added_groups.is_empty() {
+        if !changes.is_empty() || !sch.is_empty() || !head_changes.is_empty() || !added_groups.is_empty() {
             ed.revision += 1;
         }
         for c in &changes {
@@ -1019,24 +958,36 @@ fn apply_mixed_inner(
         world.insert_resource(gr);
     }
     apply_res?;
-    for c in &changes {
-        sync(world, c.id);
+    let ids: Vec<u64> = changes.iter().map(|c| c.id).collect();
+    for id in &ids {
+        sync(world, *id);
     }
-    let sids: Vec<u64> = sch.iter().map(|c| c.id).collect();
-    {
+    let mut sids: Vec<u64> = sch.iter().map(|c| c.id).collect();
+    for id in head_brushes {
+        if !sids.contains(&id) {
+            sids.push(id);
+        }
+    }
+    if !sids.is_empty() {
         let _s = info_span!("brushes_changed", n = sids.len()).entered();
         crate::brushes::changed(world, &sids);
     }
-    {
-        let mut sel = world.resource_mut::<Selection>();
+    if let Some(mut sel) = world.get_resource_mut::<Selection>() {
         for c in &changes {
             if c.after.is_none() {
                 sel.ids.remove(&c.id);
             }
         }
     }
+    if let Some(mut bs) = world.get_resource_mut::<crate::brushes::BrushSel>() {
+        for c in &sch {
+            if c.after.is_none() {
+                bs.ids.remove(&c.id);
+            }
+        }
+    }
     let group_count = added_groups.len();
-    let changed = !changes.is_empty() || !sch.is_empty() || !added_groups.is_empty();
+    let changed = !changes.is_empty() || !sch.is_empty() || !head_changes.is_empty() || !added_groups.is_empty();
     if changed {
         let mut h = world.resource_mut::<History>();
         h.redo.clear();
@@ -1060,11 +1011,18 @@ fn apply_mixed_inner(
                         }
                     }
                 }
+                for (id, before, after) in head_changes {
+                    match g.heads.iter_mut().find(|c| c.0 == id) {
+                        Some(c) => c.2 = after,
+                        None => g.heads.push((id, before, after)),
+                    }
+                }
             }
             _ => h.undo.push(Group {
                 label: label.to_string(),
                 changes,
                 solids: sch,
+                heads: head_changes,
                 stroke,
                 shells,
                 groups: added_groups,
@@ -1074,7 +1032,7 @@ fn apply_mixed_inner(
             }),
         }
     }
-    Ok((group_count, changed))
+    Ok((group_count, changed, ids))
 }
 
 /// A world keyvalue (the sky) changed as one undo step.
@@ -1341,12 +1299,19 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
             sync(world, c.id);
         }
     }
-    {
-        let mut sel = world.resource_mut::<Selection>();
+    if let Some(mut sel) = world.get_resource_mut::<Selection>() {
         for c in &g.changes {
             let exists = if redo { c.after.is_some() } else { c.before.is_some() };
             if !exists {
                 sel.ids.remove(&c.id);
+            }
+        }
+    }
+    if let Some(mut bs) = world.get_resource_mut::<crate::brushes::BrushSel>() {
+        for c in &g.solids {
+            let exists = if redo { c.after.is_some() } else { c.before.is_some() };
+            if !exists {
+                bs.ids.remove(&c.id);
             }
         }
     }
@@ -1363,11 +1328,14 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
             }
         }
         if !ents.is_empty() || !solids.is_empty() {
-            world.resource_mut::<Selection>().ids = ents;
-            let mut bs = world.resource_mut::<crate::brushes::BrushSel>();
-            bs.ids = solids;
-            bs.seed = None;
-            bs.reach = None;
+            if let Some(mut sel) = world.get_resource_mut::<Selection>() {
+                sel.ids = ents;
+            }
+            if let Some(mut bs) = world.get_resource_mut::<crate::brushes::BrushSel>() {
+                bs.ids = solids;
+                bs.seed = None;
+                bs.reach = None;
+            }
         }
     }
     if g.strict_ground_size && world.contains_resource::<crate::groundsel::GroundSel>() && world.contains_resource::<crate::terrain::Terrain>() {

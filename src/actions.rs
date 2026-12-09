@@ -2052,7 +2052,20 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             if !remove && !toggle {
                 crate::modes::follow(world, &ed_ok, &[]);
             }
-            let expanded = if exact { ed_ok } else { group_note(world, ed_ok, remove) };
+            let expanded = if exact {
+                ed_ok
+            } else {
+                let mut v = group_note(world, ed_ok, remove);
+                let doc = &world.resource::<Editor>().doc;
+                for id in v.clone() {
+                    if let Some(sid) = crate::modeldoor::solid_of_model(doc, id) {
+                        if !v.contains(&sid) {
+                            v.push(sid);
+                        }
+                    }
+                }
+                v
+            };
             let (pts, sols) = tools::split_members(&world.resource::<Editor>().doc, &expanded);
             let has_brushes = world.contains_resource::<crate::brushes::Brushes>();
             if clear {
@@ -2225,6 +2238,14 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                         if c != "prop_static" {
                             e.set("classname", c);
                             editor::fix_scale_key(&mut e);
+                        }
+                    } else if crate::modeldoor::controller_of(&world.resource::<Editor>().doc, *id).is_some() {
+                        if let Some(info) = editor::model_info(world, &m) {
+                            let want = crate::modeldoor::visual_prop_class(&info);
+                            if !e.class().eq_ignore_ascii_case(want) {
+                                e.set("classname", want.to_string());
+                                editor::fix_scale_key(&mut e);
+                            }
                         }
                     } else if crate::things::is_still_override(&e) {
                         if let Some(info) = editor::model_info(world, &m) {
@@ -2449,6 +2470,19 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 ids.iter().any(|id| !crate::mechcount::counts_for(&ix, *id).is_empty())
             };
             let mut r = edited(world, "Копия", states)?;
+            let pair_solids: Vec<u64> = {
+                let doc = &world.resource::<Editor>().doc;
+                new_ids.iter().filter_map(|id| crate::modeldoor::solid_of_model(doc, *id)).collect()
+            };
+            if !pair_solids.is_empty() {
+                if world.contains_resource::<crate::brushes::Brushes>() {
+                    crate::brushes::select(world, pair_solids, false, None, None);
+                } else if let Some(mut bs) = world.get_resource_mut::<crate::brushes::BrushSel>() {
+                    bs.ids = pair_solids.into_iter().collect();
+                    bs.seed = None;
+                    bs.reach = None;
+                }
+            }
             world.resource_mut::<Selection>().ids = new_ids.iter().copied().collect();
             crate::repeat::copied_things(ids.clone(), new_ids);
             if counted && r.is_object() {

@@ -133,7 +133,7 @@ fn stand_in() -> Option<PathBuf> {
     std::env::var_os("WF_CLIPBOARD_TEXT_FILE").map(PathBuf::from)
 }
 
-fn put_system(text: &str) -> Result<(), String> {
+pub(crate) fn put_system(text: &str) -> Result<(), String> {
     if let Some(f) = stand_in() {
         return std::fs::write(&f, text).map_err(|e| format!("{}: {e}", f.display()));
     }
@@ -237,13 +237,14 @@ pub fn copy(world: &mut World, ids: Option<Vec<u64>>, brushes: Option<Vec<u64>>)
         Some(v) => v.clone(),
         None => world.resource::<crate::editor::Selection>().ids.iter().copied().collect(),
     };
-    let (ids, brushes) = match (ids, brushes) {
+    let (mut ids, mut brushes) = match (ids, brushes) {
         (None, None) => chosen(world),
         (i, b) => {
             let doc = &world.resource::<Editor>().doc;
             (i.unwrap_or_default().into_iter().filter(|id| doc.is_point(*id)).collect(), b.unwrap_or_default().into_iter().filter(|id| doc.solid(*id).is_some()).collect())
         }
     };
+    crate::modeldoor::expand_pair_members(&world.resource::<Editor>().doc, &mut ids, &mut brushes);
     let groups: Vec<Vec<u64>> = world.resource::<crate::tools::Groups>().list.values().cloned().collect();
     // what is cut is what went into the piece: a decal that could not be copied stays on the map
     let (mut piece, left, ids) = piece_of(&world.resource::<Editor>().doc, &ids, &brushes, &groups)?;

@@ -111,6 +111,7 @@ mod mechpair;
 mod mechset;
 mod mechspin;
 mod mechzone;
+mod modeldoor;
 mod ladder;
 mod mirror;
 mod screen;

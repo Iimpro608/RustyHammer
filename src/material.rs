@@ -50,7 +50,7 @@ pub const DEFAULT_DX12_PARALLAX_CENTER: f32 = 0.5;
 /// Upper bound on authored `$parallaxdepth` (dimensionless in material UV); larger values are rejected.
 pub const MAX_DX12_PARALLAX_DEPTH: f32 = 0.25;
 
-/// Validated parallax height parameters for an eligible single-layer opaque DX12 PBR companion.
+/// Validated parallax height parameters for an eligible opaque DX12 PBR companion (one layer or a two-layer blend).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Dx12Parallax {
     pub depth: f32,
@@ -83,8 +83,10 @@ pub struct Dx12MatDesc {
     pub mrao: Option<String>,
     /// Layer 2 linear MRAO VTF path for 2-layer `PBR_Brush` (`dev/default_mrao` resolves to `None`).
     pub mrao2: Option<String>,
-    /// Validated parallax height controls when single-layer opaque companion height is eligible.
+    /// Validated parallax height controls when at least one layer's height is eligible.
     pub parallax: Option<Dx12Parallax>,
+    /// Which layers carry a usable height in their normal map alpha; a layer without one reads as flat at the center.
+    pub parallax_layers: [bool; 2],
 }
 
 /// Sentinel MRAO path shipped by shaderapidx12 and absent from map/project files.
@@ -825,7 +827,7 @@ fn parse_dx12_parallax_enabled(val: Option<&str>) -> bool {
     s.parse::<f32>().ok().is_some_and(|v| v.is_finite() && v == 1.0)
 }
 
-fn parse_dx12_parallax_controls(
+pub(crate) fn parse_dx12_parallax_controls(
     parallax: Option<&str>,
     depth: Option<&str>,
     center: Option<&str>,
@@ -1026,59 +1028,85 @@ pub fn resolve_dx12(vfs: &Vfs, name: &str) -> Option<Dx12MatDesc> {
         }),
     };
 
-    let bump_animated_proxy = proxies.is_some_and(|pr| {
-        pr.children().iter().any(|p| {
-            if p.key.eq_ignore_ascii_case("animatedtexture") {
-                let target_var = p.get("animatedtexturevar").map(str::trim);
-                let frame_var = p.get("animatedtextureframenumvar").map(str::trim);
-                target_var.is_some_and(|v| {
-                    v.eq_ignore_ascii_case("$bumpmap")
-                        || v.eq_ignore_ascii_case("$normalmap")
-                        || v.eq_ignore_ascii_case("$normaltexture")
-                        || v.eq_ignore_ascii_case("$bumpframe")
-                }) || frame_var.is_some_and(|v| v.eq_ignore_ascii_case("$bumpframe"))
-            } else if p.key.eq_ignore_ascii_case("texturescroll") {
-                p.get("texturescrollvar")
-                    .map(str::trim)
-                    .is_some_and(|v| v.eq_ignore_ascii_case("$bumptransform"))
-            } else if p.key.eq_ignore_ascii_case("texturetransform") {
-                p.get("resultvar")
-                    .map(str::trim)
-                    .is_some_and(|v| v.eq_ignore_ascii_case("$bumptransform"))
-            } else {
-                false
-            }
+    let xf2_valid_for_parallax = match get("$basetexturetransform2").map(str::trim).filter(|s| !s.is_empty()) {
+        None => true,
+        Some(raw) => parse_transform_matrix(raw).is_some_and(|m| {
+            let det = m[0] * m[4] - m[1] * m[3];
+            det.is_finite() && det.abs() > 1e-6
+        }),
+    };
+
+    // `sfx` is "" for layer 1 and "2" for layer 2
+    let bump_animated_proxy = |sfx: &str| {
+        let is = |v: &str, key: &str| {
+            v.len() == key.len() + sfx.len()
+                && v.get(..key.len()).is_some_and(|h| h.eq_ignore_ascii_case(key))
+                && v.get(key.len()..) == Some(sfx)
+        };
+        proxies.is_some_and(|pr| {
+            pr.children().iter().any(|p| {
+                if p.key.eq_ignore_ascii_case("animatedtexture") {
+                    let target_var = p.get("animatedtexturevar").map(str::trim);
+                    let frame_var = p.get("animatedtextureframenumvar").map(str::trim);
+                    target_var.is_some_and(|v| {
+                        is(v, "$bumpmap") || is(v, "$normalmap") || is(v, "$normaltexture") || is(v, "$bumpframe")
+                    }) || frame_var.is_some_and(|v| is(v, "$bumpframe"))
+                } else if p.key.eq_ignore_ascii_case("texturescroll") {
+                    p.get("texturescrollvar").map(str::trim).is_some_and(|v| is(v, "$bumptransform"))
+                } else if p.key.eq_ignore_ascii_case("texturetransform") {
+                    p.get("resultvar").map(str::trim).is_some_and(|v| is(v, "$bumptransform"))
+                } else {
+                    false
+                }
+            })
         })
-    });
+    };
 
     let alpha_raw_ok = match get("$alpha").map(str::trim).filter(|s| !s.is_empty()) {
         None => true,
         Some(raw) => raw.parse::<f32>().ok().is_some_and(|a| a.is_finite() && a >= 1.0),
     };
 
-    let parallax = if !has_multilayer_keys
-        && !translucent
-        && alphatest.is_none()
-        && alpha >= 1.0
-        && alpha_raw_ok
-        && !ssbump
-        && !bump1_mismatch
-        && !bump_animated_proxy
-        && xf1_valid_for_parallax
-    {
-        parse_dx12_parallax_controls(
-            get("$parallax"),
-            get("$parallaxdepth"),
-            get("$parallaxcenter"),
-        )
-        .filter(|_| {
-            bump.as_deref().is_some_and(|bump_path| {
-                vfs.read(bump_path)
-                    .is_some_and(|bytes| crate::texture::has_varying_height_alpha(&bytes))
-            })
-        })
+    // The game's PBR_Brush keeps $parallax on its two-layer pixel shader and drops it only for the four-way blend,
+    // so a blend of two layers is eligible; stray layer-2 keys without $basetexture2 keep the old flat look.
+    let has_layer34_keys = [
+        "$basetexture3",
+        "$basetexture4",
+        "$bumpmap3",
+        "$bumpmap4",
+        "$mraotexture3",
+        "$mraotexture4",
+        "$basetexturetransform3",
+        "$basetexturetransform4",
+        "$bumptransform3",
+        "$bumptransform4",
+    ]
+    .iter()
+    .any(|k| has_nonempty(k));
+    let layers_ok = if base2.is_some() { !has_layer34_keys } else { !has_multilayer_keys };
+    let varying_height = |path: Option<&str>| {
+        path.is_some_and(|p| vfs.read(p).is_some_and(|bytes| crate::texture::has_varying_height_alpha(&bytes)))
+    };
+    let opaque_ok = !translucent && alphatest.is_none() && alpha >= 1.0 && alpha_raw_ok && !ssbump;
+    let (parallax, parallax_layers) = if layers_ok && opaque_ok {
+        let controls = parse_dx12_parallax_controls(get("$parallax"), get("$parallaxdepth"), get("$parallaxcenter"));
+        let layers = if controls.is_some() {
+            [
+                !bump1_mismatch && !bump_animated_proxy("") && xf1_valid_for_parallax && varying_height(bump.as_deref()),
+                base2.is_some()
+                    && !bump_animated_proxy("2")
+                    && xf2_valid_for_parallax
+                    && varying_height(bump2.as_deref()),
+            ]
+        } else {
+            [false; 2]
+        };
+        match controls {
+            Some(c) if layers.iter().any(|&l| l) => (Some(c), layers),
+            _ => (None, [false; 2]),
+        }
     } else {
-        None
+        (None, [false; 2])
     };
 
     Some(Dx12MatDesc {
@@ -1098,6 +1126,7 @@ pub fn resolve_dx12(vfs: &Vfs, name: &str) -> Option<Dx12MatDesc> {
         mrao,
         mrao2,
         parallax,
+        parallax_layers,
     })
 }
 
@@ -1768,7 +1797,7 @@ mod tests {
     }
 
     #[test]
-    fn dx12_parallax_eligibility_requires_single_layer_opaque_aligned_varying_vtf() {
+    fn dx12_parallax_eligibility_requires_opaque_aligned_varying_vtf_per_layer() {
         let flat_n = image::RgbaImage::from_pixel(4, 4, image::Rgba([128, 128, 255, 255]));
         let varying_h = [24u8, 232, 24, 232, 24, 232, 24, 232, 24, 232, 24, 232, 24, 232, 24, 232];
         let const_h = [128u8; 16];
@@ -1811,6 +1840,13 @@ mod tests {
                 ("materials/p/two_layer_pbr.vmt", b"\"PBR_Brush\" { \"$basetexture\" \"p/base\" \"$basetexture2\" \"p/base2\" \"$bumpmap\" \"p/nh_var\" \"$parallax\" \"1\" \"$parallaxdepth\" \"0.03\" }\n"),
                 ("materials/p/layer3_pbr.vmt", b"\"PBR_Brush\" { \"$basetexture\" \"p/base\" \"$basetexture3\" \"p/base2\" \"$bumpmap\" \"p/nh_var\" \"$parallax\" \"1\" \"$parallaxdepth\" \"0.03\" }\n"),
                 ("materials/p/layer_xf_pbr.vmt", b"\"PBR_Brush\" { \"$basetexture\" \"p/base\" \"$basetexturetransform2\" \"scale 2 2\" \"$bumpmap\" \"p/nh_var\" \"$parallax\" \"1\" \"$parallaxdepth\" \"0.03\" }\n"),
+                // Two-layer blends: each layer's height counts on its own; four layers stay flat as in the game
+                ("materials/p/blend_both_pbr.vmt", b"\"PBR_Brush\" { \"$basetexture\" \"p/base\" \"$basetexture2\" \"p/base2\" \"$bumpmap\" \"p/nh_var\" \"$bumpmap2\" \"p/nh_var\" \"$parallax\" \"1\" \"$parallaxdepth\" \"0.03\" \"$parallaxcenter\" \"0.5\" }\n"),
+                ("materials/p/blend_second_pbr.vmt", b"\"PBR_Brush\" { \"$basetexture\" \"p/base\" \"$basetexture2\" \"p/base2\" \"$bumpmap\" \"p/n_noalpha\" \"$bumpmap2\" \"p/nh_var\" \"$parallax\" \"1\" \"$parallaxdepth\" \"0.03\" }\n"),
+                ("materials/p/blend_flat_pbr.vmt", b"\"PBR_Brush\" { \"$basetexture\" \"p/base\" \"$basetexture2\" \"p/base2\" \"$bumpmap\" \"p/nh_const\" \"$bumpmap2\" \"p/n_noalpha\" \"$parallax\" \"1\" \"$parallaxdepth\" \"0.03\" }\n"),
+                ("materials/p/blend_anim2_pbr.vmt", b"\"PBR_Brush\" { \"$basetexture\" \"p/base\" \"$basetexture2\" \"p/base2\" \"$bumpmap\" \"p/nh_var\" \"$bumpmap2\" \"p/nh_var\" \"$parallax\" \"1\" \"Proxies\" { \"AnimatedTexture\" { \"animatedtexturevar\" \"$bumpmap2\" \"animatedtextureframenumvar\" \"$bumpframe2\" \"animatedtextureframerate\" \"10\" } } }\n"),
+                ("materials/p/blend_xf2_degen_pbr.vmt", b"\"PBR_Brush\" { \"$basetexture\" \"p/base\" \"$basetexture2\" \"p/base2\" \"$basetexturetransform2\" \"scale 0 1\" \"$bumpmap\" \"p/n_noalpha\" \"$bumpmap2\" \"p/nh_var\" \"$parallax\" \"1\" }\n"),
+                ("materials/p/four_layer_pbr.vmt", b"\"PBR_Brush\" { \"$basetexture\" \"p/base\" \"$basetexture2\" \"p/base2\" \"$basetexture3\" \"p/base2\" \"$bumpmap\" \"p/nh_var\" \"$parallax\" \"1\" }\n"),
             ],
         );
 
@@ -1822,6 +1858,24 @@ mod tests {
 
         let prop = resolve_dx12(&vfs, "models/p/prop_pbr").expect("authored parallax model resolves");
         assert_eq!(prop.parallax, Some(Dx12Parallax { depth: 0.02, center: 0.4 }));
+        assert_eq!(auth.parallax_layers, [true, false]);
+
+        let two = resolve_dx12(&vfs, "p/two_layer_pbr").expect("two-layer brush resolves");
+        assert_eq!(two.parallax, Some(Dx12Parallax { depth: 0.03, center: DEFAULT_DX12_PARALLAX_CENTER }));
+        assert_eq!(two.parallax_layers, [true, false], "layer 2 has no normal map, so it reads flat");
+        let both = resolve_dx12(&vfs, "p/blend_both_pbr").expect("blend resolves");
+        assert_eq!(both.parallax, Some(Dx12Parallax { depth: 0.03, center: 0.5 }));
+        assert_eq!(both.parallax_layers, [true, true]);
+        let second = resolve_dx12(&vfs, "p/blend_second_pbr").expect("blend resolves");
+        assert_eq!(second.parallax_layers, [false, true]);
+        assert!(second.parallax.is_some());
+        let anim2 = resolve_dx12(&vfs, "p/blend_anim2_pbr").expect("blend resolves");
+        assert_eq!(anim2.parallax_layers, [true, false], "an animated layer-2 bump keeps only layer 1 height");
+        for flat_name in ["p/blend_flat_pbr", "p/blend_xf2_degen_pbr", "p/four_layer_pbr"] {
+            let desc = resolve_dx12(&vfs, flat_name).unwrap_or_else(|| panic!("{flat_name} should stay active companion"));
+            assert_eq!(desc.parallax, None, "{flat_name} must remain flat");
+            assert_eq!(desc.parallax_layers, [false; 2]);
+        }
 
         for flat_name in [
             "p/bad_depth_pbr",
@@ -1835,7 +1889,6 @@ mod tests {
             "p/xf_mismatch_pbr",
             "p/xf_degen_pbr",
             "p/anim_bump_pbr",
-            "p/two_layer_pbr",
             "p/layer3_pbr",
             "p/layer_xf_pbr",
         ] {

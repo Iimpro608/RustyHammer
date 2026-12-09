@@ -15,13 +15,14 @@ struct WfParams {
     flags: vec4<f32>,
     // x: 1 = relief map in t3, y: detail scale (0 = none), z: detail blend factor, w: shine
     extra: vec4<f32>,
-    // x, y: scroll in picture widths a second along u and v, z: turn in degrees a second
+    // x, y: scroll in picture widths a second along u and v, z: turn in degrees a second,
+    // w (DX12 preview): parallax heights, bit 1 = t3.a (layer 1), bit 2 = t7.a (layer 2)
     motion: vec4<f32>,
     // x: stacked frames (1 = still), y: fps, z: shine mask (0 = none, 1 = t3.a, 2 = t1.a, 3 = 1 - t1.a, 4 = t5),
     // w: DX12 parallax center in [0, 1] when pbr.w > 0
     anim: vec4<f32>,
     // DX12 preview: x = active (0/1), y = relief & shine on (0/1), z = layer 2 normal in t7 (0/1),
-    // w = single-layer opaque parallax depth in UV space (> 0 enables POM on t3.a; 0 = flat)
+    // w = opaque parallax depth in UV space (> 0 enables POM on the heights motion.w names; 0 = flat)
     pbr: vec4<f32>,
 };
 
@@ -269,41 +270,18 @@ fn perturb_normal(n_geo: vec3<f32>, dp1: vec3<f32>, dp2: vec3<f32>, duv1: vec2<f
     let rz = select(relief.z, sqrt(max(1.0 - dot(relief.xy, relief.xy), 0.0)), relief.z < -0.9);
     return normalize(tu * inv * relief.x + tv * inv * relief.y + n_geo * max(rz, 0.05));
 }
-// Bounded parallax occlusion mapping for single-layer opaque DX12 PBR materials.
-// Normal map alpha stores height in [0, 1]; `depth` is dimensionless in material UV and `center_raw` sits in [0, 1].
-// Derives the cotangent frame from screen-space position and UV derivatives (already V-flip, mirror and transform aware)
-// and samples height only via explicit `textureSampleGrad` whose footprint floors the pre-parallax surface derivatives
-// at the bounded ray-layer UV step in texels (leaving final albedo/normal/MRAO lookups on unmodified surface derivatives).
-fn parallax_uv(
-    uv0: vec2<f32>,
-    n_geo: vec3<f32>,
-    world_pos: vec3<f32>,
-    dp1: vec3<f32>,
-    dp2: vec3<f32>,
-    duv1: vec2<f32>,
-    duv2: vec2<f32>,
-    depth: f32,
-    center_raw: f32,
-) -> vec2<f32> {
-    let to_eye = view.world_position - world_pos;
-    let eye_len2 = dot(to_eye, to_eye);
-    if (eye_len2 <= 1e-12) {
-        return uv0;
-    }
-    let eye = to_eye * inverseSqrt(eye_len2);
-    let ndv = dot(n_geo, eye);
-    if (ndv <= 1e-4) {
-        return uv0;
-    }
-    let g_n = cross(dp2, dp1);
-    let g_len2 = dot(g_n, g_n);
-    if (g_len2 <= 1e-20 || dot(n_geo, g_n) <= 1e-4 * sqrt(g_len2)) {
-        return uv0;
-    }
+// Bounded parallax occlusion mapping for opaque DX12 PBR materials, one layer or a two-layer blend.
+// Normal map alpha stores height in [0, 1]; `depth` is dimensionless in material UV and `center` sits in [0, 1].
+// Each layer gets its own eye-ray offset from screen-space position and UV derivatives (already V-flip, mirror and
+// transform aware), and heights are read only via explicit `textureSampleGrad` whose footprint floors the pre-parallax
+// surface derivatives at the bounded ray-layer UV step in texels (final albedo/normal/MRAO lookups keep the surface ones).
+
+// UV offset across the full height range for one layer (zero when its frame is degenerate).
+fn parallax_offset(eye: vec3<f32>, ndv: f32, n_geo: vec3<f32>, dp1: vec3<f32>, dp2: vec3<f32>, duv1: vec2<f32>, duv2: vec2<f32>, depth: f32) -> vec2<f32> {
     let duv_scale = length(duv1) * length(duv2);
     let uv_det = duv1.x * duv2.y - duv1.y * duv2.x;
     if (duv_scale <= 1e-12 || abs(uv_det) <= 1e-4 * duv_scale) {
-        return uv0;
+        return vec2<f32>(0.0);
     }
     let dp2perp = cross(n_geo, dp2);
     let dp1perp = cross(dp1, n_geo);
@@ -311,44 +289,31 @@ fn parallax_uv(
     let tv = dp2perp * duv1.y + dp1perp * duv2.y;
     let max_t2 = max(dot(tu, tu), dot(tv, tv));
     if (max_t2 <= 1e-20) {
-        return uv0;
+        return vec2<f32>(0.0);
     }
     let inv_t = inverseSqrt(max_t2);
-    let t_u = tu * inv_t;
-    let t_v = tv * inv_t;
-
-    let vt = vec2<f32>(dot(eye, t_u), dot(eye, t_v));
-    let vt_len = length(vt);
-    if (vt_len <= 1e-5) {
-        return uv0;
+    let vt = vec2<f32>(dot(eye, tu * inv_t), dot(eye, tv * inv_t));
+    if (length(vt) <= 1e-5) {
+        return vec2<f32>(0.0);
     }
     // Clamp extreme grazing slopes and fade smoothly to zero right at the silhouette edge.
     let slope_raw = vt / max(ndv, 0.2);
     let slope_len = length(slope_raw);
     let max_slope = 2.5;
     let slope = select(slope_raw, slope_raw * (max_slope / max(slope_len, 1e-5)), slope_len > max_slope);
-    let grazing_fade = smoothstep(0.0, 0.15, ndv);
-    var total_off = slope * (depth * grazing_fade);
-    let off_len = length(total_off);
-    if (off_len <= 1e-6) {
-        return uv0;
-    }
+    var off = slope * (depth * smoothstep(0.0, 0.15, ndv));
+    let off_len = length(off);
     let max_off = 0.35;
     if (off_len > max_off) {
-        total_off = total_off * (max_off / off_len);
+        off = off * (max_off / off_len);
     }
+    return off;
+}
 
-    let center = clamp(center_raw, 0.0, 1.0);
-    // Continuous layer step across view angles avoids rounded layer-count boundary shimmer,
-    // while keeping the hard 16-step (max 17 alpha taps) budget and guaranteed height-0 traversal.
-    let layers = mix(16.0, 8.0, clamp(ndv, 0.0, 1.0));
-    let step_h = 1.0 / layers;
-    let max_steps = 16u;
-
-    // Height-only explicit gradients: start from the continuous pre-parallax footprint ellipse in texel space
-    // and floor both principal axes at the bounded ray-layer UV step (in texels) only where undersampling (> 1 texel).
-    // This suppresses height frequencies above the step Nyquist for both isotropic and anisotropic samplers.
-    let tex_dim = max(vec2<f32>(textureDimensions(t3)), vec2<f32>(1.0));
+// Height-only gradients: the pre-parallax footprint ellipse in texel space with both principal axes floored at the
+// ray-layer UV step (in texels) only where undersampling (> 1 texel), suppressing heights above the step Nyquist.
+fn height_grads(tex_dim_u: vec2<u32>, duv1: vec2<f32>, duv2: vec2<f32>, step_off: vec2<f32>) -> mat2x2<f32> {
+    let tex_dim = max(vec2<f32>(tex_dim_u), vec2<f32>(1.0));
     let inv_tex_dim = vec2<f32>(1.0) / tex_dim;
     let g1 = duv1 * tex_dim;
     let g2 = duv2 * tex_dim;
@@ -361,11 +326,9 @@ fn parallax_uv(
     let lam_max = mid + disc;
     let g_det = g1.x * g2.y - g1.y * g2.x;
     let lam_min = clamp((g_det * g_det) / max(lam_max, 1e-12), 0.0, max(lam_max, 0.0));
-    let step_tex_raw = length((total_off * step_h) * tex_dim);
+    let step_tex_raw = length(step_off * tex_dim);
     let max_step_tex = 16.0;
     let step_foot = select(0.0, min(step_tex_raw, max_step_tex), step_tex_raw > 0.0 && step_tex_raw < 1e12);
-    var h_duv1 = duv1;
-    var h_duv2 = duv2;
     if (lam_max >= 0.0 && lam_max < 1e16 && step_foot > 1.0) {
         let foot_max = max(sqrt(lam_max), step_foot);
         let foot_min = max(sqrt(lam_min), step_foot);
@@ -373,28 +336,59 @@ fn parallax_uv(
         let ev_len2 = dot(ev, ev);
         let e1 = select(vec2<f32>(1.0, 0.0), ev * inverseSqrt(max(ev_len2, 1e-20)), ev_len2 > 1e-20 && disc > 1e-6 * lam_max);
         let e2 = vec2<f32>(-e1.y, e1.x);
-        h_duv1 = (e1 * foot_max) * inv_tex_dim;
-        h_duv2 = (e2 * foot_min) * inv_tex_dim;
+        return mat2x2<f32>((e1 * foot_max) * inv_tex_dim, (e2 * foot_min) * inv_tex_dim);
     }
+    return mat2x2<f32>(duv1, duv2);
+}
 
-    // Search from height 1 down to 0 along the eye ray through (uv0, center):
-    // at a positive-U eye ray, heights above center shift +U and heights below center shift -U.
-    var layer_h = 1.0;
-    var cur_uv = uv0 + (1.0 - center) * total_off;
-    var cur_h = textureSampleGrad(t3, s3, cur_uv, h_duv1, h_duv2).a;
-    if (cur_h >= layer_h) {
-        return cur_uv;
+struct PomLayers {
+    uv1: vec2<f32>,
+    off1: vec2<f32>,
+    g1: mat2x2<f32>,
+    uv2: vec2<f32>,
+    off2: vec2<f32>,
+    g2: mat2x2<f32>,
+    // 0 = layer 1 only; else the vertex blend weight toward layer 2
+    w: f32,
+    use1: bool,
+    use2: bool,
+    center: f32,
+}
+
+// Height at ray layer `t`: each layer read at its own shifted UV; a layer without a height map rests at the center,
+// so the blend flattens toward where that layer shows.
+fn pom_height(l: PomLayers, t: f32) -> f32 {
+    var h1 = l.center;
+    if (l.use1 && l.w < 1.0) {
+        h1 = textureSampleGrad(t3, s3, l.uv1 + (t - l.center) * l.off1, l.g1[0], l.g1[1]).a;
     }
-    var prev_uv = cur_uv;
+    var h2 = l.center;
+    if (l.use2 && l.w > 0.0) {
+        h2 = textureSampleGrad(t7, s3, l.uv2 + (t - l.center) * l.off2, l.g2[0], l.g2[1]).a;
+    }
+    return mix(h1, h2, l.w);
+}
+
+// Searches from height 1 down to 0 along the eye ray through (uv, center) and returns the hit's ray height:
+// a layer's parallaxed UV is `uv + (hit - center) * off` (heights above center shift along the eye's tangent direction).
+fn parallax_hit(l: PomLayers, ndv: f32) -> f32 {
+    // Continuous layer step across view angles avoids rounded layer-count boundary shimmer,
+    // while keeping the hard 16-step budget and guaranteed height-0 traversal.
+    let layers = mix(16.0, 8.0, clamp(ndv, 0.0, 1.0));
+    let step_h = 1.0 / layers;
+    let max_steps = 16u;
+    var layer_h = 1.0;
+    var cur_h = pom_height(l, layer_h);
+    if (cur_h >= layer_h) {
+        return layer_h;
+    }
     var prev_layer_h = layer_h;
     var prev_h = cur_h;
     for (var step = 1u; step <= max_steps; step = step + 1u) {
-        prev_uv = cur_uv;
         prev_layer_h = layer_h;
         prev_h = cur_h;
         layer_h = select(max(1.0 - f32(step) * step_h, 0.0), 0.0, step == max_steps);
-        cur_uv = uv0 + (layer_h - center) * total_off;
-        cur_h = textureSampleGrad(t3, s3, cur_uv, h_duv1, h_duv2).a;
+        cur_h = pom_height(l, layer_h);
         if (cur_h >= layer_h || layer_h <= 0.0) {
             break;
         }
@@ -403,7 +397,7 @@ fn parallax_uv(
     let cur_gap = max(cur_h - layer_h, 0.0);
     let denom = prev_gap + cur_gap;
     let frac = select(1.0, clamp(prev_gap / max(denom, 1e-5), 0.0, 1.0), denom > 1e-5);
-    return mix(prev_uv, cur_uv, frac);
+    return mix(prev_layer_h, layer_h, frac);
 }
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
@@ -427,17 +421,54 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
     let duv2 = dpdy(uv1);
     let duv2_x = dpdx(uv2);
     let duv2_y = dpdy(uv2);
-    let c2 = textureSample(t2, s2, uv2);
     let det = textureSample(t4, s4, uv1 * max(p.extra.y, 0.001)).rgb;
 
     let n_geo = select(-normalize(in.world_normal), normalize(in.world_normal), front);
     let pbr_on = p.pbr.x > 0.5;
     let pbr_relief = p.pbr.y > 0.5;
-    let pom_on = pbr_on && pbr_relief && p.extra.x > 0.5 && p.pbr.w > 0.0 && p.flags.x == 0.0 && p.flags.z < 0.5;
-    var uv1_sample = uv1;
-    if (pom_on && dot(in.world_normal, in.world_normal) > 1e-20) {
-        uv1_sample = parallax_uv(uv1, n_geo, in.world_position.xyz, dp1, dp2, duv1, duv2, p.pbr.w, p.anim.w);
+    var blend_w = 0.0;
+#ifdef VERTEX_COLORS
+    if (p.flags.z > 0.5 && p.flags.z < 1.5) {
+        blend_w = clamp(in.color.a, 0.0, 1.0);
     }
+#endif
+    let pom_mask = u32(max(p.motion.w, 0.0) + 0.5);
+    let pom_use1 = (pom_mask & 1u) != 0u && p.extra.x > 0.5;
+    let pom_use2 = (pom_mask & 2u) != 0u && p.pbr.z > 0.5 && blend_w > 0.0;
+    let pom_on = pbr_on && pbr_relief && p.pbr.w > 0.0 && p.flags.x == 0.0 && p.flags.z < 1.5 && (pom_use1 || pom_use2);
+    var uv1_sample = uv1;
+    var uv2_sample = uv2;
+    if (pom_on && dot(in.world_normal, in.world_normal) > 1e-20) {
+        let to_eye = view.world_position - in.world_position.xyz;
+        let eye_len2 = dot(to_eye, to_eye);
+        let eye = to_eye * inverseSqrt(max(eye_len2, 1e-24));
+        let ndv = dot(n_geo, eye);
+        let g_n = cross(dp2, dp1);
+        let g_len2 = dot(g_n, g_n);
+        if (eye_len2 > 1e-12 && ndv > 1e-4 && g_len2 > 1e-20 && dot(n_geo, g_n) > 1e-4 * sqrt(g_len2)) {
+            // every layer shifts to the ray's hit, also one without a height of its own
+            let off1 = parallax_offset(eye, ndv, n_geo, dp1, dp2, duv1, duv2, p.pbr.w);
+            let off2 = select(vec2<f32>(0.0), parallax_offset(eye, ndv, n_geo, dp1, dp2, duv2_x, duv2_y, p.pbr.w), blend_w > 0.0);
+            if (dot(off1, off1) + dot(off2, off2) > 1e-12) {
+                let step_h = 1.0 / mix(16.0, 8.0, clamp(ndv, 0.0, 1.0));
+                var l: PomLayers;
+                l.uv1 = uv1;
+                l.off1 = off1;
+                l.g1 = height_grads(textureDimensions(t3), duv1, duv2, off1 * step_h);
+                l.uv2 = uv2;
+                l.off2 = off2;
+                l.g2 = height_grads(textureDimensions(t7), duv2_x, duv2_y, off2 * step_h);
+                l.w = blend_w;
+                l.use1 = pom_use1;
+                l.use2 = pom_use2;
+                l.center = clamp(p.anim.w, 0.0, 1.0);
+                let hit = parallax_hit(l, ndv) - l.center;
+                uv1_sample = uv1 + hit * off1;
+                uv2_sample = uv2 + hit * off2;
+            }
+        }
+    }
+    let c2 = textureSampleGrad(t2, s2, uv2_sample, duv2_x, duv2_y);
 
     // the stacked frames sample with the plain picture's slopes: the jump at a frame's edge would pick the smallest mip
     let n1 = max(p.anim.x, 1.0);
@@ -452,13 +483,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
     if (p.flags.z > 1.5) {
         c = c * c2;
     }
-    var blend_w = 0.0;
-#ifdef VERTEX_COLORS
-    if (p.flags.z > 0.5 && p.flags.z < 1.5) {
-        blend_w = clamp(in.color.a, 0.0, 1.0);
+    if (blend_w > 0.0) {
         c = vec4<f32>(mix(c.rgb, c2.rgb, blend_w), c.a);
     }
-#endif
     if (p.extra.y > 0.0) {
         // $detailblendmode 0: base × 2 × detail, the detail read as stored (no sRGB curve, as the game samples it)
         c = vec4<f32>(c.rgb * mix(vec3<f32>(1.0), 2.0 * det, p.extra.z), c.a);
@@ -471,7 +498,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
     if (pbr_on) {
         mrao = textureSampleGrad(t6, s3, uv1_sample, duv1, duv2).rgb;
         if (blend_w > 0.0) {
-            let mrao2 = textureSampleGrad(t8, s3, uv2, duv2_x, duv2_y).rgb;
+            let mrao2 = textureSampleGrad(t8, s3, uv2_sample, duv2_x, duv2_y).rgb;
             mrao = mix(mrao, mrao2, blend_w);
         }
         mrao = clamp(mrao, vec3<f32>(0.0), vec3<f32>(1.0));
@@ -485,7 +512,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
             }
             var n2 = n_geo;
             if (p.pbr.z > 0.5 && blend_w > 0.0) {
-                let relief2 = textureSampleGrad(t7, s3, uv2, duv2_x, duv2_y).rgb * 2.0 - vec3<f32>(1.0);
+                let relief2 = textureSampleGrad(t7, s3, uv2_sample, duv2_x, duv2_y).rgb * 2.0 - vec3<f32>(1.0);
                 n2 = perturb_normal(n_geo, dp1, dp2, duv2_x, duv2_y, relief2);
             }
             n = select(n1, normalize(mix(n1, n2, blend_w)), blend_w > 0.0);

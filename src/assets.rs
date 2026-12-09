@@ -92,6 +92,7 @@ struct Dx12Spec {
     mrao: Option<String>,
     mrao2: Option<String>,
     parallax: Option<Dx12Parallax>,
+    parallax_layers: [bool; 2],
 }
 
 impl Dx12Spec {
@@ -111,6 +112,7 @@ impl Dx12Spec {
             mrao: d.mrao.map(|p| scene::data_key(&p, own)),
             mrao2: d.mrao2.map(|p| scene::data_key(&p, own)),
             parallax: d.parallax,
+            parallax_layers: d.parallax_layers,
         }
     }
 
@@ -662,17 +664,18 @@ impl Lib {
         };
         let lin = |c: f32| c.max(0.0).powf(2.2);
         let is_model = name == scene::MISSING_MODEL_MAT || name.starts_with("models/");
+        let height1 = spec.parallax_layers[0] && has_bump1;
+        let height2 = spec.parallax_layers[1] && has_bump2 && tex2.is_some();
         let parallax = (apply_relief
-            && has_bump1
-            && tex2.is_none()
+            && (height1 || height2)
             && spec.alphatest.is_none()
             && !spec.translucent
             && spec.alpha >= 1.0)
             .then_some(spec.parallax)
             .flatten();
-        let (parallax_depth, parallax_center) = match parallax {
-            Some(px) => (px.depth, px.center),
-            None => (0.0, 0.0),
+        let (parallax_depth, parallax_center, height_mask) = match parallax {
+            Some(px) => (px.depth, px.center, f32::from(u8::from(height1) | u8::from(height2) << 1)),
+            None => (0.0, 0.0, 0.0),
         };
         let p = WfParams {
             tint: Vec4::new(lin(spec.tint[0]), lin(spec.tint[1]), lin(spec.tint[2]), spec.alpha),
@@ -682,7 +685,7 @@ impl Lib {
             xf2b: Vec4::new(spec.xf2[3], spec.xf2[4], spec.xf2[5], 0.0),
             flags: Vec4::new(cutoff, 1.0, if tex2.is_some() { 1.0 } else { 0.0 }, if spec.nofog { -1.0 } else { 0.0 }),
             extra: Vec4::new(if has_bump1 { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0),
-            motion: Vec4::ZERO,
+            motion: Vec4::new(0.0, 0.0, 0.0, height_mask),
             anim: Vec4::new(1.0, 0.0, 0.0, parallax_center),
             pbr: Vec4::new(1.0, if apply_relief { 1.0 } else { 0.0 }, if has_bump2 { 1.0 } else { 0.0 }, parallax_depth),
         };
@@ -1134,7 +1137,8 @@ impl Lib {
                             || cur.params.pbr.y != 0.0
                             || cur.params.pbr.z != 0.0
                             || cur.params.pbr.w != 0.0
-                            || cur.params.anim.w != 0.0)
+                            || cur.params.anim.w != 0.0
+                            || cur.params.motion.w != 0.0)
                 });
                 if changed {
                     if let Some(mut dst) = mats.get_mut(h) {
@@ -1145,6 +1149,7 @@ impl Lib {
                         dst.params.pbr.z = 0.0;
                         dst.params.pbr.w = 0.0;
                         dst.params.anim.w = 0.0;
+                        dst.params.motion.w = 0.0;
                     }
                 }
             }
@@ -2629,6 +2634,19 @@ mod tests {
             "\"PBR_Brush\" { \"$basetexture\" \"test/par\" \"$bumpmap\" \"test/par_nh\" \"$mraotexture\" \"test/par_mrao\" \"$alphatest\" \"1\" \"$parallax\" \"1\" \"$parallaxdepth\" \"0.03\" }\n",
         )
         .unwrap();
+        // two-layer blends: the height mask in motion.w names the layers whose alpha is a height
+        for (name, b1, b2) in [("mix1", "par_nh", "flat_nh"), ("mix2", "flat_nh", "par_nh")] {
+            std::fs::write(
+                mats_dir.join(format!("{name}.vmt")),
+                format!("\"WorldVertexTransition\" {{ \"$basetexture\" \"test/par\" \"$basetexture2\" \"test/par\" \">=DX120\" {{ \"$fallbackmaterial\" \"test/{name}_pbr\" }} }}\n"),
+            )
+            .unwrap();
+            std::fs::write(
+                mats_dir.join(format!("{name}_pbr.vmt")),
+                format!("\"PBR_Brush\" {{ \"$basetexture\" \"test/par\" \"$basetexture2\" \"test/par\" \"$bumpmap\" \"test/{b1}\" \"$bumpmap2\" \"test/{b2}\" \"$mraotexture\" \"test/par_mrao\" \"$mraotexture2\" \"test/par_mrao\" \"$parallax\" \"1\" \"$parallaxdepth\" \"0.02\" \"$parallaxcenter\" \"0.4\" }}\n"),
+            )
+            .unwrap();
+        }
 
         let vfs = Arc::new(Vfs::build(&[crate::vfs::Source::Folder(dir.clone())]));
         let (mut images, mut meshes, mut mats) = (Assets::<Image>::default(), Assets::<Mesh>::default(), Assets::<WfMaterial>::default());
@@ -2638,7 +2656,7 @@ mod tests {
         let batch = scene::build_assets(
             &lib.vfs,
             &[],
-            &["test/par".into(), "test/flat".into(), "test/cut".into()],
+            &["test/par".into(), "test/flat".into(), "test/cut".into(), "test/mix1".into(), "test/mix2".into()],
             &HashSet::new(),
             &HashSet::new(),
             true,
@@ -2651,6 +2669,8 @@ mod tests {
         let par_model_h = lib.model_mat("test/par", &mut mats);
         let flat_h = lib.mats["test/flat"].clone();
         let cut_h = lib.mats["test/cut"].clone();
+        let mix1_h = lib.mats["test/mix1"].clone();
+        let mix2_h = lib.mats["test/mix2"].clone();
         let par_ord = mats.get(&par_h).unwrap().clone();
         let par_model_ord = mats.get(&par_model_h).unwrap().clone();
 
@@ -2676,15 +2696,25 @@ mod tests {
         assert_eq!(cut_dx.params.pbr.x, 1.0);
         assert_eq!(cut_dx.params.pbr.w, 0.0);
         assert_eq!(cut_dx.params.anim.w, 0.0);
+        assert_eq!(par_dx.params.motion.w, 1.0, "a single layer marks only layer 1");
+        for (h, mask) in [(&mix1_h, 1.0), (&mix2_h, 2.0)] {
+            let m = mats.get(h).unwrap();
+            assert_eq!(m.params.flags.z, 1.0, "two-layer blend");
+            assert_eq!(m.params.pbr.z, 1.0, "layer 2 normal map bound");
+            assert!((m.params.pbr.w - 0.02).abs() < 1e-6);
+            assert!((m.params.anim.w - 0.4).abs() < 1e-6);
+            assert_eq!(m.params.motion.w, mask);
+        }
 
         // Disabling material_relief disables parallax immediately on both brush and model copy.
         set_relief(&mut lib, &mut images, &mut mats, false);
-        for h in [&par_h, &par_model_h] {
+        for h in [&par_h, &par_model_h, &mix1_h] {
             let m = mats.get(h).unwrap();
             assert_eq!(m.params.pbr.x, 1.0);
             assert_eq!(m.params.pbr.y, 0.0);
             assert_eq!(m.params.pbr.w, 0.0);
             assert_eq!(m.params.anim.w, 0.0);
+            assert_eq!(m.params.motion.w, 0.0);
             assert_eq!(m.params.extra.x, 0.0);
             assert_eq!(m.tex3.id(), lib.white.id());
         }
@@ -2699,6 +2729,9 @@ mod tests {
             assert!((m.params.pbr.w - 0.03).abs() < 1e-6);
             assert!((m.params.anim.w - 0.5).abs() < 1e-6);
         }
+        let m = mats.get(&mix1_h).unwrap();
+        assert!((m.params.pbr.w - 0.02).abs() < 1e-6);
+        assert_eq!(m.params.motion.w, 1.0);
 
         // Switching back to Ordinary restores exact original materials.
         set_preview(&mut lib, &mut images, &mut mats, MaterialPreview::Ordinary);

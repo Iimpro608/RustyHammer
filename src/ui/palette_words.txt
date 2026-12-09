@@ -1,0 +1,61 @@
+# Words of the command search, in the form of findwords.txt; read after it, so a word here is one more sense
+# of the same word there. Names start with `cmd_` and stay out of the catalogue's dictionary.
+
+cmd_log: журнал журналы лог логи log logs отчет протокол vbsp vvis vrad
+cmd_build: собрать сборка собирать скомпилировать компилировать компиляция компилятор build compile bake запечь
+cmd_save: сохранить сохранение записать save store
+cmd_open: открыть загрузить open load
+cmd_undo: отменить отмена откатить undo
+cmd_redo: вернуть повторить redo
+cmd_roof: крыша кровля roof
+cmd_floor: пол полы floor
+cmd_wall: стена стены стенка wall
+cmd_ceiling: потолок ceiling
+cmd_stairs: лестница ступени stairs steps staircase
+cmd_door: дверь двери проем door doorway
+cmd_window: окно окна window
+cmd_light: свет лампа освещение светильник light lamp lighting
+cmd_ground: земля рельеф грунт ландшафт terrain ground landscape displacement
+cmd_water: вода озеро река пруд water lake river pond
+cmd_opt: оптимизация оптимизировать ускорить тормозит лагает тяжело тяжелое fps optimize optimise optimization performance
+cmd_settings: настройки настройка опции параметры settings options preferences config
+cmd_keys: клавиши клавиша горячие сочетания хоткеи hotkeys hotkey shortcuts shortcut keys keyboard
+cmd_help: справка помощь справочник help guide manual
+cmd_lesson: урок уроки обучение учиться tutorial lesson learn
+cmd_delete: удалить стереть убрать delete remove erase
+cmd_copy: копировать копия copy duplicate
+cmd_paste: вставить paste
+cmd_select: выбрать выделить select pick
+cmd_move: двигать переместить сдвинуть move
+cmd_rotate: повернуть вращать поворот rotate turn
+cmd_hide: скрыть спрятать hide
+cmd_show: показать show unhide
+cmd_find: найти поиск искать find search
+cmd_sky: небо skybox sky
+cmd_night: ночь night
+cmd_day: день day daylight
+cmd_weather: погода туман сумерки рассвет закат гроза weather fog dusk storm
+cmd_grid: сетка шаг привязка grid snap
+cmd_camera: камера взгляд обзор camera
+cmd_mouse: мышь мышка mouse
+cmd_layer: слой слои layer layers visgroup visgroups
+cmd_model: модель модели prop props model
+cmd_block: блок блоки браш brush brushes block
+cmd_texture: текстура материал texture material
+cmd_map: карта map level
+cmd_file: файл file
+cmd_recent: недавние последние recent
+cmd_new: новый новая создать new create
+cmd_close: закрыть close
+cmd_error: ошибка ошибки проблема проблемы error errors problem problems warning
+cmd_check: проверить проверка check validate
+cmd_pack: упаковать упаковка pack bspzip
+cmd_share: отдать поделиться отправить share send
+cmd_online: онлайн вместе сеть комната online multiplayer room
+cmd_about: программа версия about version
+cmd_lang: язык language english русский
+cmd_scale: масштаб scale zoom
+cmd_tab: вкладка вкладки tab tabs
+cmd_catalog: каталог catalog browser library
+cmd_entity: сущность сущности энтити entity entities
+cmd_view2d: орто ортогональный ortho orthographic

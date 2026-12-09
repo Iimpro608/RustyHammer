@@ -65,6 +65,7 @@ pub(crate) mod typing;
 pub(crate) mod toolgroups;
 pub(crate) mod modebar;
 mod optpanel;
+mod palette;
 mod windows;
 
 pub use extra::ui_command;
@@ -4431,7 +4432,7 @@ fn ui_system(
                 modebar::say_ui(u, crate::collab::client::VIEWER_TEXT.into(), None);
             }
         }
-        extra::palette(&ctx, u, &mut cx, ready);
+        palette::palette(&ctx, u, &mut cx, ready, palette::More { session: &mut session, wf: start::wf_ok(&paths) });
         let np = problems.items.iter().filter(|p| !problems.off.contains(&p.kind) && (!simple || ents.mine.contains(&p.id))).count();
         more::window(&ctx, u, cx.settings, np);
         if let Some(lib) = lib.as_deref() {

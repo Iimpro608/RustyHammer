@@ -230,11 +230,13 @@ pub struct BuildUi {
     pub nav_off: Option<String>,
     /// The last log «Открыть журнал» opened (or, in a check, would have).
     pub opened_log: Option<String>,
+    /// The command search asked to copy the error of the last build.
+    pub copy_asked: bool,
 }
 
 impl Default for BuildUi {
     fn default() -> Self {
-        Self { dialog: false, mode: "draft".into(), install: false, launch: false, gentle: false, around_selection: false, radius: 1536.0, plan: None, job: None, show_job: false, copied: None, plain: false, refused: None, nav: false, nav_off: None, opened_log: None }
+        Self { dialog: false, mode: "draft".into(), install: false, launch: false, gentle: false, around_selection: false, radius: 1536.0, plan: None, job: None, show_job: false, copied: None, plain: false, refused: None, nav: false, nav_off: None, opened_log: None, copy_asked: false }
     }
 }
 
@@ -243,6 +245,37 @@ static OPEN_REQ: Mutex<bool> = Mutex::new(false);
 
 pub fn open_dialog() {
     *OPEN_REQ.lock().unwrap() = true;
+}
+
+/// What the command search can do with the last build.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Last {
+    /// A log of it is known.
+    pub log: bool,
+    /// Its window can be shown again.
+    pub job: bool,
+    pub error: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Ask {
+    Log,
+    Result,
+    CopyError,
+}
+
+/// The log of the last build that ran a compiler: the stage that failed, else the last one that ran. Kept
+/// after its window is closed and the job is gone.
+static LAST_LOG: Mutex<Option<String>> = Mutex::new(None);
+static LAST: Mutex<Last> = Mutex::new(Last { log: false, job: false, error: false });
+static ASKED: Mutex<Vec<Ask>> = Mutex::new(Vec::new());
+
+pub fn last() -> Last {
+    *LAST.lock().unwrap()
+}
+
+pub fn ask(a: Ask) {
+    ASKED.lock().unwrap().push(a);
 }
 
 static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -264,6 +297,31 @@ pub fn add(app: &mut App) {
 
 fn open_requests(mut b: ResMut<BuildUi>, mut actions: ResMut<Actions>) {
     BUSY.store(b.job.as_ref().is_some_and(|j| j.running()), std::sync::atomic::Ordering::Relaxed);
+    let mut error = false;
+    if let Some(job) = b.job.as_ref() {
+        let st = job.state.lock().unwrap();
+        error = st.error.is_some();
+        let failed = st.error.as_ref().and_then(|e| e.get("log")).and_then(|x| x.as_str()).filter(|l| !l.is_empty()).map(str::to_string);
+        let ran = st.current.as_deref().filter(|s| matches!(*s, "vbsp" | "vvis" | "vrad")).map(|s| stage_log(job, &st, s).display().to_string());
+        if let Some(l) = failed.or(ran) {
+            *LAST_LOG.lock().unwrap() = Some(l);
+        }
+    }
+    *LAST.lock().unwrap() = Last { log: LAST_LOG.lock().unwrap().is_some(), job: b.job.is_some(), error };
+    for a in std::mem::take(&mut *ASKED.lock().unwrap()) {
+        match a {
+            Ask::Log => {
+                if let Some(path) = LAST_LOG.lock().unwrap().clone() {
+                    push(&mut actions, json!({"cmd": "compile", "op": "open_log", "path": path}));
+                }
+            }
+            Ask::Result => b.show_job = b.job.is_some(),
+            Ask::CopyError => {
+                b.show_job = b.job.is_some();
+                b.copy_asked = true;
+            }
+        }
+    }
     let req = std::mem::take(&mut *OPEN_REQ.lock().unwrap());
     if req {
         if b.job.as_ref().is_some_and(|j| j.running()) {
@@ -1141,6 +1199,7 @@ fn nav_words(nav: Option<&Value>) -> Option<(String, bool)> {
 }
 
 fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Option<&Editor>) {
+    let copy_now = std::mem::take(&mut b.copy_asked);
     let Some(job) = b.job.as_ref() else {
         b.show_job = false;
         return;
@@ -1275,7 +1334,7 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
                 }
                 let r = ui.button("Скопировать ошибку").on_hover_text("Текст ошибки и последние строки журнала — в буфер обмена, чтобы вставить в сообщение.");
                 theme::mark(ui.ctx(), "job:copy_error", r.rect);
-                if r.clicked() {
+                if r.clicked() || copy_now {
                     let mut t = ru.to_string();
                     if !tail.is_empty() {
                         t += &format!("\n\nПоследние строки журнала ({}):\n{}", e.get("stage").and_then(|x| x.as_str()).unwrap_or(""), tail.join("\n"));

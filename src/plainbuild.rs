@@ -670,7 +670,7 @@ pub fn vbsp_only(setup: &Setup, vmf: &Path) -> Result<(i32, Vec<String>), String
     let (code, lines) = run(&st, "vbsp", &setup.tools[0], &args(&setup, 0, "draft", &base, false), &log, false)?;
     if requested_v11 {
         let bsp = base.with_extension("bsp");
-        let leaked = lines.iter().any(|l| l.to_ascii_lowercase().contains("leaked"));
+        let leaked = says_leaked(&lines);
         if (code != 0 || !bsp.is_file()) && !leaked {
             let e = explain_with_format("vbsp", &lines, &base, &setup.tie_key, true);
             if e["ru"].as_str() == Some(UNSUPPORTED_STATIC_PROP_FORMAT_ERR) {
@@ -765,7 +765,7 @@ pub fn hole_test(world: &World) -> Result<HoleSlot, String> {
                 };
                 let said = String::from_utf8_lossy(&std::fs::read(&log).unwrap_or_default()).into_owned();
                 let lines: Vec<String> = said.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
-                let leak = lines.iter().any(|l| l.to_ascii_lowercase().contains("leaked"));
+                let leak = says_leaked(&lines);
                 let e = explain_with_format("vbsp", &lines, &base, &setup.tie_key, requested_v11);
                 let portal = e["portal"].as_bool().unwrap_or(false);
                 let trail = if leak {
@@ -820,6 +820,14 @@ fn fatal(line: &str) -> bool {
         return true;
     }
     (l.contains("leaked") || l.contains("error") || l.contains("exceeded") || l.contains("too many")) && !l.contains("warning") && !l.contains("culling") && !l.contains("deleted.") && !banner(&l)
+}
+
+/// vbsp reported a leak. The map's own path in «Loading …» may hold the word too.
+fn says_leaked<S: AsRef<str>>(lines: &[S]) -> bool {
+    lines.iter().any(|l| {
+        let l = l.as_ref().trim_start().to_ascii_lowercase();
+        l.contains("leaked") && !l.starts_with("loading ")
+    })
 }
 
 /// The block id vbsp names in «Brush 12: FloatPlane: bad normal».
@@ -1056,11 +1064,11 @@ fn explain(stage: &str, lines: &[String], base: &Path, tie: &str) -> Value {
 fn explain_with_format(stage: &str, lines: &[String], _base: &Path, tie: &str, requested_v11: bool) -> Value {
     let first = lines.iter().find(|l| fatal(l)).cloned().unwrap_or_default();
     let mut e = json!({"stage": stage, "line": first, "tail": tail(lines, 12)});
-    let leaked = lines.iter().any(|l| l.to_ascii_lowercase().contains("leaked"));
+    let leaked = says_leaked(&lines);
     let limit = first.to_ascii_lowercase().contains("max_map_");
     // the block a stop is about: on its own line, or on a warning before it («no visible sides» before
     // «unbounded volume»); a limit's line names whatever block vbsp read last
-    let brush = if limit || leaked || first.is_empty() { None } else { brush_of(&first).or_else(|| lines.iter().take_while(|l| **l != first).filter_map(|l| brush_of(l)).last()) };
+    let brush = if limit || leaked || first.is_empty() { None } else { brush_of(&first).or_else(|| lines.iter().filter(|_| !first.contains("No such file")).take_while(|l| **l != first).filter_map(|l| brush_of(l)).last()) };
     if let Some(b) = brush {
         e["brush"] = json!(b);
     }
@@ -2868,7 +2876,7 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Opti
                 }
                 // the compilers exit non-zero on a real error; «Error! … Deleted.» and plane culling go on.
                 // A leak still writes a map, without visibility.
-                let bad = lines.iter().any(|l| l.to_ascii_lowercase().contains("leaked"));
+                let bad = says_leaked(&lines);
                 if code != 0 || bad || (k == 0 && !base.with_extension("bsp").is_file()) {
                     let mut e = explain_with_format(stage, &lines, base, &setup.tie_key, requested_v11);
                     // where close_work puts it when the build ends

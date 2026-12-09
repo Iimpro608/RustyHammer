@@ -72,7 +72,7 @@ fn tag(stem: &str) -> String {
 /// anything else made `_`. A name that is already so stays as it is (lower-cased). A changed one gets four hex digits
 /// of the original name after it, so «Карта» and «karta» in two folders do not overwrite each other in the game.
 pub fn game_name(stem: &str) -> String {
-    let lower = stem.trim().to_lowercase();
+    let lower = stem.to_lowercase();
     let mut out = String::new();
     for c in lower.chars() {
         if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-' {
@@ -82,6 +82,10 @@ pub fn game_name(stem: &str) -> String {
         } else if !out.ends_with('_') {
             out.push('_');
         }
+    }
+    // a name the compilers and the game already took keeps its built files
+    if out == lower && !out.is_empty() && !out.starts_with('-') && out.len() <= KEEP + 12 && !reserved(&out) {
+        return out;
     }
     // a name starting with `-` reads as an option on a command line
     let base = out.trim_matches(|c| c == '_' || c == '-');

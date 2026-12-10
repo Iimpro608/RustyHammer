@@ -438,4 +438,85 @@ mod tests {
         assert!(left["materials/rh/nowhere.vmt"].see.contains("шахматку"));
         assert!(seen_instead("sound/a.wav").contains("тишину"));
     }
+
+    #[test]
+    fn packing_and_closure_take_textures_under_unknown_keys_when_they_exist() {
+        let r = rig("anykey");
+        let proj = r.root.join("project");
+        put(
+            &proj,
+            "materials/rh/anykey.vmt",
+            b"\"LightmappedGeneric\"\n{\n\t\"$basetexture\" \"rh/anykey\"\n\t\"$sometexture\" \"rh/anykey_extra\"\n\t\"$unknown_missing\" \"rh/no_such_vtf\"\n}\n",
+        );
+        put(&proj, "materials/rh/anykey.vtf", b"any");
+        put(&proj, "materials/rh/anykey_extra.vtf", b"extra");
+        r.vfs.set_project(Some(proj));
+
+        bsp(&r.bsp, &["rh/anykey"], "{\n\"classname\" \"worldspawn\"\n}\n");
+        let p = crate::content::sendpack::plan(&r.vfs, &r.bsp, "m").unwrap();
+        let items: BTreeSet<String> = p.items.iter().map(|i| i.rel.clone()).collect();
+        for f in ["materials/rh/anykey.vmt", "materials/rh/anykey.vtf", "materials/rh/anykey_extra.vtf"] {
+            assert!(items.contains(f), "{f} in {items:?}");
+        }
+        assert!(p.missing.is_empty(), "an unknown key pointing nowhere is not reported missing: {:?}", p.missing);
+
+        let (c_items, c_gaps) = crate::content::sendpack::closure(&r.vfs, &[], &["rh/anykey".to_string()], &[], None);
+        assert!(c_items.iter().any(|i| i.rel == "materials/rh/anykey_extra.vtf"));
+        assert!(c_gaps.is_empty(), "{c_gaps:?}");
+
+        let mut own = BTreeSet::new();
+        crate::content::material_files(&r.vfs, "rh/anykey", &mut own, 0);
+        assert!(own.contains("materials/rh/anykey_extra.vtf"), "{own:?}");
+    }
+
+    #[test]
+    fn packing_and_closure_follow_dx12_fallback_to_pbr_companion_and_its_maps() {
+        let r = rig("dx12pbr");
+        let proj = r.root.join("project");
+        put(
+            &proj,
+            "materials/rh/brick.vmt",
+            b"\"LightmappedGeneric\"\r\n{\r\n\t\"$basetexture\" \"rh/brick\"\r\n\t\"$bumpmap\" \"rh/brick_normal\"\r\n\t\"$normalmapalphaenvmapmask\" \"1\"\r\n\t\"$envmap\" \"env_cubemap\"\r\n\t\">=DX120\"\r\n\t{\r\n\t\t\"$fallbackmaterial\" \"rh/brick_pbr\"\r\n\t}\r\n}\r\n",
+        );
+        put(
+            &proj,
+            "materials/rh/brick_pbr.vmt",
+            b"\"PBR_Brush\"\r\n{\r\n\t\"$basetexture\" \"rh/brick\"\r\n\t\"$bumpmap\" \"rh/brick_normalh\"\r\n\t\"$mraotexture\" \"rh/brick_mrao\"\r\n\t\"$envmap\" \"env_cubemap\"\r\n\t\"$surfaceprop\" \"brick\"\r\n\t\"$parallax\" \"1\"\r\n\t\"$parallaxdepth\" \"0.03\"\r\n\t\"$parallaxcenter\" \"0.5\"\r\n}\r\n",
+        );
+        put(&proj, "materials/rh/brick.vtf", b"col");
+        put(&proj, "materials/rh/brick_normal.vtf", b"nor");
+        put(&proj, "materials/rh/brick_mrao.vtf", b"mrao");
+        put(&proj, "materials/rh/brick_normalh.vtf", b"norh");
+        r.vfs.set_project(Some(proj));
+
+        let want = [
+            "materials/rh/brick.vmt",
+            "materials/rh/brick.vtf",
+            "materials/rh/brick_normal.vtf",
+            "materials/rh/brick_pbr.vmt",
+            "materials/rh/brick_mrao.vtf",
+            "materials/rh/brick_normalh.vtf",
+        ];
+
+        bsp(&r.bsp, &["rh/brick"], "{\n\"classname\" \"worldspawn\"\n}\n");
+        let p = crate::content::sendpack::plan(&r.vfs, &r.bsp, "m").unwrap();
+        let items: BTreeSet<String> = p.items.iter().map(|i| i.rel.clone()).collect();
+        for f in want {
+            assert!(items.contains(f), "{f} in {items:?}");
+        }
+        assert!(p.missing.is_empty(), "{:?}", p.missing);
+
+        let (c_items, c_gaps) = crate::content::sendpack::closure(&r.vfs, &[], &["rh/brick".to_string()], &[], None);
+        let c_set: BTreeSet<String> = c_items.into_iter().map(|i| i.rel).collect();
+        for f in want {
+            assert!(c_set.contains(f), "{f} in {c_set:?}");
+        }
+        assert!(c_gaps.is_empty(), "{c_gaps:?}");
+
+        let mut own = BTreeSet::new();
+        crate::content::material_files(&r.vfs, "rh/brick", &mut own, 0);
+        for f in want {
+            assert!(own.contains(f), "{f} in {own:?}");
+        }
+    }
 }

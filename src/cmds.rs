@@ -33,6 +33,9 @@ pub enum Cmd {
     ToolHole,
     ToolCutout,
     ToolShapeCut,
+    ToolModelCut,
+    /// «Проём / вырез»: one entry for every way to make a hole, the variant picked on its card.
+    ToolCut,
     ToolLadder,
     ToolDecal,
     Hollow,
@@ -67,6 +70,7 @@ pub enum Cmd {
     Isolate,
     Duplicate,
     Copy,
+    Cut,
     Paste,
     Delete,
     Group,
@@ -94,6 +98,7 @@ pub enum Cmd {
     TerrainImage,
     GroundSelect,
     GroundMaterial,
+    GroundScale,
     GroundDelete,
     GroundLay,
     GroundAdd,
@@ -115,6 +120,7 @@ pub enum Cmd {
     Heavy,
     Limits,
     OptHidden,
+    OptOverlap,
     OptDetail,
     OptPortal,
     OptFade,
@@ -138,6 +144,8 @@ pub enum Cmd {
     FileOpen,
     FileSaveAs,
     FileClose,
+    TabNext,
+    TabPrev,
     FileVersion,
     FileBackups,
     FileExport,
@@ -218,6 +226,8 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::ToolLadder, id: "tool.ladder", label: "Приставная лестница: лезть вверх по стене", words: "лестница приставная лезть залезть подняться крыша стена вверх стремянка ladder climb", icon: Icon::Ladder, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::ToolDecal, id: "tool.decal", label: "Наклейка: картинка на стену, пол или землю", words: "наклейка картинка надпись знак табличка пятно кровь граффити трещина декаль оверлей decal overlay sticker sign picture", icon: Icon::ToolDecal, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::ToolShapeCut, id: "tool.shapecut", label: "Вырезать форму: круглая дыра, по точкам, оставить только форму", words: "вырезать форму круг круглая дыра отверстие дырка люк по точкам контур многоугольник прямоугольник арка оставить только это обрезать shape cut hole circle round outline points", icon: Icon::ShapeCut, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::ToolCut, id: "tool.cut", label: "Проём / вырез: дверь, окно, отверстие, своя форма", words: "проём вырез вырезать дыра отверстие окно дверь арка ворота люк круг квадрат своя форма по точкам насквозь глубина opening hole cut window door arch", icon: Icon::ToolCut, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::ToolModelCut, id: "tool.modelcut", label: "Проём под модель: дверь или окно в стене", words: "проём под модель дверь окно вдвинуть прорезать стену вырез модель door window model opening cut", icon: Icon::ModelCut, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::ToolCutout, id: "tool.cutout", label: "Проём в стене: прямоугольник, арка, круг, овал", words: "проём дыра отверстие окно дверь арка круг круглое овал вырезать прорезать своя форма opening hole window door arch circle oval cut", icon: Icon::Cutout, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::Hollow, id: "brush.hollow", label: "Сделать блок полым", words: "полый пустой стены комната коробка hollow room walls", icon: Icon::Hollow, need: Need::Sel, keys: &[], hammer: None },
     Def { cmd: Cmd::MergeBrushes, id: "brush.merge", label: "Слить блоки в один", words: "слить объединить склеить merge join", icon: Icon::Merge, need: Need::Sel, keys: &[], hammer: None },
@@ -253,8 +263,9 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::ShowAll, id: "view.show_all", label: "Показать всё скрытое", words: "вернуть unhide", icon: Icon::Show, need: Need::Map, keys: &[alt(K::KeyH)], hammer: Some(&[k(K::KeyU)]) },
     Def { cmd: Cmd::Isolate, id: "sel.isolate", label: "Только выбранное (спрятать остальное)", words: "изолировать одно isolate", icon: Icon::Isolate, need: Need::Map, keys: &[shift(K::KeyH)], hammer: Some(&[ctrl(K::KeyH)]) },
     Def { cmd: Cmd::Duplicate, id: "sel.duplicate", label: "Копия рядом", words: "дублировать клон duplicate", icon: Icon::Copy, need: Need::Sel, keys: &[ctrl(K::KeyD)], hammer: None },
-    Def { cmd: Cmd::Copy, id: "sel.copy", label: "Копировать", words: "буфер copy", icon: Icon::ClipCopy, need: Need::Sel, keys: &[ctrl(K::KeyC)], hammer: None },
-    Def { cmd: Cmd::Paste, id: "edit.paste", label: "Вставить у курсора", words: "буфер paste", icon: Icon::Paste, need: Need::Map, keys: &[ctrl(K::KeyV)], hammer: None },
+    Def { cmd: Cmd::Copy, id: "sel.copy", label: "Копировать", words: "буфер copy другая карта", icon: Icon::ClipCopy, need: Need::Sel, keys: &[ctrl(K::KeyC)], hammer: None },
+    Def { cmd: Cmd::Cut, id: "sel.cut", label: "Вырезать", words: "буфер cut убрать перенести другая карта", icon: Icon::ClipCut, need: Need::Sel, keys: &[ctrl(K::KeyX)], hammer: None },
+    Def { cmd: Cmd::Paste, id: "edit.paste", label: "Вставить у курсора", words: "буфер paste другая карта", icon: Icon::Paste, need: Need::Map, keys: &[ctrl(K::KeyV)], hammer: None },
     Def { cmd: Cmd::Delete, id: "sel.delete", label: "Удалить", words: "убрать стереть delete", icon: Icon::Delete, need: Need::Sel, keys: &[k(K::Delete)], hammer: None },
     Def { cmd: Cmd::Group, id: "sel.group", label: "Сгруппировать", words: "связать group", icon: Icon::Group, need: Need::Sel, keys: &[ctrl(K::KeyG)], hammer: None },
     Def { cmd: Cmd::Ungroup, id: "sel.ungroup", label: "Разгруппировать", words: "развязать ungroup", icon: Icon::Ungroup, need: Need::Sel, keys: &[ctrl_shift(K::KeyG)], hammer: Some(&[ctrl(K::KeyU)]) },
@@ -274,6 +285,7 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::TerrainNew, id: "terrain.new", label: "Новый рельеф", words: "рельеф земля новая участок холм нарисовать прямоугольник displacement terrain new", icon: Icon::TerrainNew, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::GroundSelect, id: "ground.select", label: "Выбрать всю землю", words: "земля рельеф вся выбрать выделить грунт пол поверхность ground terrain select all", icon: Icon::GroundAll, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::GroundMaterial, id: "ground.material", label: "Материал всей земли…", words: "земля рельеф материал текстура вид трава грязь камень песок покрасить всю сменить ground terrain material texture", icon: Icon::GroundMaterial, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::GroundScale, id: "ground.scale", label: "Размер рисунка земли…", words: "земля рельеф размер рисунка текстуры масштаб крупнее мельче крупно мелко растянуть ground terrain texture scale size", icon: Icon::GroundMaterial, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::GroundDelete, id: "ground.delete", label: "Удалить всю землю…", words: "земля рельеф удалить убрать стереть всю ground terrain delete remove", icon: Icon::GroundDelete, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::GroundLay, id: "ground.lay", label: "Положить землю…", words: "земля рельеф положить вернуть восстановить ровная новая пол ground terrain restore lay flat", icon: Icon::GroundLay, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::GroundAdd, id: "ground.add", label: "Добавить землю…", words: "земля рельеф добавить ещё рядом ярус этаж уровень ниже выше расширить прилепить ground terrain add tier level floor", icon: Icon::GroundAdd, need: Need::Map, keys: &[], hammer: None },
@@ -300,6 +312,7 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::Palette, id: "view.palette", label: "Найти команду…", words: "палитра поиск команд", icon: Icon::Palette, need: Need::Always, keys: &[ctrl(K::KeyK), k(K::F3)], hammer: Some(&[ctrl(K::KeyK), ctrl_shift(K::KeyF)]) },
     Def { cmd: Cmd::Stats, id: "view.stats", label: "Статистика карты", words: "сколько счёт количество", icon: Icon::Stats, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::Heavy, id: "view.heavy", label: "Что тяжёлое", words: "оптимизация нагрузка тяжёлое тяжело лимиты fps швы t-junction грани блоки облегчить optimize", icon: Icon::Heavy, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::OptOverlap, id: "opt.overlap", label: "Блоки друг в друге", words: "оптимизация блоки друг в друге внутри обрезать пересечение лишний одинаковый", icon: Icon::OptOverlap, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::OptHidden, id: "opt.hidden", label: "Невидимые грани", words: "оптимизация невидимые грани пустота nodraw закрасить облегчить", icon: Icon::OptHidden, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::OptDetail, id: "opt.detail", label: "Мелкие блоки — в детали", words: "оптимизация деталь func_detail мелкие блоки облегчить", icon: Icon::OptDetail, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::OptPortal, id: "opt.portal", label: "Порталы в дверях", words: "оптимизация портал areaportal двери облегчить", icon: Icon::OptPortal, need: Need::Map, keys: &[], hammer: None },
@@ -325,6 +338,8 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::FileOpen, id: "file.open", label: "Открыть карту…", words: "файл vmf загрузить open", icon: Icon::FileOpen, need: Need::Always, keys: &[ctrl(K::KeyO)], hammer: None },
     Def { cmd: Cmd::FileSaveAs, id: "file.save_as", label: "Сохранить как…", words: "файл копия новое имя save as", icon: Icon::FileSaveAs, need: Need::Map, keys: &[ctrl_alt(K::KeyS)], hammer: None },
     Def { cmd: Cmd::FileClose, id: "file.close", label: "Закрыть карту", words: "файл начальный экран close", icon: Icon::FileClose, need: Need::Map, keys: &[ctrl(K::KeyW)], hammer: None },
+    Def { cmd: Cmd::TabNext, id: "file.tab_next", label: "Следующая вкладка", words: "вкладки карты переключить другая карта tab", icon: Icon::TabNext, need: Need::Map, keys: &[ctrl(K::Tab)], hammer: None },
+    Def { cmd: Cmd::TabPrev, id: "file.tab_prev", label: "Предыдущая вкладка", words: "вкладки карты переключить назад tab", icon: Icon::TabPrev, need: Need::Map, keys: &[ctrl_shift(K::Tab)], hammer: None },
     Def { cmd: Cmd::FileVersion, id: "file.version", label: "Сохранить версию", words: "файл копия номер v012 version", icon: Icon::FileVersion, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::FileBackups, id: "file.backups", label: "Копии карты…", words: "резервные автокопия восстановить откат backup", icon: Icon::FileBackups, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::FileExport, id: "file.export", label: "Выбранное в VMF…", words: "экспорт сохранить часть export prefab", icon: Icon::FileExport, need: Need::Map, keys: &[], hammer: None },
@@ -814,7 +829,8 @@ pub fn to_action(world: &mut World, c: Cmd) -> Option<Action> {
         }
         Cmd::ToWorld => Action::Brush(crate::brushes::BrushReq { op: "to_world".into(), ..Default::default() }),
         Cmd::TieEntity => Action::Brush(crate::brushes::BrushReq { op: "tie".into(), ..Default::default() }),
-        Cmd::Copy => Action::Copy { ids: None },
+        Cmd::Copy => Action::Copy { ids: None, brushes: None },
+        Cmd::Cut => Action::Cut,
         Cmd::Delete => Action::Delete { ids: None },
         Cmd::Group => Action::Group { ids: None, ungroup: false },
         Cmd::Ungroup => Action::Group { ids: None, ungroup: true },
@@ -838,8 +854,8 @@ pub fn to_action(world: &mut World, c: Cmd) -> Option<Action> {
         }
         Cmd::Paste => {
             // a picture copied after the editor's own last copy is what the hand means: it becomes a texture
-            let own = world.get_resource::<crate::tools::Clip>().is_some_and(|c| !c.ents.is_empty());
-            if (!own || crate::content::clip::newer_than_copy()) && crate::content::clip::may_hold_picture() {
+            let own = world.get_resource::<crate::tools::Clip>().is_some_and(|c| !c.is_empty());
+            if !crate::collab::client::shared() && (!own || crate::content::clip::newer_than_copy()) && crate::content::clip::may_hold_picture() && !crate::mapclip::system_holds_piece() {
                 let sticker = world.get_resource::<crate::ui::UiState>().is_some_and(|u| matches!(u.tool, crate::ui::Tool::Decal));
                 return Some(Action::Assets(crate::content::AssetsReq::PastePicture { png: None, sticker, or_paste: own }));
             }
@@ -858,7 +874,9 @@ pub fn to_action(world: &mut World, c: Cmd) -> Option<Action> {
         Cmd::Snap => Action::View { foliage: None, foliage_distance: None, snap: Some(!world.resource::<editor::ViewState>().snap), grid: None, angle_snap: None },
         Cmd::FileOpen => Action::App(crate::app::AppReq::Dialog { kind: crate::app::DialogKind::Open }),
         Cmd::FileSaveAs => Action::App(crate::app::AppReq::Dialog { kind: crate::app::DialogKind::SaveAs }),
-        Cmd::FileClose => Action::App(crate::app::AppReq::Close { force: false }),
+        Cmd::FileClose => Action::Tabs(crate::tabs::TabsReq::Close { index: None, path: None, choice: None }),
+        Cmd::TabNext => Action::Tabs(crate::tabs::TabsReq::Next { back: false }),
+        Cmd::TabPrev => Action::Tabs(crate::tabs::TabsReq::Next { back: true }),
         Cmd::FileVersion => Action::SaveVersion(crate::app::history::VersionReq {}),
         Cmd::FileBackups => Action::Backups(crate::app::history::BackupsReq::Show { show: Some(true) }),
         Cmd::FileExport => Action::App(crate::app::AppReq::Dialog { kind: crate::app::DialogKind::Export }),
@@ -885,20 +903,20 @@ pub fn counts(world: &World) -> (bool, usize, usize) {
     (ready, sel.ids.len(), props)
 }
 
-/// The verbs that also work on a brush selection.
+/// The verbs that also work on a brush or mixed selection.
 pub fn brush_verb(c: Cmd) -> bool {
-    matches!(c, Cmd::Delete | Cmd::Duplicate | Cmd::Hide | Cmd::Ground | Cmd::MirrorX | Cmd::MirrorY | Cmd::MirrorZ | Cmd::AlignXMin | Cmd::AlignXMid | Cmd::AlignXMax | Cmd::AlignYMin | Cmd::AlignYMid | Cmd::AlignYMax | Cmd::AlignZMin | Cmd::SpreadX | Cmd::SpreadY | Cmd::Hollow | Cmd::MergeBrushes | Cmd::SubtractBrush | Cmd::JoinBrushes | Cmd::ReachBrush | Cmd::EdgeStrip | Cmd::ToWorld | Cmd::TieEntity)
+    matches!(c, Cmd::Delete | Cmd::Duplicate | Cmd::Copy | Cmd::Cut | Cmd::Hide | Cmd::Ground | Cmd::Focus | Cmd::Group | Cmd::Ungroup | Cmd::MirrorX | Cmd::MirrorY | Cmd::MirrorZ | Cmd::AlignXMin | Cmd::AlignXMid | Cmd::AlignXMax | Cmd::AlignYMin | Cmd::AlignYMid | Cmd::AlignYMax | Cmd::AlignZMin | Cmd::SpreadX | Cmd::SpreadY | Cmd::Hollow | Cmd::MergeBrushes | Cmd::SubtractBrush | Cmd::JoinBrushes | Cmd::ReachBrush | Cmd::EdgeStrip | Cmd::ToWorld | Cmd::TieEntity)
 }
 
-/// `counts` for one command: the verbs that also work on brushes count a brush selection.
+/// `counts` for one command: the verbs that also work on brushes count both selected entities and brushes.
 pub fn counts_for(world: &World, c: Cmd) -> (bool, usize, usize) {
     let (ready, sel, props) = counts(world);
-    if sel == 0 && matches!(c, Cmd::Delete | Cmd::Deselect) && crate::groundsel::selected(world) {
+    if sel == 0 && matches!(c, Cmd::Delete | Cmd::Deselect | Cmd::Copy | Cmd::Cut) && crate::groundsel::selected(world) {
         return (ready, world.resource::<crate::groundsel::GroundSel>().ids.len(), props);
     }
-    if sel == 0 && brush_verb(c) {
+    if brush_verb(c) {
         let brushes = world.get_resource::<crate::brushes::BrushSel>().map_or(0, |b| b.ids.len());
-        return (ready, brushes, props);
+        return (ready, sel + brushes, props);
     }
     (ready, sel, props)
 }
@@ -933,6 +951,22 @@ mod tests {
                     assert_eq!(reserved(key), None, "{}", d.id);
                 }
             }
+        }
+    }
+
+    /// A command without a row in `DEFS` takes the editor down the first time a menu, the key list or a hint
+    /// looks it up; the enum has no list of its variants, so they are read from this file.
+    #[test]
+    fn every_command_has_a_definition() {
+        let src = include_str!("cmds.rs");
+        let body = src.split("pub enum Cmd {").nth(1).and_then(|s| s.split('}').next()).expect("the enum");
+        let defined: std::collections::HashSet<String> = DEFS.iter().map(|d| format!("{:?}", d.cmd)).collect();
+        let variants: Vec<&str> = body.lines().map(|l| l.trim().trim_end_matches(',')).filter(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with('#')).collect();
+        assert!(variants.len() > 50, "the enum was not read: {variants:?}");
+        let missing: Vec<&&str> = variants.iter().filter(|v| !defined.contains(**v)).collect();
+        assert!(missing.is_empty(), "commands without a definition: {missing:?}");
+        for d in DEFS {
+            assert!(std::ptr::eq(def(d.cmd), d), "{} is defined twice", d.id);
         }
     }
 

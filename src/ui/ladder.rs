@@ -20,6 +20,13 @@ pub struct LadderUi {
     pub warns: Option<(u64, Vec<String>)>,
 }
 
+impl LadderUi {
+    /// The ladder being dragged out goes.
+    pub fn drop_held(&mut self) {
+        self.drag = None;
+        self.warns = None;
+    }
+}
 #[derive(Clone)]
 pub struct Drag {
     /// Where the wall was pressed, its normal and its top.

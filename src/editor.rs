@@ -75,6 +75,9 @@ pub enum Kind {
     Marker([u8; 3]),
 }
 
+#[derive(Component, Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct EntPose(pub crate::model::ModelPose);
+
 #[derive(Component)]
 pub struct WorldPart(pub Layer);
 
@@ -101,6 +104,8 @@ pub struct Ents {
     pub thing: HashMap<u64, crate::modes::Thing>,
     /// Helpers a card stands for (the counter of «По счёту»): never drawn or picked in the view.
     pub backstage: HashSet<u64>,
+    /// Active non-rest skeleton pose per spawned model entity (for raycasts and bounds).
+    pub poses: HashMap<u64, crate::model::ModelPose>,
 }
 
 #[derive(Resource, Default)]
@@ -131,15 +136,23 @@ const CHANGED: &str = "Этот шаг уже не отменить: карта 
 
 impl SolidChange {
     /// The owner to put the brush back under: its entity while it is still the one the step knew (same
-    /// class), or the same entity written anew from `shells` once a save dropped it.
-    fn owner_now(&self, doc: &crate::doc::Doc, shells: &[Shell]) -> Option<crate::doc::SolidOwner> {
+    /// class), or the same entity written anew from `shells` once a save dropped it. `heads` are the step's own
+    /// key changes: a class the step itself changed is not someone else's entity.
+    fn owner_now(&self, doc: &crate::doc::Doc, shells: &[Shell], heads: &[(u64, crate::doc::Head, crate::doc::Head)]) -> Option<crate::doc::SolidOwner> {
         let crate::doc::SolidOwner::Entity(e) = &self.owner else { return Some(self.owner.clone()) };
         let shell = shells.iter().find(|s| s.0 == *e).map(|s| &s.1);
         let class = |h: &crate::doc::Head| h.get("classname").map(str::to_ascii_lowercase);
+        // the same keys and outputs as one side of the step's own change, not merely the same class
+        let keys = |h: &crate::doc::Head| {
+            let mut kv: Vec<(String, String)> = h.kv.iter().filter(|(k, _)| k != "id").map(|(k, v)| (k.to_ascii_lowercase(), v.clone())).collect();
+            kv.sort();
+            (kv, h.conn.clone())
+        };
+        let own = |now: &crate::doc::Head| heads.iter().any(|(id, b, a)| id == e && [b, a].iter().any(|h| keys(h) == keys(now)));
         if doc.has_slot(*e) || doc.head(*e).is_some() {
             let now = doc.head(*e)?;
             return match shell {
-                Some(h) if class(h) != class(&now) => None,
+                Some(h) if class(h) != class(&now) && !own(&now) => None,
                 _ if doc.has_slot(*e) => Some(self.owner.clone()),
                 // brought back earlier in this same step
                 _ => Some(crate::doc::SolidOwner::New { id: *e, kv: now.kv.into_iter().filter(|(k, _)| k != "id").collect(), conn: now.conn }),
@@ -168,7 +181,15 @@ pub struct Group {
     /// The brush entities whose brushes the step changes, as they were before it: keyvalues and every child
     /// block but the brushes. A save drops an entity whose last brush went; undo writes it again from this.
     pub shells: Vec<Shell>,
+    /// Groups («Сгруппировать») created atomically by this step (canonical sorted member id lists).
+    pub groups: Vec<Vec<u64>>,
+    /// Strict atomic ground-size transaction: requires exact server seq and full solid states in Online.
+    pub strict_ground_size: bool,
+    /// Unique id of a strict step so a server refusal can unwind its exact undo/redo entry.
+    pub strict_id: Option<u64>,
 }
+
+static STRICT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl Group {
     /// Text the step holds, about what it costs in memory.
@@ -180,6 +201,7 @@ impl Group {
             + self.solids.iter().map(|c| s(&c.before) + s(&c.after) + 48).sum::<usize>()
             + self.heads.iter().map(|(_, a, b)| head(a) + head(b) + 16).sum::<usize>()
             + self.shells.iter().map(|(_, h, r)| head(h) + r.len() + 16).sum::<usize>()
+            + self.groups.iter().map(|ids| ids.len() * std::mem::size_of::<u64>() + 24).sum::<usize>()
     }
 }
 
@@ -397,21 +419,56 @@ pub fn kind_of(e: &Ent) -> Kind {
     }
 }
 
+/// The pose the game shows the prop in. vbsp bakes a prop_static from the vertices as stored (the rest pose);
+/// every other prop is an animating entity and stands in frame 0 of its first sequence, which on many models
+/// turns the root bone (a model made in Blender often lies a quarter turn off its rest pose there).
+pub fn pose_of(e: &Ent) -> crate::model::ModelPose {
+    let class = e.class();
+    if crate::things::is_regular_prop_class(class) && !class.eq_ignore_ascii_case("prop_static") {
+        crate::model::ModelPose::Seq0
+    } else {
+        crate::model::ModelPose::Rest
+    }
+}
+
 /// Spawns the visual of one model at a transform; returns the root. Used for map props, the placement
 /// preview and catalogue thumbnails.
 pub fn spawn_model(world: &mut World, path: &str, skin: usize, tf: Transform, layers: Option<RenderLayers>) -> Entity {
-    spawn_model_with(world, path, skin, &[], (tf, Visibility::default()), layers)
+    spawn_model_with(world, path, skin, &[], crate::model::ModelPose::Rest, (tf, Visibility::default()), layers)
+}
+
+/// [`spawn_model`] in the pose the model will stand in once placed with its default class: a model that can
+/// be a prop_static at rest, any other as the animating prop it becomes ([`pose_of`]).
+pub fn spawn_placed_model(world: &mut World, path: &str, tf: Transform) -> Entity {
+    let e = spawn_model(world, path, 0, tf, None);
+    let posed = world.get_resource::<Lib>().and_then(|l| l.models.get(path)).is_some_and(|m| m.info.ok && (!m.info.static_prop || m.info.physics_only));
+    if !posed {
+        return e;
+    }
+    world.entity_mut(e).despawn();
+    spawn_model_with(world, path, 0, &[], crate::model::ModelPose::Seq0, (tf, Visibility::default()), None)
 }
 
 /// [`spawn_model`] with the root's own components given at once, so the root is not moved between
 /// archetypes as they are added one by one. `swaps` put other materials on the parts of some textures.
-fn spawn_model_with(world: &mut World, path: &str, skin: usize, swaps: &[crate::slots::Swap], root: impl Bundle, layers: Option<RenderLayers>) -> Entity {
+fn spawn_model_with(
+    world: &mut World,
+    path: &str,
+    skin: usize,
+    swaps: &[crate::slots::Swap],
+    pose: crate::model::ModelPose,
+    root: impl Bundle,
+    layers: Option<RenderLayers>,
+) -> Entity {
     world.resource_scope(|world, mut lib: Mut<Lib>| {
         let mut over: Vec<(usize, Handle<WfMaterial>)> = Vec::new();
         world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
             world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
                 world.resource_scope(|_, mut mats: Mut<Assets<WfMaterial>>| {
                     lib.ensure(&[path.to_string()], &mut images, &mut meshes, &mut mats);
+                    if pose == crate::model::ModelPose::Seq0 {
+                        lib.ensure_seq0(path, &mut meshes);
+                    }
                     // a swap made for another state of the model is not drawn: the build leaves it out too
                     let fit: Vec<&crate::slots::Swap> = swaps.iter().filter(|s| crate::slots::fits(s, &lib.models[path].info.textures)).collect();
                     for s in fit {
@@ -427,10 +484,11 @@ fn spawn_model_with(world: &mut World, path: &str, skin: usize, swaps: &[crate::
             .iter()
             .enumerate()
             .map(|(i, (m, aabb, skins))| {
+                let (m, aabb) = rt.mesh_part(pose, i).unwrap_or_else(|| (m.clone(), *aabb));
                 let tex = rt.info.part_tex.get(i).and_then(|t| t.get(skin).or_else(|| t.first())).copied();
                 let own = skins.get(skin).or_else(|| skins.first()).cloned().unwrap();
                 let mat = tex.and_then(|t| over.iter().find(|(k, _)| *k == t)).map(|(_, h)| h.clone()).unwrap_or(own);
-                (m.clone(), *aabb, mat)
+                (m, aabb, mat)
             })
             .collect();
         let root = world.spawn(root).id();
@@ -450,23 +508,24 @@ fn spawn_model_with(world: &mut World, path: &str, skin: usize, swaps: &[crate::
 fn spawn_ent(world: &mut World, id: u64, e: &Ent) -> Entity {
     let tf = ent_transform(e);
     let kind = kind_of(e);
+    let pose = pose_of(e);
     let vis = if world.resource::<ViewState>().hidden.contains(&id) { Visibility::Hidden } else { Visibility::default() };
-    let bundle = (tf, vis, EntRoot { id }, kind.clone());
+    let bundle = (tf, vis, EntRoot { id }, kind.clone(), EntPose(pose));
     let root = match &kind {
-        Kind::Model { path, skin, mats } => spawn_model_with(world, path, *skin, mats, bundle, None),
+        Kind::Model { path, skin, mats } => spawn_model_with(world, path, *skin, mats, pose, bundle, None),
         // drawn as icons over the view; the pick box stands in for the body
         Kind::Marker(_) => world.spawn(bundle).id(),
     };
-    update_pick(world, id, &tf, &kind);
+    update_pick(world, id, &tf, &kind, pose);
     root
 }
 
-fn update_pick(world: &mut World, id: u64, tf: &Transform, kind: &Kind) {
+fn update_pick(world: &mut World, id: u64, tf: &Transform, kind: &Kind, pose: crate::model::ModelPose) {
     let (model, lmin, lmax) = match kind {
         Kind::Model { path, .. } => {
             let lib = world.resource::<Lib>();
-            let info = &lib.models[path].info;
-            (Some(path.clone()), info.min, info.max)
+            let (lo, hi) = lib.models[path].bounds_for(pose);
+            (Some(path.clone()), lo, hi)
         }
         Kind::Marker(_) => {
             let (lo, hi) = world.resource::<Editor>().doc.get(id).map_or((Vec3::splat(-8.0), Vec3::splat(8.0)), |e| crate::things::marker_bounds(e.class()));
@@ -486,6 +545,11 @@ fn update_pick(world: &mut World, id: u64, tf: &Transform, kind: &Kind) {
     let marker = model.is_none();
     let mut ents = world.resource_mut::<Ents>();
     ents.pick.insert(id, PickInfo { world_from_local: m, model, lo, hi, local_min: lmin, local_max: lmax });
+    if !marker && pose != crate::model::ModelPose::Rest {
+        ents.poses.insert(id, pose);
+    } else {
+        ents.poses.remove(&id);
+    }
     ents.layer.insert(id, layer);
     ents.thing.insert(id, thing);
     if mine {
@@ -524,6 +588,9 @@ pub fn relayer(world: &mut World) {
 
 /// Brings the visual of one entity in line with the document.
 pub fn sync(world: &mut World, id: u64) {
+    if !world.contains_resource::<Ents>() {
+        return;
+    }
     let want = {
         let ed = world.resource::<Editor>();
         if ed.doc.is_point(id) { ed.doc.get(id).cloned() } else { None }
@@ -541,15 +608,21 @@ pub fn sync(world: &mut World, id: u64) {
             ents.mine.remove(&id);
             ents.markers.remove(&id);
             ents.backstage.remove(&id);
+            ents.poses.remove(&id);
         }
         (have, Some(e)) => {
             let kind = kind_of(&e);
+            if matches!(kind, Kind::Model { .. }) && !world.contains_resource::<Lib>() {
+                return;
+            }
+            let pose = pose_of(&e);
             if let Some(root) = have {
-                let same = world.get::<Kind>(root).map(|k| *k == kind).unwrap_or(false);
+                let same = world.get::<Kind>(root).map(|k| *k == kind).unwrap_or(false)
+                    && world.get::<EntPose>(root).map(|p| p.0 == pose).unwrap_or(false);
                 if same {
                     let tf = ent_transform(&e);
                     world.entity_mut(root).insert(tf);
-                    update_pick(world, id, &tf, &kind);
+                    update_pick(world, id, &tf, &kind, pose);
                     return;
                 }
                 world.entity_mut(root).despawn();
@@ -617,95 +690,7 @@ pub fn apply_stroke(world: &mut World, label: &str, states: Vec<(u64, Option<Ent
 
 /// [`apply_stroke`] with keyvalues and outputs of brush entities in the same step: (id, before, after).
 pub fn apply_full(world: &mut World, label: &str, states: Vec<(u64, Option<Ent>)>, heads: Vec<(u64, crate::doc::Head, crate::doc::Head)>, stroke: Option<u64>) -> Result<Vec<u64>, String> {
-    if states.is_empty() && heads.is_empty() {
-        return Ok(Vec::new());
-    }
-    crate::collab::client::allow_edit(world)?;
-    let mut changes = Vec::new();
-    let mut brushes = Vec::new();
-    let mut states = states;
-    let wait = crate::collab::client::waiting_for_ids(world);
-    {
-        let mut ed = world.resource_mut::<Editor>();
-        crate::ladder::follow(&mut ed.doc, &mut states);
-        if wait { check_existing(&ed.doc, &states, &[])?; }
-        for (id, after) in states {
-            let before = ed.doc.get(id).cloned();
-            if before.is_some() && after.is_none() && !ed.doc.is_point(id) {
-                return Err(format!("{id}: a brush entity goes away with its brushes"));
-            }
-            if before == after {
-                continue;
-            }
-            changes.push(Change { id, before, after });
-        }
-        for (i, (id, _, h)) in heads.iter().enumerate() {
-            match ed.doc.set_head(*id, h) {
-                Ok(s) => brushes.extend(s),
-                Err(e) => {
-                    for (id, before, _) in heads[..i].iter().rev() {
-                        let _ = ed.doc.set_head(*id, before);
-                    }
-                    return Err(e);
-                }
-            }
-        }
-        for (k, c) in changes.iter().enumerate() {
-            if let Err(e) = ed.doc.put(c.id, c.after.clone()) {
-                for c in changes[..k].iter().rev() {
-                    let _ = ed.doc.put(c.id, c.before.clone());
-                }
-                for (id, before, _) in heads.iter().rev() {
-                    let _ = ed.doc.set_head(*id, before);
-                }
-                return Err(e);
-            }
-        }
-        if !changes.is_empty() || !heads.is_empty() {
-            ed.revision += 1;
-        }
-        for c in &changes {
-            ed.retouch(c.id, &c.before);
-        }
-        // the step keeps what the document holds now (its id key, what retouch added): shared editing goes
-        // back over a step only while the things are as it left them, compared with this
-        for c in changes.iter_mut() {
-            c.after = ed.doc.get(c.id).cloned();
-        }
-    }
-    if !brushes.is_empty() {
-        crate::brushes::changed(world, &brushes);
-    }
-    let ids: Vec<u64> = changes.iter().map(|c| c.id).collect();
-    for id in &ids {
-        sync(world, *id);
-    }
-    {
-        let mut sel = world.resource_mut::<Selection>();
-        for c in &changes {
-            if c.after.is_none() {
-                sel.ids.remove(&c.id);
-            }
-        }
-    }
-    if !changes.is_empty() || !heads.is_empty() {
-        let mut h = world.resource_mut::<History>();
-        h.redo.clear();
-        h.branch += 1;
-        match h.undo.last_mut() {
-            Some(g) if stroke.is_some() && g.stroke == stroke && g.label == label => {
-                g.changes.extend(changes);
-                for (id, before, after) in heads {
-                    match g.heads.iter_mut().find(|c| c.0 == id) {
-                        Some(c) => c.2 = after,
-                        None => g.heads.push((id, before, after)),
-                    }
-                }
-            }
-            _ => h.undo.push(Group { label: label.to_string(), changes, solids: Vec::new(), stroke, forget: Vec::new(), world: Vec::new(), heads, cordons: None, shells: Vec::new() }),
-        }
-    }
-    Ok(ids)
+    apply_mixed_inner(world, label, states, Vec::new(), heads, stroke, Vec::new(), None).map(|(_, _, ids)| ids)
 }
 
 /// Keyvalues of brush entities changed as part of the last undo step (their brushes moved in it).
@@ -738,7 +723,7 @@ pub fn join_heads(world: &mut World, heads: Vec<(u64, crate::doc::Head, crate::d
         None => {
             h.redo.clear();
             h.branch += 1;
-            h.undo.push(Group { label: "Ключи".into(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new(), heads, cordons: None, shells: Vec::new() });
+            h.undo.push(Group { label: "Ключи".into(), heads, ..Default::default() });
         }
     }
     Ok(())
@@ -787,7 +772,7 @@ pub fn join_states(world: &mut World, states: Vec<(u64, Option<Ent>)>) -> Result
         None => {
             h.redo.clear();
             h.branch += 1;
-            h.undo.push(Group { label: "Счёт".into(), changes, solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new(), heads: Vec::new(), cordons: None, shells: Vec::new() });
+            h.undo.push(Group { label: "Счёт".into(), changes, ..Default::default() });
         }
     }
     Ok(())
@@ -795,7 +780,32 @@ pub fn join_states(world: &mut World, states: Vec<(u64, Option<Ent>)>) -> Result
 
 /// Point entities and brushes changed as one undo step: (id, new state) for each.
 pub fn apply_mixed(world: &mut World, label: &str, ents: Vec<(u64, Option<Ent>)>, solids: Vec<(u64, Option<String>, crate::doc::SolidOwner)>) -> Result<(), String> {
-    apply_mixed_stroke(world, label, ents, solids, None)
+    apply_mixed_inner(world, label, ents, solids, Vec::new(), None, Vec::new(), None).map(|_| ())
+}
+
+/// Like [`apply_mixed`], marking the undo step as a strict structural ground-size transaction.
+/// Returns the step's unique `strict_id` if anything changed, or `None` for a no-op.
+pub fn apply_mixed_strict(
+    world: &mut World,
+    label: &str,
+    ents: Vec<(u64, Option<Ent>)>,
+    solids: Vec<(u64, Option<String>, crate::doc::SolidOwner)>,
+) -> Result<Option<u64>, String> {
+    let sid = STRICT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (_, changed, _) = apply_mixed_inner(world, label, ents, solids, Vec::new(), None, Vec::new(), Some(sid))?;
+    Ok(changed.then_some(sid))
+}
+
+/// Like [`apply_mixed`], also creating `groups` atomically inside the same revision and undo step.
+/// Returns the number of groups actually created.
+pub fn apply_mixed_groups(
+    world: &mut World,
+    label: &str,
+    ents: Vec<(u64, Option<Ent>)>,
+    solids: Vec<(u64, Option<String>, crate::doc::SolidOwner)>,
+    groups: Vec<Vec<u64>>,
+) -> Result<usize, String> {
+    apply_mixed_inner(world, label, ents, solids, Vec::new(), None, groups, None).map(|(n, _, _)| n)
 }
 
 fn check_existing(doc: &Doc, ents: &[(u64, Option<Ent>)], solids: &[(u64, Option<String>, crate::doc::SolidOwner)]) -> Result<(), String> {
@@ -822,18 +832,40 @@ pub fn apply_mixed_stroke(
     solids: Vec<(u64, Option<String>, crate::doc::SolidOwner)>,
     stroke: Option<u64>,
 ) -> Result<(), String> {
-    if ents.is_empty() && solids.is_empty() {
-        return Ok(());
+    apply_mixed_inner(world, label, ents, solids, Vec::new(), stroke, Vec::new(), None).map(|_| ())
+}
+
+fn apply_mixed_inner(
+    world: &mut World,
+    label: &str,
+    ents: Vec<(u64, Option<Ent>)>,
+    solids: Vec<(u64, Option<String>, crate::doc::SolidOwner)>,
+    heads: Vec<(u64, crate::doc::Head, crate::doc::Head)>,
+    stroke: Option<u64>,
+    groups: Vec<Vec<u64>>,
+    strict_id: Option<u64>,
+) -> Result<(usize, bool, Vec<u64>), String> {
+    if ents.is_empty() && solids.is_empty() && heads.is_empty() {
+        return Ok((0, false, Vec::new()));
     }
     crate::collab::client::allow_edit(world)?;
     let mut changes = Vec::new();
     let mut sch = Vec::new();
+    let mut head_changes: Vec<(u64, crate::doc::Head, crate::doc::Head)> = Vec::new();
+    let mut head_brushes: Vec<u64> = Vec::new();
     let mut shells: Vec<Shell> = Vec::new();
     let mut ents = ents;
+    let mut solids = solids;
+    let mut heads = heads;
+    let mut groups = groups;
     let wait = crate::collab::client::waiting_for_ids(world);
-    {
+    let door_infos = crate::modeldoor::preload_infos(world, &ents, &solids, &heads);
+    let mut added_groups: Vec<Vec<u64>> = Vec::new();
+    let mut group_res = world.remove_resource::<crate::tools::Groups>();
+    let apply_res: Result<(), String> = (|| {
         let mut ed = world.resource_mut::<Editor>();
         crate::ladder::follow(&mut ed.doc, &mut ents);
+        crate::modeldoor::follow(&mut ed.doc, &door_infos, &mut ents, &mut solids, &mut heads, &mut groups)?;
         if wait { check_existing(&ed.doc, &ents, &solids)?; }
         for (id, after) in ents {
             let before = ed.doc.get(id).cloned();
@@ -859,6 +891,11 @@ pub fn apply_mixed_stroke(
                 sch.push(SolidChange { id, before, after, owner });
             }
         }
+        for (id, before, after) in heads {
+            if before != after {
+                head_changes.push((id, before, after));
+            }
+        }
         // all of it or none: what went in is taken back when a later part fails
         let mut put = 0;
         let mut res = changes.iter().try_for_each(|c| {
@@ -880,16 +917,49 @@ pub fn apply_mixed_stroke(
                 Ok(())
             });
         }
+        // after the brushes: a new brush entity lives in its brushes
+        let mut heads_done = 0;
+        if res.is_ok() {
+            res = head_changes.iter().try_for_each(|(id, _, h)| {
+                let s = ed.doc.set_head(*id, h)?;
+                head_brushes.extend(s);
+                heads_done += 1;
+                Ok(())
+            });
+        }
+        let mut before_groups = None;
+        if res.is_ok() && !groups.is_empty() {
+            let gr = group_res.get_or_insert_with(Default::default);
+            before_groups = Some((gr.list.clone(), gr.of.clone()));
+            added_groups = gr.add_groups(&ed.doc, &groups);
+            if !added_groups.is_empty() {
+                res = crate::tools::persist_groups(gr, &mut ed.doc);
+            }
+        }
         if let Err(e) = res {
+            if let (Some(gr), Some((list, of))) = (group_res.as_mut(), before_groups) {
+                gr.list = list;
+                gr.of = of;
+            }
+            for (id, before, _) in head_changes[..heads_done].iter().rev() {
+                let _ = ed.doc.set_head(*id, before);
+            }
             for c in done.into_iter().rev() {
                 let _ = ed.doc.put_solid(c.id, c.before.clone());
+                if c.before.is_none() {
+                    ed.doc.discard_refused_slot(&crate::doc::NetKey::Solid(c.id));
+                }
             }
             for c in changes[..put].iter().rev() {
                 let _ = ed.doc.put(c.id, c.before.clone());
+                if c.before.is_none() {
+                    ed.doc.discard_refused_slot(&crate::doc::NetKey::Ent(c.id));
+                }
             }
+            ed.doc.prune_unchanged_net();
             return Err(e);
         }
-        if !changes.is_empty() || !sch.is_empty() {
+        if !changes.is_empty() || !sch.is_empty() || !head_changes.is_empty() || !added_groups.is_empty() {
             ed.revision += 1;
         }
         for c in &changes {
@@ -898,30 +968,50 @@ pub fn apply_mixed_stroke(
         for c in changes.iter_mut() {
             c.after = ed.doc.get(c.id).cloned();
         }
+        Ok(())
+    })();
+    if let Some(gr) = group_res {
+        world.insert_resource(gr);
     }
-    for c in &changes {
-        sync(world, c.id);
+    apply_res?;
+    let ids: Vec<u64> = changes.iter().map(|c| c.id).collect();
+    for id in &ids {
+        sync(world, *id);
     }
-    let sids: Vec<u64> = sch.iter().map(|c| c.id).collect();
-    {
+    let mut sids: Vec<u64> = sch.iter().map(|c| c.id).collect();
+    for id in head_brushes {
+        if !sids.contains(&id) {
+            sids.push(id);
+        }
+    }
+    if !sids.is_empty() {
         let _s = info_span!("brushes_changed", n = sids.len()).entered();
         crate::brushes::changed(world, &sids);
     }
-    {
-        let mut sel = world.resource_mut::<Selection>();
+    if let Some(mut sel) = world.get_resource_mut::<Selection>() {
         for c in &changes {
             if c.after.is_none() {
                 sel.ids.remove(&c.id);
             }
         }
     }
-    if !changes.is_empty() || !sch.is_empty() {
+    if let Some(mut bs) = world.get_resource_mut::<crate::brushes::BrushSel>() {
+        for c in &sch {
+            if c.after.is_none() {
+                bs.ids.remove(&c.id);
+            }
+        }
+    }
+    let group_count = added_groups.len();
+    let changed = !changes.is_empty() || !sch.is_empty() || !head_changes.is_empty() || !added_groups.is_empty();
+    if changed {
         let mut h = world.resource_mut::<History>();
         h.redo.clear();
         h.branch += 1;
         match h.undo.last_mut() {
-            Some(g) if stroke.is_some() && g.stroke == stroke && g.label == label => {
+            Some(g) if strict_id.is_none() && !g.strict_ground_size && stroke.is_some() && g.stroke == stroke && g.label == label => {
                 g.changes.extend(changes);
+                g.groups.extend(added_groups);
                 for sh in shells {
                     if !g.shells.iter().any(|s| s.0 == sh.0) {
                         g.shells.push(sh);
@@ -937,11 +1027,28 @@ pub fn apply_mixed_stroke(
                         }
                     }
                 }
+                for (id, before, after) in head_changes {
+                    match g.heads.iter_mut().find(|c| c.0 == id) {
+                        Some(c) => c.2 = after,
+                        None => g.heads.push((id, before, after)),
+                    }
+                }
             }
-            _ => h.undo.push(Group { label: label.to_string(), changes, solids: sch, stroke, forget: Vec::new(), world: Vec::new(), heads: Vec::new(), cordons: None, shells }),
+            _ => h.undo.push(Group {
+                label: label.to_string(),
+                changes,
+                solids: sch,
+                heads: head_changes,
+                stroke,
+                shells,
+                groups: added_groups,
+                strict_ground_size: strict_id.is_some(),
+                strict_id,
+                ..Default::default()
+            }),
         }
     }
-    Ok(())
+    Ok((group_count, changed, ids))
 }
 
 /// A world keyvalue (the sky) changed as one undo step.
@@ -968,7 +1075,7 @@ pub fn apply_world_key_stroke(world: &mut World, label: &str, key: &str, value: 
     h.branch += 1;
     match h.undo.last_mut() {
         Some(g) if stroke.is_some() && g.stroke == stroke && g.label == label => g.world.push((key.to_string(), before, value)),
-        _ => h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke, forget: Vec::new(), world: vec![(key.to_string(), before, value)], heads: Vec::new(), cordons: None, shells: Vec::new() }),
+        _ => h.undo.push(Group { label: label.to_string(), stroke, world: vec![(key.to_string(), before, value)], ..Default::default() }),
     }
     Ok(())
 }
@@ -988,7 +1095,7 @@ pub fn queue_forget(world: &mut World, label: &str, keys: Vec<String>, join_last
         _ => {
             h.redo.clear();
             h.branch += 1;
-            h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: keys, world: Vec::new(), heads: Vec::new(), cordons: None, shells: Vec::new() });
+            h.undo.push(Group { label: label.to_string(), forget: keys, ..Default::default() });
         }
     }
 }
@@ -1019,7 +1126,7 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
         let ed = world.resource::<Editor>();
         g.solids.iter().find_map(|c| {
             let state = if redo { &c.after } else { &c.before };
-            if state.is_none() || ed.doc.solid_owner(c.id).is_some() || c.owner_now(&ed.doc, &g.shells).is_some() {
+            if state.is_none() || ed.doc.solid_owner(c.id).is_some() || c.owner_now(&ed.doc, &g.shells, &g.heads).is_some() {
                 return None;
             }
             let there = c.owner.entity().is_some_and(|e| ed.doc.has_slot(e) || ed.doc.head(e).is_some());
@@ -1039,12 +1146,19 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
         if redo { h.redo.push(g) } else { h.undo.push(g) }
         return None;
     }
+    let strict_base = (g.strict_ground_size && crate::collab::client::active(world)).then(|| crate::collab::client::current_seq(world));
     let mut head_brushes: Vec<u64> = Vec::new();
-    let applied = {
+    let mut group_res = if !g.groups.is_empty() {
+        Some(world.remove_resource::<crate::tools::Groups>().unwrap_or_default())
+    } else {
+        None
+    };
+    let apply_err: Option<String> = {
         let mut ed = world.resource_mut::<Editor>();
         // all of the step or none of it: what went in is taken back in reverse when a part fails
         let mut back: Vec<Back> = Vec::new();
         let mut touched: Vec<(u64, Option<Ent>)> = Vec::new();
+        let mut before_groups = None;
         let res = (|| -> Result<(), String> {
             // one step may change an entity more than once (a stroke): undo walks back, redo forward
             let order: Box<dyn Iterator<Item = &Change>> = if redo { Box::new(g.changes.iter()) } else { Box::new(g.changes.iter().rev()) };
@@ -1063,8 +1177,16 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
             }
             let order: Box<dyn Iterator<Item = &SolidChange>> = if redo { Box::new(g.solids.iter()) } else { Box::new(g.solids.iter().rev()) };
             for c in order {
-                let state = if redo { c.after.clone() } else { c.before.clone() };
+                let mut state = if redo { c.after.clone() } else { c.before.clone() };
                 let prev = ed.doc.solid(c.id).map(str::to_string);
+                // in shared editing others may have worked the same ground since: a stroke puts back its own numbers
+                if crate::collab::client::shared() && !g.strict_ground_size {
+                    if let Some(t) = prev.as_deref().filter(|p| Some(*p) != (if redo { c.before.as_deref() } else { c.after.as_deref() })) {
+                        if let Some(merged) = crate::collab::client::ground_step(t, c.before.as_deref(), c.after.as_deref(), redo) {
+                            state = Some(merged);
+                        }
+                    }
+                }
                 if let Some(now) = ed.doc.solid_owner(c.id) {
                     // a brush moved under another entity since: its old text does not belong there
                     if now.entity() != c.owner.entity() {
@@ -1072,7 +1194,7 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
                     }
                     ed.doc.put_solid(c.id, state)?;
                 } else if let Some(t) = state {
-                    let o = c.owner_now(&ed.doc, &g.shells).ok_or(GONE)?;
+                    let o = c.owner_now(&ed.doc, &g.shells, &g.heads).ok_or(GONE)?;
                     if let (crate::doc::SolidOwner::New { id, .. }, Some(sh)) = (&o, g.shells.iter().find(|s| Some(s.0) == c.owner.entity())) {
                         if !ed.doc.has_slot(*id) {
                             back.push(Back::Extra(*id, ed.doc.extra(*id).map(str::to_string)));
@@ -1098,6 +1220,17 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
                 back.push(Back::Cordons(ed.doc.cordons_text()));
                 ed.doc.set_cordons(if redo { after.clone() } else { before.clone() });
             }
+            if let Some(gr) = group_res.as_mut() {
+                before_groups = Some((gr.list.clone(), gr.of.clone()));
+                let changed = if redo {
+                    !gr.add_groups(&ed.doc, &g.groups).is_empty()
+                } else {
+                    gr.remove_groups(&g.groups)
+                };
+                if changed {
+                    crate::tools::persist_groups(gr, &mut ed.doc)?;
+                }
+            }
             Ok(())
         })();
         match res {
@@ -1105,15 +1238,31 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
                 for (id, prev) in &touched {
                     ed.retouch(*id, prev);
                 }
-                true
+                None
             }
             Err(e) => {
                 warn!("undo: step «{}» not applied, taken back: {e}", g.label);
+                if let (Some(gr), Some((list, of))) = (group_res.as_mut(), before_groups) {
+                    gr.list = list;
+                    gr.of = of;
+                }
                 for b in back.into_iter().rev() {
                     let _ = match b {
-                        Back::Ent(id, prev) => ed.doc.put(id, prev),
+                        Back::Ent(id, prev) => {
+                            let r = ed.doc.put(id, prev.clone());
+                            if prev.is_none() {
+                                ed.doc.discard_refused_slot(&crate::doc::NetKey::Ent(id));
+                            }
+                            r
+                        }
                         Back::World(k, prev) => ed.doc.set_world_key(&k, prev),
-                        Back::Solid(id, prev) => ed.doc.put_solid(id, prev),
+                        Back::Solid(id, prev) => {
+                            let r = ed.doc.put_solid(id, prev.clone());
+                            if prev.is_none() {
+                                ed.doc.discard_refused_slot(&crate::doc::NetKey::Solid(id));
+                            }
+                            r
+                        }
                         Back::Head(id, prev) => ed.doc.set_head(id, &prev).map(|_| ()),
                         Back::Extra(id, prev) => {
                             ed.doc.set_extra(id, prev.unwrap_or_default());
@@ -1125,13 +1274,17 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
                         }
                     };
                 }
-                false
+                ed.doc.prune_unchanged_net();
+                Some(if e.starts_with("группы не записаны:") { e } else { CHANGED.to_string() })
             }
         }
     };
-    if !applied {
+    if let Some(gr) = group_res {
+        world.insert_resource(gr);
+    }
+    if let Some(why) = apply_err {
         let mut h = world.resource_mut::<History>();
-        h.failed = Some(CHANGED.to_string());
+        h.failed = Some(why);
         if redo { h.redo.push(g) } else { h.undo.push(g) }
         return None;
     }
@@ -1162,8 +1315,7 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
             sync(world, c.id);
         }
     }
-    {
-        let mut sel = world.resource_mut::<Selection>();
+    if let Some(mut sel) = world.get_resource_mut::<Selection>() {
         for c in &g.changes {
             let exists = if redo { c.after.is_some() } else { c.before.is_some() };
             if !exists {
@@ -1171,8 +1323,16 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
             }
         }
     }
+    if let Some(mut bs) = world.get_resource_mut::<crate::brushes::BrushSel>() {
+        for c in &g.solids {
+            let exists = if redo { c.after.is_some() } else { c.before.is_some() };
+            if !exists {
+                bs.ids.remove(&c.id);
+            }
+        }
+    }
     // redo of an addition picks what came back, as the addition itself did
-    if redo {
+    if redo && !g.strict_ground_size {
         let ents: BTreeSet<u64> = g.changes.iter().filter(|c| c.before.is_none() && c.after.is_some()).map(|c| c.id).collect();
         let mut solids: BTreeSet<u64> = g.solids.iter().filter(|c| c.before.is_none() && c.after.is_some()).map(|c| c.id).collect();
         // a brush entity that grew (a text with more letters) is picked whole
@@ -1184,16 +1344,39 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
             }
         }
         if !ents.is_empty() || !solids.is_empty() {
-            world.resource_mut::<Selection>().ids = ents;
-            let mut bs = world.resource_mut::<crate::brushes::BrushSel>();
-            bs.ids = solids;
-            bs.seed = None;
-            bs.reach = None;
+            if let Some(mut sel) = world.get_resource_mut::<Selection>() {
+                sel.ids = ents;
+            }
+            if let Some(mut bs) = world.get_resource_mut::<crate::brushes::BrushSel>() {
+                bs.ids = solids;
+                bs.seed = None;
+                bs.reach = None;
+            }
+        }
+    }
+    if g.strict_ground_size && world.contains_resource::<crate::groundsel::GroundSel>() && world.contains_resource::<crate::terrain::Terrain>() {
+        let mut cur = world.resource::<crate::groundsel::GroundSel>().ids.clone();
+        if !cur.is_empty() {
+            for c in &g.solids {
+                let target = if redo { &c.after } else { &c.before };
+                if target.is_some() {
+                    cur.insert(c.id);
+                } else {
+                    cur.remove(&c.id);
+                }
+            }
+            crate::groundsel::reselect(world, cur);
         }
     }
     let label = g.label.clone();
+    let strict_id = g.strict_id;
     let mut h = world.resource_mut::<History>();
     if redo { h.undo.push(g) } else { h.redo.push(g) }
+    drop(h);
+    if let Some(base_seq) = strict_base {
+        let hist = strict_id.map(|id| if redo { crate::collab::client::StrictHistory::Redo(id) } else { crate::collab::client::StrictHistory::Undo(id) });
+        crate::collab::client::flush_strict(world, base_seq, hist);
+    }
     Some(label)
 }
 
@@ -1226,9 +1409,10 @@ pub fn cast(world: &World, o: Vec3, d: Vec3, skip: &HashSet<u64>, with_entities:
             break;
         }
         let p = &ents.pick[&id];
+        let pose = ents.poses.get(&id).copied().unwrap_or(crate::model::ModelPose::Rest);
         let hit: Option<Hit> = match &p.model {
-            Some(m) => lib.models.get(m).and_then(|rt| pick::ray_model(&rt.bvh, &p.world_from_local, o, d, 1e7)),
-            None => Some(Hit { t: t0, normal: -d }),
+            Some(m) => lib.models.get(m).and_then(|rt| pick::ray_model(rt.bvh_for(pose), &p.world_from_local, o, d, 1e7)),
+            None => Some(Hit { t: t0, normal: -d, along: false }),
         };
         if let Some(h) = hit {
             if best.as_ref().map(|b| h.t < b.t).unwrap_or(true) {
@@ -1323,12 +1507,12 @@ mod tests {
         let (h, rest) = d.shell(9).unwrap();
         let shells = vec![(9, h, rest)];
         let c = SolidChange { id: 10, before: d.solid(10).map(str::to_string), after: None, owner: SolidOwner::Entity(9) };
-        assert_eq!(c.owner_now(&d, &shells), Some(SolidOwner::Entity(9)));
+        assert_eq!(c.owner_now(&d, &shells, &[]), Some(SolidOwner::Entity(9)));
         // the save dropped it: written anew with its keys
         d.put_solid(10, None).unwrap();
         let saved = d.render();
         d.rebase(saved).unwrap();
-        match c.owner_now(&d, &shells) {
+        match c.owner_now(&d, &shells, &[]) {
             Some(SolidOwner::New { id: 9, kv, .. }) => assert!(kv.iter().any(|(k, v)| k == "targetname" && v == "mine")),
             o => panic!("{o:?}"),
         }
@@ -1336,7 +1520,7 @@ mod tests {
         let other = MAP.replace("\t\"classname\" \"func_detail\"\n\t\"targetname\" \"mine\"\n\tsolid\n\t{\n\t\t\"id\" \"10\"\n\t}\n", "\t\"classname\" \"light\"\n\t\"origin\" \"0 0 0\"\n");
         let d = Doc::from_text("x.vmf".into(), other).unwrap();
         assert!(d.has_slot(9));
-        assert_eq!(c.owner_now(&d, &shells), None);
+        assert_eq!(c.owner_now(&d, &shells, &[]), None);
     }
 
     fn world_with(d: Doc, g: Group) -> World {
@@ -1362,7 +1546,7 @@ mod tests {
     }
 
     fn step(solids: Vec<SolidChange>, shells: Vec<Shell>) -> Group {
-        Group { label: "t".into(), changes: Vec::new(), solids, stroke: None, forget: Vec::new(), world: Vec::new(), heads: Vec::new(), cordons: None, shells }
+        Group { label: "t".into(), solids, shells, ..Default::default() }
     }
 
     /// Brush 10 under entity 11 instead of 9; entity 9 is not in the file.
@@ -1400,6 +1584,64 @@ mod tests {
         assert!(ed.doc.solid(20).is_none(), "brush 20 taken back");
         assert_eq!(ed.doc.extra(9), None, "and the editor block it set for entity 9");
         assert!(!ed.doc.render().contains("\"targetname\" \"mine\""));
+    }
+
+    #[test]
+    fn one_step_that_changed_the_class_and_dropped_a_brush_undoes_after_a_save() {
+        // parked work laid back as one step: entity 9 became func_brush and lost brush 12; then the map was saved
+        let map = MAP.replace("\t{\n\t\t\"id\" \"10\"\n\t}\n", "\t{\n\t\t\"id\" \"10\"\n\t}\n\tsolid\n\t{\n\t\t\"id\" \"12\"\n\t}\n");
+        let mut d = Doc::from_text("x.vmf".into(), map).unwrap();
+        let (h, rest) = d.shell(9).unwrap();
+        let before = d.head(9).unwrap();
+        let mut after = before.clone();
+        for kv in after.kv.iter_mut().filter(|(k, _)| k == "classname") {
+            kv.1 = "func_brush".into();
+        }
+        let gone = SolidChange { id: 12, before: d.solid(12).map(str::to_string), after: None, owner: SolidOwner::Entity(9) };
+        d.put_solid(12, None).unwrap();
+        d.set_head(9, &after).unwrap();
+        let saved = d.render();
+        d.rebase(saved).unwrap();
+        assert!(d.solid(12).is_none());
+        let mut g = step(vec![gone], vec![(9, h, rest)]);
+        g.heads = vec![(9, before, after)];
+        let mut w = world_with(d, g);
+        w.insert_resource(Ents::default());
+        w.insert_resource(Selection::default());
+        w.insert_resource(crate::brushes::BrushSel::default());
+        undo(&mut w, false);
+        assert_eq!(w.resource::<History>().failed, None);
+        let ed = w.resource::<Editor>();
+        assert_eq!(ed.doc.solid_owner(12).and_then(|o| o.entity()), Some(9));
+        assert_eq!(ed.doc.head(9).and_then(|h| h.get("classname").map(str::to_string)).as_deref(), Some("func_detail"));
+    }
+
+    #[test]
+    fn a_class_change_does_not_let_a_brush_go_under_an_entity_changed_since() {
+        // as above, but entity 9 was given other keys after the step: it is not the one the step left
+        let map = MAP.replace("\t{\n\t\t\"id\" \"10\"\n\t}\n", "\t{\n\t\t\"id\" \"10\"\n\t}\n\tsolid\n\t{\n\t\t\"id\" \"12\"\n\t}\n");
+        let mut d = Doc::from_text("x.vmf".into(), map).unwrap();
+        let (h, rest) = d.shell(9).unwrap();
+        let before = d.head(9).unwrap();
+        let mut after = before.clone();
+        for kv in after.kv.iter_mut().filter(|(k, _)| k == "classname") {
+            kv.1 = "func_brush".into();
+        }
+        let gone = SolidChange { id: 12, before: d.solid(12).map(str::to_string), after: None, owner: SolidOwner::Entity(9) };
+        d.put_solid(12, None).unwrap();
+        d.set_head(9, &named(&after, "someone_else")).unwrap();
+        let saved = d.render();
+        d.rebase(saved).unwrap();
+        let mut g = step(vec![gone], vec![(9, h, rest)]);
+        g.heads = vec![(9, before, after)];
+        let mut w = world_with(d, g);
+        w.insert_resource(Ents::default());
+        w.insert_resource(Selection::default());
+        w.insert_resource(crate::brushes::BrushSel::default());
+        undo(&mut w, false);
+        let ed = w.resource::<Editor>();
+        assert_ne!(ed.doc.solid_owner(12).and_then(|o| o.entity()), Some(9));
+        assert_eq!(ed.doc.head(9).and_then(|h| h.get("targetname").map(str::to_string)).as_deref(), Some("someone_else"));
     }
 
     fn live(d: Doc) -> World {
@@ -1484,7 +1726,218 @@ mod tests {
     #[test]
     fn history_counts_what_a_step_keeps_of_entities() {
         let h = crate::doc::Head { kv: vec![("classname".into(), "func_detail".into())], conn: "x".repeat(1000) };
-        let g = Group { label: String::new(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new(), heads: vec![(1, h.clone(), h.clone())], cordons: None, shells: vec![(1, h, "y".repeat(500))] };
+        let g = Group { label: String::new(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new(), heads: vec![(1, h.clone(), h.clone())], cordons: None, shells: vec![(1, h, "y".repeat(500))], groups: Vec::new(), strict_ground_size: false, strict_id: None };
         assert!(g.bytes() >= 3500, "{}", g.bytes());
+    }
+
+    #[test]
+    fn prop_scale_key_moves_cleanly_across_class_changes() {
+        let mut e = Ent {
+            kv: vec![
+                ("classname".into(), "prop_static".into()),
+                ("origin".into(), "10 20 30".into()),
+                ("uniformscale".into(), "1.5".into()),
+            ],
+            subs: String::new(),
+        };
+        assert_eq!(scale_key(&e), "uniformscale");
+        assert!((ent_scale(&e) - 1.5).abs() < 1e-6);
+        assert!((ent_transform(&e).scale.x - 1.5).abs() < 1e-6);
+
+        // prop_static -> prop_dynamic moves uniformscale to modelscale and removes stale uniformscale
+        e.set("classname", "prop_dynamic");
+        fix_scale_key(&mut e);
+        assert_eq!(scale_key(&e), "modelscale");
+        assert_eq!(e.get("modelscale"), Some("1.5"));
+        assert_eq!(e.get("uniformscale"), None);
+        assert!((ent_scale(&e) - 1.5).abs() < 1e-6);
+
+        // rescaling as prop_dynamic updates modelscale, then switching back to prop_static moves it back
+        let mut tf = ent_transform(&e);
+        tf.scale = Vec3::splat(2.25);
+        set_transform(&mut e, &tf);
+        assert_eq!(e.get("modelscale"), Some("2.25"));
+        assert_eq!(e.get("uniformscale"), None);
+
+        e.set("classname", "prop_static");
+        fix_scale_key(&mut e);
+        assert_eq!(e.get("uniformscale"), Some("2.25"));
+        assert_eq!(e.get("modelscale"), None);
+        assert!((ent_scale(&e) - 2.25).abs() < 1e-6);
+
+        // prop_physics reads modelscale and rejects invalid <= 0 scale
+        e.set("classname", "prop_physics");
+        fix_scale_key(&mut e);
+        assert_eq!(e.get("modelscale"), Some("2.25"));
+        assert_eq!(e.get("uniformscale"), None);
+        e.set("modelscale", "0");
+        assert_eq!(ent_scale(&e), 1.0);
+    }
+
+    #[test]
+    fn still_dynamic_override_scale_key_and_undo_roundtrip() {
+        let vmf = "world\n{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n}\nentity\n{\n\t\"id\" \"20\"\n\t\"classname\" \"prop_physics\"\n\t\"model\" \"models/props/barrel.mdl\"\n\t\"origin\" \"10 20 30\"\n\t\"angles\" \"0 45 0\"\n\t\"modelscale\" \"1.75\"\n\t\"solid\" \"6\"\n}\n";
+        let mut w = live(Doc::from_text("x.vmf".into(), vmf.into()).unwrap());
+        let (mut images, mut meshes, mut mats) = (Assets::<Image>::default(), Assets::<Mesh>::default(), Assets::<WfMaterial>::default());
+        let lib = Lib::new(std::sync::Arc::new(crate::vfs::Vfs::build(&[])), &mut images, &mut meshes, &mut mats);
+        w.insert_resource(ViewState::default());
+        w.insert_resource(images);
+        w.insert_resource(meshes);
+        w.insert_resource(mats);
+        w.insert_resource(lib);
+        let mut frozen = w.resource::<Editor>().doc.get(20).cloned().unwrap();
+        frozen.set("classname", "prop_dynamic_override");
+        fix_scale_key(&mut frozen);
+        frozen.set(crate::things::STILL_KEY, "1");
+        frozen.set("RandomAnimation", "0");
+        assert_eq!(scale_key(&frozen), "modelscale");
+        assert_eq!(frozen.get("modelscale"), Some("1.75"));
+
+        apply_mixed(&mut w, "Свойства", vec![(20, Some(frozen))], Vec::new()).unwrap();
+        save(&mut w);
+        let cur = w.resource::<Editor>().doc.get(20).unwrap();
+        assert!(crate::things::is_still_override(cur));
+        assert_eq!(cur.get("origin"), Some("10 20 30"));
+        assert_eq!(cur.get("angles"), Some("0 45 0"));
+        assert_eq!(cur.get("modelscale"), Some("1.75"));
+
+        undo(&mut w, false);
+        assert_eq!(w.resource::<History>().failed, None);
+        let back = w.resource::<Editor>().doc.get(20).unwrap();
+        assert_eq!(back.class(), "prop_physics");
+        assert_eq!(back.get(crate::things::STILL_KEY), None);
+        assert_eq!(back.get("modelscale"), Some("1.75"));
+
+        undo(&mut w, true);
+        assert_eq!(w.resource::<History>().failed, None);
+        let redone = w.resource::<Editor>().doc.get(20).unwrap();
+        assert!(crate::things::is_still_override(redone));
+        assert_eq!(redone.get("DefaultAnim"), None);
+        assert_eq!(redone.get("RandomAnimation"), Some("0"));
+    }
+
+    #[test]
+    fn the_preview_pose_follows_the_class_written() {
+        let path = "models/test/posed.mdl";
+        let vmf = format!(
+            "world\n{{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n}}\n\
+             entity\n{{\n\t\"id\" \"10\"\n\t\"classname\" \"prop_static\"\n\t\"model\" \"{path}\"\n\t\"origin\" \"0 0 0\"\n}}\n\
+             entity\n{{\n\t\"id\" \"11\"\n\t\"classname\" \"prop_dynamic_override\"\n\t\"model\" \"{path}\"\n\t\"origin\" \"0 0 0\"\n\t\"rh_still\" \"1\"\n}}\n"
+        );
+        let mut w = live(Doc::from_text("x.vmf".into(), vmf).unwrap());
+        let (mut images, mut meshes, mut mats) = (Assets::<Image>::default(), Assets::<Mesh>::default(), Assets::<WfMaterial>::default());
+        let mut lib = Lib::new(std::sync::Arc::new(crate::vfs::Vfs::build(&[])), &mut images, &mut meshes, &mut mats);
+        let mat_h = lib.mats[scene::MISSING_MODEL_MAT].clone();
+
+        let mut tri_mesh = |x0: f32| -> (Handle<Mesh>, bevy::camera::primitives::Aabb, std::sync::Arc<Bvh>, Vec3, Vec3) {
+            let p0 = [x0, 0.0, 0.0];
+            let p1 = [x0 + 10.0, 0.0, 0.0];
+            let p2 = [x0, 10.0, 2.0];
+            let cpu = scene::MeshCpu {
+                pos: vec![p0, p1, p2],
+                nrm: vec![[0.0, 0.0, 1.0]; 3],
+                uv: vec![[0.0, 0.0]; 3],
+                color: None,
+                idx: vec![0, 1, 2],
+            };
+            let (m, aabb) = crate::render::make_mesh(cpu);
+            let h = meshes.add(m);
+            let bvh = std::sync::Arc::new(Bvh::new(vec![[Vec3::from_array(p0), Vec3::from_array(p1), Vec3::from_array(p2)]]));
+            (h, aabb, bvh, Vec3::new(x0, 0.0, 0.0), Vec3::new(x0 + 10.0, 10.0, 2.0))
+        };
+        let (rest_h, rest_aabb, rest_bvh, rest_min, rest_max) = tri_mesh(0.0);
+        let (seq0_h, seq0_aabb, seq0_bvh, seq0_min, seq0_max) = tri_mesh(100.0);
+        lib.models.insert(
+            path.to_string(),
+            crate::assets::ModelRt {
+                parts: vec![(rest_h.clone(), rest_aabb, vec![mat_h.clone()])],
+                info: scene::ModelInfo {
+                    ok: true,
+                    static_prop: false,
+                    physics_only: false,
+                    pose_preview: crate::model::PosePreview::Matched,
+                    skins: 1,
+                    min: rest_min,
+                    max: rest_max,
+                    rest_lift: 0.0,
+                    tris: 1,
+                    lods: 1,
+                    card_share: 0.0,
+                    error: None,
+                    textures: vec![],
+                    part_tex: vec![vec![0]],
+                },
+                bvh: rest_bvh,
+                seq0: Some(crate::assets::Seq0Cache::Ready(crate::assets::ModelPoseRt {
+                    parts: vec![(seq0_h.clone(), seq0_aabb)],
+                    min: seq0_min,
+                    max: seq0_max,
+                    rest_lift: 0.0,
+                    bvh: seq0_bvh,
+                })),
+            },
+        );
+        w.insert_resource(ViewState::default());
+        w.insert_resource(images);
+        w.insert_resource(meshes);
+        w.insert_resource(mats);
+        w.insert_resource(lib);
+
+        spawn_all(&mut w);
+        let child_mesh_and_mat = |w: &mut World, root: Entity| -> (Handle<Mesh>, Handle<WfMaterial>) {
+            let mut q = w.query::<(&ChildOf, &Mesh3d, &MeshMaterial3d<WfMaterial>)>();
+            q.iter(w)
+                .find_map(|(ChildOf(p), Mesh3d(m), MeshMaterial3d(mat))| (*p == root).then(|| (m.clone(), mat.clone())))
+                .unwrap()
+        };
+
+        let root10 = w.resource::<Ents>().roots[&10];
+        let root11 = w.resource::<Ents>().roots[&11];
+        assert_eq!(child_mesh_and_mat(&mut w, root10), (rest_h.clone(), mat_h.clone()));
+        assert_eq!(child_mesh_and_mat(&mut w, root11), (seq0_h.clone(), mat_h.clone()));
+        assert_eq!(w.resource::<Ents>().pick[&10].local_min, rest_min);
+        assert_eq!(w.resource::<Ents>().pick[&11].local_min, seq0_min);
+
+        // Raycasts hit entity 10 in Rest pose and entity 11 in Seq0 pose
+        let ray_dir = Vec3::new(0.01, 0.01, -1.0).normalize();
+        let hit_rest = cast(&w, Vec3::new(2.0, 2.0, 20.0), ray_dir, &HashSet::new(), true).unwrap();
+        let hit_seq0 = cast(&w, Vec3::new(102.0, 2.0, 20.0), ray_dir, &HashSet::new(), true).unwrap();
+        assert_eq!(hit_rest.id, Some(10));
+        assert_eq!(hit_seq0.id, Some(11));
+
+        // thumbnails stay at rest; the placement ghost of a model with no $staticprop stands as it will once placed
+        let thumb_root = spawn_model(&mut w, path, 0, Transform::IDENTITY, None);
+        assert_eq!(child_mesh_and_mat(&mut w, thumb_root).0, rest_h);
+        let ghost = spawn_placed_model(&mut w, path, Transform::IDENTITY);
+        assert_eq!(child_mesh_and_mat(&mut w, ghost).0, seq0_h);
+
+        // a prop_dynamic plays its first sequence in the game just as the stationary override does
+        let mut back_dyn = w.resource::<Editor>().doc.get(11).cloned().unwrap();
+        back_dyn.set("classname", "prop_dynamic");
+        back_dyn.remove(crate::things::STILL_KEY);
+        apply(&mut w, "Свойства", vec![(11, Some(back_dyn))]).unwrap();
+        let root11_dyn = w.resource::<Ents>().roots[&11];
+        assert_eq!(child_mesh_and_mat(&mut w, root11_dyn).0, seq0_h);
+        assert_eq!(w.resource::<Ents>().pick[&11].local_min, seq0_min);
+        for class in ["prop_physics", "prop_dynamic_override"] {
+            let mut e = w.resource::<Editor>().doc.get(11).cloned().unwrap();
+            e.set("classname", class);
+            assert_eq!(pose_of(&e), crate::model::ModelPose::Seq0, "{class}");
+        }
+
+        // a prop_static is baked from the stored vertices: rest pose; undo brings the posed one back
+        let mut to_static = w.resource::<Editor>().doc.get(11).cloned().unwrap();
+        to_static.set("classname", "prop_static");
+        apply(&mut w, "Свойства", vec![(11, Some(to_static))]).unwrap();
+        let root11_rest = w.resource::<Ents>().roots[&11];
+        assert_eq!(child_mesh_and_mat(&mut w, root11_rest).0, rest_h);
+        assert_eq!(w.resource::<Ents>().pick[&11].local_min, rest_min);
+        assert!(cast(&w, Vec3::new(102.0, 2.0, 20.0), ray_dir, &HashSet::new(), true).is_none());
+
+        undo(&mut w, false);
+        let root11_seq0 = w.resource::<Ents>().roots[&11];
+        assert_eq!(child_mesh_and_mat(&mut w, root11_seq0).0, seq0_h);
+        assert_eq!(w.resource::<Ents>().pick[&11].local_min, seq0_min);
+        assert_eq!(cast(&w, Vec3::new(102.0, 2.0, 20.0), ray_dir, &HashSet::new(), true).unwrap().id, Some(11));
     }
 }

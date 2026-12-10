@@ -30,6 +30,9 @@ pub struct StartUi {
     sel: usize,
     /// The card under the mouse last frame: moving onto another card chooses it.
     hover: Option<usize>,
+    /// The arrows moved the choice: the list scrolls to it once. The mouse chooses without scrolling,
+    /// or a card taller than the visible strip would be pulled up and down under the pointer.
+    follow: bool,
 }
 
 /// The emblem as a texture of exactly the drawn pixel size: egui has no mipmaps, and a 256 px
@@ -728,6 +731,7 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
     }
     // the corner line may reach under this side: then this side ends above it
     let low = if gr.right() > right.left() { (vy - 18.0).min(right.bottom()) } else { right.bottom() };
+    let top = top + open_tabs(ui, actions, egui::Rect::from_min_max(egui::pos2(right.left(), top), egui::pos2(right.right(), low)), busy || loading);
     let right = egui::Rect::from_min_max(egui::pos2(right.left(), top), egui::pos2(right.right(), low));
     if s.recent.is_empty() {
         first_steps(ui, right);
@@ -737,6 +741,58 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
     if loading {
         loading_panel(ui, st, loader, s, full);
     }
+    // closing a tab with parked work asks here too: no map is open to ask over
+    crate::ui::tabstrip::ask_close(ctx, actions);
+}
+
+/// The tabs left open last time, before any map is opened: parked work is seen at once. Returns the height
+/// taken.
+fn open_tabs(ui: &mut egui::Ui, actions: &mut Actions, area: egui::Rect, busy: bool) -> f32 {
+    if !crate::tabs::keeper() {
+        let r = ui.painter().text(area.min, egui::Align2::LEFT_TOP, "Вкладки открыты в другом окне редактора — здесь можно открыть одну карту", egui::FontId::proportional(13.0), TEXT_FAINT);
+        theme::mark(ui.ctx(), "start:tabs:other_window", r);
+        return r.height() + 18.0;
+    }
+    let tabs = crate::tabs::list();
+    if tabs.is_empty() {
+        return 0.0;
+    }
+    let r = ui
+        .scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("Открытые вкладки:").color(TEXT_FAINT).size(13.0));
+                for (i, t) in tabs.iter().enumerate() {
+                    // room on the left for the unsaved dot, painted as on the strip (the fonts have no dot glyph)
+                    let title = if t.parked { format!("    {}", t.title()) } else { t.title() };
+                    let tip = if t.parked { "Здесь несохранённые правки: откройте вкладку, они вернутся" } else { "Открыть эту вкладку" };
+                    let b = ui.add_enabled(!busy, egui::Button::new(egui::RichText::new(title).size(13.0).color(TEXT))).on_hover_text(format!("{tip}\n{}\nСредняя кнопка мыши или правая — закрыть", t.path.display()));
+                    let close = Action::Tabs(crate::tabs::TabsReq::Close { index: None, path: Some(t.path.clone()), choice: None });
+                    if b.middle_clicked() {
+                        actions.push(close.clone());
+                    }
+                    b.context_menu(|ui| {
+                        let c = ui.button("Закрыть вкладку");
+                        theme::mark(ui.ctx(), format!("start:tab:{i}:close"), c.rect);
+                        if c.clicked() {
+                            actions.push(close.clone());
+                            ui.close();
+                        }
+                    });
+                    if t.parked {
+                        let c = egui::pos2(b.rect.left() + 12.0, b.rect.center().y);
+                        ui.painter().circle_filled(c, 3.5, theme::ACCENT);
+                    }
+                    theme::mark(ui.ctx(), format!("start:tab:{i}"), b.rect);
+                    if b.clicked() {
+                        actions.push(Action::Tabs(crate::tabs::TabsReq::Switch { index: None, path: Some(t.path.clone()) }));
+                    }
+                }
+            });
+        })
+        .response
+        .rect;
+    theme::mark(ui.ctx(), "start:tabs", r);
+    r.height() + 18.0
 }
 
 fn recent_grid(ui: &mut egui::Ui, st: &mut StartUi, set: &IconSet, s: &mut Session, actions: &mut Actions, area: egui::Rect, busy: bool, loading: bool) {
@@ -784,11 +840,14 @@ fn recent_grid(ui: &mut egui::Ui, st: &mut StartUi, set: &IconSet, s: &mut Sessi
         if up {
             st.sel = if sel <= cols { 0 } else { sel - cols };
         }
+        st.follow |= st.sel != sel;
         if enter && s.recent[st.sel].path.exists() {
             actions.push(Action::App(AppReq::Open { path: s.recent[st.sel].path.clone(), force: false }));
         }
     }
 
+    // taken even with the lower cards hidden: a short window must not scroll to an old choice once it grows
+    let follow = std::mem::take(&mut st.follow);
     let list = s.recent.clone();
     let mut outs: Vec<(usize, CardOut)> = Vec::new();
     let big = egui::Rect::from_min_size(body.min, egui::vec2(body.width(), big_h));
@@ -802,14 +861,14 @@ fn recent_grid(ui: &mut egui::Ui, st: &mut StartUi, set: &IconSet, s: &mut Sessi
         ui.scope_builder(egui::UiBuilder::new().max_rect(grid), |ui| {
             let mut sa = egui::ScrollArea::vertical().id_salt("recent_grid").auto_shrink([false, false]).max_height(grid.height());
             // keep the chosen card in view when the arrows move below the fold
-            if sel > 0 {
+            if sel > 0 && follow {
                 let row = (sel - 1) / cols;
                 let off = ui.data(|d| d.get_temp::<f32>(egui::Id::new("recent_grid_off")).unwrap_or(0.0));
                 let (t, b) = (row as f32 * (ch + gap), row as f32 * (ch + gap) + ch);
                 if t < off {
                     sa = sa.vertical_scroll_offset(t);
                 } else if b > off + grid.height() {
-                    sa = sa.vertical_scroll_offset(b - grid.height());
+                    sa = sa.vertical_scroll_offset((b - grid.height()).min(t));
                 }
             }
             let o = sa.show(ui, |ui| {
@@ -831,7 +890,10 @@ fn recent_grid(ui: &mut egui::Ui, st: &mut StartUi, set: &IconSet, s: &mut Sessi
         });
     }
     let hovered = outs.iter().find(|(_, o)| o.hovered).map(|(k, _)| *k);
-    if hovered.is_some() && hovered != st.hover {
+    // only a moving pointer chooses: a list scrolled by the arrows or the wheel brings another card under a resting
+    // one, and that must not take the choice the arrows just made
+    let moved = ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
+    if moved && hovered.is_some() && hovered != st.hover {
         st.sel = hovered.unwrap_or(0);
     }
     st.hover = hovered;

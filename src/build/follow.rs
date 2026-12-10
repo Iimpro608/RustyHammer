@@ -96,6 +96,13 @@ pub fn mirrored(p: &Part, f: &dyn Fn([f64; 2]) -> [f64; 2], dz: f64) -> Part {
             };
             r.stop = r.stop.iter().map(|i| edge(*i)).collect();
             r.stop.sort();
+            if r.tops.len() == n {
+                let mut tops = vec![0.0; n];
+                for (i, t) in r.tops.iter().enumerate() {
+                    tops[edge(i)] = z(*t);
+                }
+                r.tops = tops;
+            }
             let at: Vec<[f64; 2]> = r.holes.iter().map(|h| f(r.hole_at(h))).collect();
             r.rect = rect;
             for (i, p) in at.into_iter().enumerate() {
@@ -155,6 +162,7 @@ pub fn moved(p: &Part, f: &dyn Fn([f64; 2]) -> [f64; 2], dz: f64) -> Part {
             let mut r = r.clone();
             r.rect = r.rect.iter().map(|v| f(*v)).collect();
             r.zb = z(r.zb);
+            r.tops = r.tops.iter().map(|t| z(*t)).collect();
             Part::Roof(r)
         }
         Part::Stair(s) => {
@@ -651,7 +659,7 @@ mod tests {
     }
 
     fn roof(shape: &str, rect: Vec<V2>, side: usize, stop: Vec<usize>) -> Part {
-        Part::Roof(Roof { shape: shape.into(), rect, side, zb: 128.0, pitch: 35.0, over: 16.0, thick: 8.0, wt: 12.0, fill: true, stop, roof: "R".into(), under: "U".into(), edge: "E".into(), out: "O".into(), inn: "I".into(), attic: String::new(), holes: vec![], glass: String::new(), frame: String::new() })
+        Part::Roof(Roof { shape: shape.into(), rect, side, zb: 128.0, pitch: 35.0, over: 16.0, thick: 8.0, wt: 12.0, fill: true, stop, roof: "R".into(), under: "U".into(), edge: "E".into(), out: "O".into(), inn: "I".into(), attic: String::new(), holes: vec![], glass: String::new(), frame: String::new(), tops: vec![] })
     }
 
     fn op(kind: &str, at: f64, w: f64, z0: f64, h: f64, leaf: bool) -> Opening {

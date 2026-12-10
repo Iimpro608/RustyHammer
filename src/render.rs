@@ -16,7 +16,7 @@ use bevy::shader::ShaderRef;
 use crate::scene::MeshCpu;
 use crate::texture::{GpuFormat, TexData};
 
-#[derive(ShaderType, Clone, Copy, Debug, Default)]
+#[derive(ShaderType, Clone, Copy, Debug, Default, PartialEq)]
 pub struct WfParams {
     pub tint: Vec4,
     pub xf1a: Vec4,
@@ -28,10 +28,19 @@ pub struct WfParams {
     /// w: shine ($envmap strength, 0 = matte)
     pub extra: Vec4,
     /// x, y: the base picture scrolls this many widths a second along u and v; z: turns this many degrees a
-    /// second about its middle (own materials' Proxies)
+    /// second about its middle (own materials' Proxies); w (DX12 preview): which normal map alphas are parallax
+    /// heights, 1 = layer 1 (tex3), 2 = layer 2 (tex7), 3 = both
     pub motion: Vec4,
-    /// x: frames stacked in the base texture (1 = still), y: frames a second
+    /// x: frames stacked in the base texture (1 = still), y: frames a second,
+    /// z: shine mask source (0 = none, 1 = tex3 alpha, 2 = tex1 alpha, 3 = 1 - tex1 alpha, 4 = tex5),
+    /// w: DX12 PBR parallax center in [0, 1] when `pbr.w > 0` (0 otherwise)
     pub anim: Vec4,
+    /// DX12 PBR preview parameters:
+    /// x: 1 = DX12 PBR preview active (0 = ordinary stock shading),
+    /// y: 1 = relief and shine stage enabled (`settings.material_relief`), 0 = color + AO only,
+    /// z: 1 = layer 2 normal map bound in tex7 (2-layer `PBR_Brush` blend with relief on),
+    /// w: DX12 PBR parallax depth in UV space (> 0 = opaque POM on the heights `motion.w` names, `anim.w` center; 0 = flat)
+    pub pbr: Vec4,
 }
 
 #[derive(Asset, TypePath, AsBindGroup, Clone, Debug)]
@@ -61,6 +70,19 @@ pub struct WfMaterial {
     #[texture(11)]
     #[sampler(12)]
     pub tex4: Handle<Image>,
+    /// Separate reflection mask ($envmapmask), uploaded linear; white when none.
+    #[texture(13)]
+    #[sampler(14)]
+    pub tex5: Handle<Image>,
+    /// DX12 preview layer 1 MRAO map (linear R=metal, G=roughness, B=AO); default neutral when unused.
+    #[texture(15)]
+    pub tex6: Handle<Image>,
+    /// DX12 preview layer 2 normal map (linear, 2-layer `PBR_Brush`); white when unused.
+    #[texture(16)]
+    pub tex7: Handle<Image>,
+    /// DX12 preview layer 2 MRAO map (linear, 2-layer `PBR_Brush`); default neutral when unused.
+    #[texture(17)]
+    pub tex8: Handle<Image>,
     pub mode: AlphaMode,
 }
 

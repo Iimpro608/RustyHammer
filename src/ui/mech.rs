@@ -49,6 +49,15 @@ pub struct MechUi {
     count_drag: Option<(u64, &'static str, f32)>,
 }
 
+impl MechUi {
+    /// A wire being picked or chosen and a number being dragged go: they name the old map's things.
+    pub fn drop_held(&mut self) {
+        self.pick = None;
+        self.hover = None;
+        self.chosen = None;
+        self.drag = None;
+    }
+}
 /// A press on the grip at the end of the selected mechanism's way drags that end: a slide along its line, a
 /// turn on its plane (grid 8 units / 5°, Ctrl free). The release writes it as one step; Esc drops it.
 /// Returns whether the view's input was taken.
@@ -305,13 +314,9 @@ fn chip_icon(ui: &mut egui::Ui, u: &UiState, icon: Option<crate::icons::Icon>, m
     r.on_hover_text(tip).clicked()
 }
 
-/// Names a widget for the port and the lessons; one a lesson step points at scrolls itself into view, the
-/// card is longer than the window and a beginner would not look below.
+/// Names a widget for the port and the lessons (one a lesson step points at scrolls itself into view).
 fn named(ui: &egui::Ui, name: &str, r: &egui::Response) {
     theme::mark(ui.ctx(), name.to_string(), r.rect);
-    if crate::lessons::points_at(ui.ctx(), name) {
-        r.scroll_to_me(None);
-    }
 }
 
 fn with_flag(h: &Head, flag: u32, on: bool) -> String {
@@ -338,13 +343,36 @@ fn title(ix: &Index, id: u64) -> String {
 
 // ------------------------------------------------------------------------------------------ cards
 
-/// Under the card of a point entity: the door's settings and its links.
-pub fn point_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Editor, id: u64) {
+/// Under the card of a point entity: the door's settings, model-door conversion/controls and links.
+pub fn point_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Editor, id: u64, info: Option<&crate::scene::ModelInfo>) {
     let Some(h) = ed.doc.head(id) else { return };
+    let offer = crate::modeldoor::offer(&ed.doc, id, info);
+    if let crate::modeldoor::Offer::AlreadyDoor { ctrl, .. } = offer {
+        if let Some(ch) = ed.doc.head(ctrl) {
+            theme::rule(ui);
+            model_door_point_card(ui, u, actions, ctrl, &ch, id);
+            count_block(ui, u, actions, ed, ctrl, &ch);
+            links(ui, u, actions, ed, ctrl, &ch);
+            return;
+        }
+    }
     let counted = matches!(mech::kind_of(h.class()), Kind::Light | Kind::Sound | Kind::Fire | Kind::Model | Kind::Effect | Kind::Door);
     if h.class().eq_ignore_ascii_case("prop_door_rotating") {
         theme::rule(ui);
         door(ui, u, actions, id, &h);
+    }
+    match offer {
+        crate::modeldoor::Offer::CanConvert => {
+            theme::rule(ui);
+            model_door_offer(ui, u, actions, id, h.class().eq_ignore_ascii_case("prop_door_rotating"));
+        }
+        crate::modeldoor::Offer::Refused(why) => {
+            theme::rule(ui);
+            theme::section(ui, "Дверь из модели");
+            let r = ui.add(egui::Label::new(theme::dim(why)).wrap());
+            theme::mark(ui.ctx(), "mech:model_door:refused", r.rect);
+        }
+        crate::modeldoor::Offer::Hidden | crate::modeldoor::Offer::AlreadyDoor { .. } => {}
     }
     if h.class().eq_ignore_ascii_case(crate::ladder::CLASS) {
         super::ladder::card(ui, u, actions, ed, id);
@@ -356,6 +384,108 @@ pub fn point_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed
             count_block(ui, u, actions, ed, id, &h);
         }
         links(ui, u, actions, ed, id, &h);
+    }
+}
+
+fn model_door_offer(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64, from_prop_door: bool) {
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+        crate::icons::paint(ui.painter(), r, crate::icons::Icon::EntDoorSwing, theme::ACCENT, &u.icons);
+        theme::section(ui, if from_prop_door { "Петли у края модели" } else { "Игровой объект" });
+    });
+    ui.add(
+        egui::Label::new(theme::faint(if from_prop_door {
+            "Центр этой модели в середине, поэтому обычная дверь вращается вокруг центра. Переведите её на физические петли у края:"
+        } else {
+            "Сделать из модели дверь с физическими петлями у выбранного края (без двойных столкновений):"
+        }))
+        .wrap(),
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        for (side, label, tip) in [
+            (0usize, "Сделать дверью: петли слева", "Создаёт невидимый дверной механизм на левом крае модели и привязывает модель к нему"),
+            (1usize, "Петли справа", "Создаёт невидимый дверной механизм на правом крае модели и привязывает модель к нему"),
+        ] {
+            if chip_icon(ui, u, Some(crate::icons::Icon::EntDoorSwing), &format!("model_door:make:{side}"), label, false, tip) {
+                actions.push(Action::Mech(MechReq::ModelDoor { id, side }));
+            }
+        }
+    });
+}
+
+fn model_door_controls(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ctrl_id: u64, ch: &Head, preview_id: u64) {
+    let side = crate::modeldoor::hinge_side(ch);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        ui.label(super::kb("Петли"));
+        for (s, label, tip) in [
+            (0usize, "слева", "Перенести физические петли на левый край двери"),
+            (1usize, "справа", "Перенести физические петли на правый край двери"),
+        ] {
+            if chip(ui, u, &format!("model_door:hinge:{s}"), label, side == s, tip) && side != s {
+                actions.push(Action::Mech(MechReq::ModelDoorHinge { id: ctrl_id, side: s }));
+            }
+        }
+    });
+    egui::Grid::new(("model_door_opts", ctrl_id)).num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+        ui.label(super::kb("Угол"));
+        number(ui, &mut u.mech, actions, ctrl_id, "distance", mech::num(ch, "distance", 90.0), 1.0..=360.0, "°", "На сколько градусов открывается дверь");
+        ui.end_row();
+        ui.label(super::kb("Скорость"));
+        number(ui, &mut u.mech, actions, ctrl_id, "speed", mech::num(ch, "speed", 100.0), 1.0..=1000.0, "°/с", "Градусов в секунду; 100 — обычная дверь");
+        ui.end_row();
+    });
+    let f = mech::flags(ch);
+    let rev = f & mech::SF_ROT_REVERSE != 0;
+    let mut r2 = rev;
+    let r = ui.checkbox(&mut r2, "В другую сторону").on_hover_text("Открывается в противоположную сторону");
+    theme::mark(ui.ctx(), "mech:reverse", r.rect);
+    if r2 != rev {
+        set(actions, ctrl_id, &[("spawnflags", with_flag(ch, mech::SF_ROT_REVERSE, r2))]);
+    }
+    let use_open = f & mech::SF_DOOR_USE != 0;
+    let mut u2 = use_open;
+    let r = ui.checkbox(&mut u2, "Открывать по E").on_hover_text("Иначе дверь открывается только по сигналу от кнопки или зоны");
+    theme::mark(ui.ctx(), "mech:model_door:use", r.rect);
+    if u2 != use_open {
+        set(actions, ctrl_id, &[("spawnflags", with_flag(ch, mech::SF_DOOR_USE, u2))]);
+    }
+    common(ui, u, actions, ctrl_id, ch, "wait", true);
+    preview_button(ui, actions, preview_id);
+}
+
+fn model_door_point_card(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ctrl_id: u64, ch: &Head, model_id: u64) {
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+        crate::icons::paint(ui.painter(), r, crate::icons::Icon::EntDoorSwing, theme::ACCENT, &u.icons);
+        theme::section(ui, "Дверь из модели");
+    });
+    ui.add(egui::Label::new(theme::faint("Модель привязана к невидимому дверному механизму на выбранном крае. Красная линия в окне — петли.")).wrap());
+    model_door_controls(ui, u, actions, ctrl_id, ch, model_id);
+    ui.add_space(2.0);
+    let r = ui.button("Открыть механизм").on_hover_text("Выбрать невидимый блок-механизм двери (func_door_rotating)");
+    named(ui, "mech:model_door:open_ctrl", &r);
+    if r.clicked() {
+        actions.push(Action::Mech(MechReq::Select { id: ctrl_id, focus: false }));
+    }
+}
+
+fn model_door_brush_card(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Editor, ctrl_id: u64, ch: &Head) {
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+        crate::icons::paint(ui.painter(), r, crate::icons::Icon::EntDoorSwing, theme::ACCENT, &u.icons);
+        theme::section(ui, "Дверь из модели");
+    });
+    ui.add(egui::Label::new(theme::faint("Невидимый твёрдый блок-механизм двери (TOOLS/TOOLSNODRAW), за которым поворачивается модель.")).wrap());
+    model_door_controls(ui, u, actions, ctrl_id, ch, ctrl_id);
+    if let Some(model_id) = crate::modeldoor::model_of(&ed.doc, ctrl_id) {
+        ui.add_space(2.0);
+        let r = ui.button("Выбрать модель").on_hover_text("Перейти к видимой модели двери (окраска, материалы, размер)");
+        named(ui, "mech:model_door:open_model", &r);
+        if r.clicked() {
+            actions.push(Action::Mech(MechReq::Select { id: model_id, focus: false }));
+        }
     }
 }
 
@@ -516,13 +646,15 @@ pub fn brush_first(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed
     if !matches!(kind, Kind::Door | Kind::Button | Kind::Mover | Kind::Zone | Kind::Breakable | Kind::Spin) {
         return false;
     }
+    let is_model_door = crate::modeldoor::is_controller(&h);
     match kind {
         Kind::Zone => zone(ui, u, actions, ed, id, &h),
         Kind::Breakable => breakable(ui, u, actions, id, &h, v),
         Kind::Spin => spin_card(ui, u, actions, id, &h),
+        _ if is_model_door => model_door_brush_card(ui, u, actions, ed, id, &h),
         _ => brush_mech(ui, u, actions, id, &h, v),
     }
-    if matches!(kind, Kind::Door | Kind::Button | Kind::Mover | Kind::Spin) {
+    if !is_model_door && matches!(kind, Kind::Door | Kind::Button | Kind::Mover | Kind::Spin) {
         look_row(ui, actions, v, if matches!(kind, Kind::Door) { "Створка" } else { "Вид" });
     }
     if matches!(kind, Kind::Door | Kind::Mover | Kind::Spin | Kind::Breakable) {

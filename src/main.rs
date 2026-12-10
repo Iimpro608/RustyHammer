@@ -17,6 +17,7 @@ mod bsp;
 mod litbsp;
 mod openings;
 mod cutout;
+mod modelcut;
 mod tunnel;
 mod shapecut;
 mod freecut;
@@ -26,6 +27,7 @@ mod roundblock;
 mod lightcheck;
 mod lamp;
 mod lit;
+mod mapclip;
 mod litbake;
 mod litcheck;
 mod litglow;
@@ -43,6 +45,7 @@ mod buildjob;
 mod buildnav;
 mod lessons;
 mod catalog;
+mod findwords;
 mod content;
 mod kit;
 mod carry;
@@ -58,6 +61,7 @@ mod ground;
 mod groundgrid;
 mod hidden;
 mod daylight;
+mod discord;
 mod env;
 mod eyes;
 mod foliage;
@@ -78,7 +82,10 @@ mod outline;
 mod owner;
 mod perf;
 mod pick;
+mod mapname;
 mod plainbuild;
+mod proplight;
+mod shortmat;
 mod gameview;
 mod gaps;
 mod bounds;
@@ -109,11 +116,13 @@ mod mechpair;
 mod mechset;
 mod mechspin;
 mod mechzone;
+mod modeldoor;
 mod ladder;
 mod mirror;
 mod screen;
 mod rope;
 mod sculpt;
+mod blockwall;
 mod water;
 mod groundsel;
 mod groundadd;
@@ -133,7 +142,9 @@ mod slots;
 mod erosion;
 mod trail;
 mod texture;
+mod thumbq;
 mod idle;
+mod tabs;
 mod tools;
 mod ui;
 mod vfs;
@@ -221,6 +232,7 @@ pub struct Loaded {
     pub at: Option<Instant>,
     pub load_s: f32,
     pub error: Option<String>,
+    pub park_failed: bool,
 }
 
 #[derive(Component)]
@@ -450,9 +462,7 @@ fn main() {
                 #[cfg(feature = "licensed")]
                 license::require_cli("--inspect-material");
                 let m = args.get(i + 1).unwrap_or_else(|| usage());
-                let vfs = vfs::Vfs::new(&vfs::read_mount_cfg(&paths.mount_cfg), &paths.gmod);
-                println!("{:?}", vfs.origin(&material::vmt_path(m)));
-                println!("{:#?}", material::resolve(&vfs, m));
+                inspect_material(&paths.mount_cfg, &paths.gmod, m);
                 return;
             }
             "--inspect-model" => {
@@ -517,6 +527,8 @@ fn main() {
         }
         empty = true;
     }
+    lang::install();
+    let initial_settings = settings::Settings::load();
     app::project::set_cli(cli_mount, cli_gmod);
     let mut projects = app::project::ProjectState::default();
     let loader = if empty {
@@ -525,7 +537,7 @@ fn main() {
         let l = app::project::locate(&paths, &paths.vmf);
         let c = app::project::content(&l);
         projects.pending = Some((l, c.key.clone()));
-        spawn_loader(&paths, paths.vmf.clone(), None, Some(c), true)
+        spawn_loader(&paths, paths.vmf.clone(), None, Some(c), None, true)
     };
     let mut actions = Actions::new(Duration::from_secs(if offscreen { 8 } else { 3 }));
     for (path, pos, ang) in shots.drain(..) {
@@ -554,6 +566,8 @@ fn main() {
         .unwrap_or_else(|| PathBuf::from("shots"));
     let autosave_dir = std::env::var_os("WF_AUTOSAVE_DIR").map(PathBuf::from).unwrap_or_else(|| catalog::cache_dir().join("autosave"));
     crashcopy::init(autosave_dir);
+    // a window keeps the tab list unless another window already does
+    tabs::claim(!offscreen);
     let autosave_file = crashcopy::file_for(&paths.vmf);
 
     let mut app = App::new();
@@ -666,10 +680,7 @@ fn main() {
         .insert_resource(places)
         .insert_resource(actions)
         .insert_resource(CamCtl { yaw: 0.0, pitch: 0.0, speed: 600.0, vel: Vec3::ZERO })
-        .insert_resource({
-            lang::install();
-            settings::Settings::load()
-        })
+        .insert_resource(initial_settings)
         .init_resource::<env::EnvState>()
         .init_resource::<minimap::Minimap>()
         .init_resource::<drop::Dropping>()
@@ -692,10 +703,12 @@ fn main() {
         .add_systems(Startup, setup_camera)
         .add_systems(Update, (poll_loader, catalog_poll, catalog::thumb_driver, actions::run_actions, autosave, apply_visibility, minimap::drive).chain())
         .add_systems(Update, settings::apply.after(poll_loader))
+        .add_systems(Update, assets::reload_materials_on_setting.after(settings::apply).after(actions::run_actions))
         .add_systems(Update, refit_overview.after(poll_loader))
         .add_systems(Update, hidden::reconcile.after(actions::run_actions))
         .add_systems(Update, editor::trim_history.after(actions::run_actions))
         .add_systems(Update, drop::tick.after(actions::run_actions))
+        .add_systems(Update, mapclip::watch.before(actions::run_actions))
         .add_systems(Update, collab::client::observe_history.after(actions::run_actions).before(editor::trim_history))
         .add_systems(Last, objhist_on_exit.after(crate::drop::on_exit))
         .add_systems(Last, (settings::auto_preset, settings::limit).chain())
@@ -714,11 +727,19 @@ fn main() {
     kit::add(&mut app);
     repeat::add(&mut app);
     pivot::add(&mut app);
+    // a check driven through the control port leaves the owner's Discord alone
+    if control_port.is_none() {
+        discord::add(&mut app);
+    }
     #[cfg(feature = "licensed")]
     license::add(&mut app);
     }
     // an error exit is never the owner's choice (lost device, failed load): unsaved work goes to the crash copy
-    if app.run().is_error() {
+    let failed = app.run().is_error();
+    discord::shutdown();
+    // the next window to start keeps the tab list
+    tabs::release();
+    if failed {
         crash_autosave();
     } else {
         crashcopy::end_session();
@@ -749,7 +770,7 @@ fn read_places(path: &Path) -> Places {
     Places(out)
 }
 
-fn spawn_loader(paths: &scene::Paths, vmf: PathBuf, vfs: Option<Arc<vfs::Vfs>>, content: Option<app::project::Content>, first: bool) -> Loader {
+fn spawn_loader(paths: &scene::Paths, vmf: PathBuf, vfs: Option<Arc<vfs::Vfs>>, content: Option<app::project::Content>, tex_gen: Option<u64>, first: bool) -> Loader {
     let started = Instant::now();
     let prog: SharedProgress = Arc::new(Mutex::new(scene::Progress::default()));
     let result = Arc::new(Mutex::new(None));
@@ -793,7 +814,9 @@ fn spawn_loader(paths: &scene::Paths, vmf: PathBuf, vfs: Option<Arc<vfs::Vfs>>, 
                 if vfs.is_none() && !la.gmod.is_dir() {
                     anyhow::bail!("не найдена папка Garry's Mod: {} — укажите её ключом --gmod", la.gmod.display());
                 }
-                scene::load(&la, prog.clone(), vfs)
+                let mut s = scene::load(&la, prog.clone(), vfs)?;
+                s.batch.tex_gen = tex_gen;
+                Ok(s)
             })();
             if let Err(e) = &r {
                 prog.lock().unwrap().failed = Some(e.to_string());
@@ -823,22 +846,92 @@ pub fn start_reload(world: &mut World, vmf: PathBuf) {
     }
     // an offer was worked out against the map being replaced
     world.remove_resource::<Restore>();
-    let loader = spawn_loader(&world.resource::<AppPaths>().0, vmf, vfs, Some(content), first);
+    let tex_gen = vfs.as_ref().and_then(|_| world.get_resource::<Lib>().map(|l| l.tex_gen()));
+    let loader = spawn_loader(&world.resource::<AppPaths>().0, vmf, vfs, Some(content), tex_gen, first);
     world.insert_resource(loader);
     *world.resource_mut::<Loaded>() = Loaded::default();
+}
+
+fn inspect_material(mount: &std::path::Path, gmod: &std::path::Path, mat: &str) {
+    let vfs = vfs::Vfs::new(&vfs::read_mount_cfg(mount), gmod);
+    let vmt = material::vmt_path(mat);
+    println!("vmt: {vmt} origin={:?} source={:?}", vfs.origin(&vmt), vfs.source_of(&vmt));
+    let d = material::resolve(&vfs, mat);
+    println!("{d:#?}");
+    for (label, path, xf) in [("base", d.base.as_deref(), d.xf1), ("base2", d.base2.as_deref(), d.xf2)] {
+        let Some(p) = path else { continue };
+        let bytes = vfs.read(p);
+        let hdr = bytes.as_deref().and_then(texture::vtf_size);
+        let gpu = bytes.as_deref().map(texture::load);
+        let gpu_s = match &gpu {
+            None => "missing".to_string(),
+            Some(Ok(t)) => format!("{:?} src={}x{} gpu={}x{}", t.src_format, t.src_width, t.src_height, t.width, t.height),
+            Some(Err(texture::TexError::Unsupported(f))) => format!("unsupported {f:?}"),
+            Some(Err(texture::TexError::Parse(e))) => format!("parse error: {e}"),
+        };
+        println!("{label}: {p} origin={:?} source={:?} vtf_header={hdr:?} decoded=({gpu_s})", vfs.origin(p), vfs.source_of(p));
+        if label == "base" {
+            if let Some((w, h)) = hdr {
+                let (su, sv) = xf.map(|m| ((m[0] * m[0] + m[1] * m[1]).sqrt(), (m[3] * m[3] + m[4] * m[4]).sqrt())).unwrap_or((1.0, 1.0));
+                let rep_u = (w as f32 * 0.25) / su.max(1e-6);
+                let rep_v = (h as f32 * 0.25) / sv.max(1e-6);
+                println!("  expected_world_repeat_at_scale_0.25: raw=({:.2}, {:.2}) with_xf=({:.2}, {:.2})", w as f32 * 0.25, h as f32 * 0.25, rep_u, rep_v);
+            }
+        }
+    }
+    if let Some(s) = d.seamless_scale {
+        println!("  seamless_scale={s} -> source_world_repeat={:.2} units (editor currently uses brush uaxis/vaxis instead)", 1.0 / s);
+    }
 }
 
 fn inspect_model(mount: &std::path::Path, gmod: &std::path::Path, path: &str) {
     let vfs = vfs::Vfs::new(&vfs::read_mount_cfg(mount), gmod);
     let p = vfs::normalize(path);
-    println!("{p}: {}", vfs.origin(&p).unwrap_or_else(|| "not found".into()));
+    println!("{p}: origin={} source={:?}", vfs.origin(&p).unwrap_or_else(|| "not found".into()), vfs.source_of(&p));
+    if let Some(mdl) = vfs.read(&p) {
+        if mdl.get(0..4) == Some(b"IDST") && mdl.len() >= 152 {
+            let v3 = |o: usize| [0, 4, 8].map(|k| f32::from_le_bytes([mdl[o + k], mdl[o + k + 1], mdl[o + k + 2], mdl[o + k + 3]]));
+            let (hlo, hhi) = (v3(104), v3(116));
+            let (vlo, vhi) = (v3(128), v3(140));
+            let ext = |a: [f32; 3], b: [f32; 3]| [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            println!("source_mdl_header: hull_min={hlo:?} hull_max={hhi:?} hull_ext={:?}", ext(hlo, hhi));
+            println!("source_mdl_header: view_bbmin={vlo:?} view_bbmax={vhi:?} view_ext={:?}", ext(vlo, vhi));
+        }
+    }
+    let base = p.strip_suffix(".mdl").unwrap_or(&p);
+    if let Some(shape) = vfs.read(&format!("{base}.phy")).and_then(|b| phy::parse(&b)) {
+        let mut lo = [f32::MAX; 3];
+        let mut hi = [f32::MIN; 3];
+        for pt in shape.hulls.iter().flatten() {
+            let s = scene::to_source(Vec3::from_array(*pt) * 39.37008);
+            for k in 0..3 {
+                lo[k] = lo[k].min(s[k]);
+                hi[k] = hi[k].max(s[k]);
+            }
+        }
+        if lo[0] <= hi[0] {
+            println!("source_phy_hull: pieces={} mass={:.2} min={lo:?} max={hi:?} ext={:?}", shape.hulls.len(), shape.mass, [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]]);
+        }
+    }
     match model::load(&vfs, &p) {
         Err(model::ModelError::Missing(w)) => println!("missing {w}"),
         Err(model::ModelError::Parse(e)) => println!("parse error: {e}"),
         Ok(m) => {
-            println!("static_prop={} skins={} lods={} tris={}", m.static_prop, m.skins, m.lods, m.tris);
+            let (mut alo, mut ahi) = ([f32::MAX; 3], [f32::MIN; 3]);
+            for sm in &m.meshes {
+                for pt in &sm.pos {
+                    for k in 0..3 {
+                        alo[k] = alo[k].min(pt[k]);
+                        ahi[k] = ahi[k].max(pt[k]);
+                    }
+                }
+            }
+            println!("static_prop={} physics_only={} skins={} lods={} tris={}", m.static_prop, m.physics_only, m.skins, m.lods, m.tris);
+            if alo[0] <= ahi[0] {
+                println!("render_vvd_combined: min={alo:?} max={ahi:?} ext={:?}", [ahi[0] - alo[0], ahi[1] - alo[1], ahi[2] - alo[2]]);
+            }
             for (i, sm) in m.meshes.iter().enumerate() {
-                let (lo, hi) = sm.pos.iter().fold(([f32::MAX; 3], [f32::MIN; 3]), |(lo, hi), p| ([0, 1, 2].map(|k| lo[k].min(p[k] as f32)), [0, 1, 2].map(|k| hi[k].max(p[k] as f32))));
+                let (lo, hi) = sm.pos.iter().fold(([f32::MAX; 3], [f32::MIN; 3]), |(lo, hi), p| ([0, 1, 2].map(|k| lo[k].min(p[k])), [0, 1, 2].map(|k| hi[k].max(p[k]))));
                 println!("mesh {i}: {} verts, {} tris, min {lo:?} max {hi:?}", sm.pos.len(), sm.idx.len() / 3);
                 for cands in &sm.materials {
                     let found = cands.iter().find(|c| vfs.exists(&material::vmt_path(c)));
@@ -903,7 +996,7 @@ fn poll_loader(world: &mut World) {
         let l = world.resource::<Loader>();
         (l.started, l.first)
     };
-    let mut loaded = Loaded { done: true, at: Some(Instant::now()), load_s: started.elapsed().as_secs_f32(), error: None };
+    let mut loaded = Loaded { done: true, at: Some(Instant::now()), load_s: started.elapsed().as_secs_f32(), error: None, park_failed: false };
     // access may have ended while the map was loading; the map still open stays the one that can be saved
     if !license::ok() && world.get_resource::<editor::Editor>().is_some() {
         wlog!("загрузка отброшена: нет доступа");
@@ -925,6 +1018,27 @@ fn poll_loader(world: &mut World) {
             return;
         }
     };
+    if let Err(e) = tabs::leaving(world, &scene.doc.path) {
+        wlog!("переключение вкладки отменено: {e}");
+        tabs::load_failed();
+        if let Some(old) = world.get_resource::<editor::Editor>().map(|ed| ed.doc.path.clone()) {
+            world.resource_mut::<Loader>().map = old.display().to_string();
+            if world.contains_resource::<Autosave>() {
+                app::retarget_autosave(world, &old);
+            }
+        }
+        if let Some(mut p) = world.get_resource_mut::<app::project::ProjectState>() {
+            p.pending = None;
+        }
+        if let Some(mut s) = world.get_resource_mut::<app::Session>() {
+            s.opening = None;
+            s.error = None;
+        }
+        loaded.error = Some(e);
+        loaded.park_failed = true;
+        *world.resource_mut::<Loaded>() = loaded;
+        return;
+    }
     let t = Instant::now();
     // the previous map, if any
     let old: Vec<Entity> = world.query_filtered::<Entity, Or<(With<WorldPart>, With<EntRoot>)>>().iter(world).collect();
@@ -933,16 +1047,17 @@ fn poll_loader(world: &mut World) {
             em.despawn();
         }
     }
-    let Scene { doc, terrain, vfs, batch, world: parts, world_bvh, water_bvh, spawn, stats, brush_boxes, brushes: brush_set } = scene;
+    let Scene { doc, terrain, vfs, batch, world: parts, world_bvh, water_bvh, spawn, stats, brush_boxes, brushes: brush_set, relief } = scene;
     world.insert_resource(work::BrushBoxes(brush_boxes, Vec::new()));
     // another project's content: the library of loaded models and textures starts over
     if world.get_resource::<Lib>().is_none_or(|l| !Arc::ptr_eq(&l.vfs, &vfs)) {
-        let lib = world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
+        let mut lib = world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
             world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
                 let mut mats = world.resource_mut::<Assets<WfMaterial>>();
                 Lib::new(vfs.clone(), &mut images, &mut meshes, &mut mats)
             })
         });
+        lib.relief_applied = relief;
         world.insert_resource(lib);
     }
     world.resource_scope(|world, mut lib: Mut<Lib>| {
@@ -1048,6 +1163,9 @@ fn poll_loader(world: &mut World) {
     if world.resource::<Catalog>().ready() {
         editor::relayer(world);
     }
+    if first {
+        tabs::arrived(world);
+    }
     // a shared map's copy is the server's, not something to put old work back over
     if first && !collab::active(world) {
         check_autosave(world);
@@ -1087,7 +1205,7 @@ fn frame_overview(world: &mut World, lo: [f32; 3], hi: [f32; 3]) -> Option<([f32
 /// A first overview placed while the 3D view still had the layout of the screen before (the start screen has
 /// no side panels): framed again once the map's own panels are up, unless the camera was moved meanwhile.
 #[derive(Resource)]
-struct Refit {
+pub(crate) struct Refit {
     lo: [f32; 3],
     hi: [f32; 3],
     view: Option<bevy_egui::egui::Rect>,
@@ -1149,6 +1267,131 @@ fn frame_box(lo: [f32; 3], hi: [f32; 3], fov: f32, size: Vec2, view: (Vec2, Vec2
     (eye.to_array(), [pitch, yaw])
 }
 
+/// What it takes to turn one state of a map into another, as edits.
+pub struct Changes {
+    pub states: Vec<(u64, Option<doc::Ent>)>,
+    pub solids: Vec<doc::SolidState>,
+    /// Keys and outputs of brush entities, before and after.
+    pub heads: Vec<(u64, doc::Head, doc::Head)>,
+    pub world: Vec<(String, String)>,
+    /// The build areas' block as the copy has it, when it differs from the map's.
+    pub cordons: Option<Option<String>>,
+}
+
+impl Changes {
+    pub fn count(&self) -> usize {
+        self.states.len() + self.solids.len() + self.heads.len() + self.world.len() + usize::from(self.cordons.is_some())
+    }
+}
+
+/// What `auto` — the same map with unsaved work over it — changes in `cur`. `world_kv` are the world keys
+/// the copy holds.
+pub fn changes_between(auto: &doc::Doc, cur: &doc::Doc, world_kv: Vec<(String, String)>) -> Changes {
+    let mut states = Vec::new();
+    for (id, e) in auto.points() {
+        if cur.get(id) != Some(e) {
+            if cur.get(id).is_some() && !cur.is_point(id) {
+                continue;
+            }
+            states.push((id, Some(e.clone())));
+        }
+    }
+    let auto_ids: HashSet<u64> = auto.points().map(|(id, _)| id).collect();
+    for (id, _) in cur.points() {
+        if !auto_ids.contains(&id) {
+            states.push((id, None));
+        }
+    }
+    // brushes, with the entity each one belongs to; a brush entity the map lacks comes as a new one
+    let mut solids: Vec<doc::SolidState> = Vec::new();
+    for (id, owner) in auto.solids() {
+        let text = auto.solid(id).map(str::to_string);
+        if cur.solid(id).map(str::to_string) == text {
+            continue;
+        }
+        let owner = match owner {
+            &doc::SolidOwner::Entity(e) if !cur.has_slot(e) => doc::SolidOwner::New { id: e, kv: auto.owner_kv(owner).unwrap_or_default(), conn: auto.owner_conn(owner) },
+            o => o.clone(),
+        };
+        solids.push((id, text, owner));
+    }
+    let auto_solids: HashSet<u64> = auto.solids().map(|(id, _)| id).collect();
+    for (id, owner) in cur.solids() {
+        if !auto_solids.contains(&id) {
+            solids.push((id, None, owner.clone()));
+        }
+    }
+    // a brush entity of the map whose keys or outputs changed while its brushes stayed
+    let heads: Vec<(u64, doc::Head, doc::Head)> = auto
+        .heads()
+        .into_iter()
+        .filter(|(id, _)| cur.has_slot(*id) && cur.is_brush_ent(*id))
+        .filter_map(|(id, h)| cur.head(id).filter(|b| *b != h).map(|b| (id, b, h)))
+        .collect();
+    let world = world_kv.into_iter().filter(|(k, v)| cur.world_key(k).as_deref() != Some(v.as_str())).collect();
+    let cordons = Some(auto.cordons_text()).filter(|c| *c != cur.cordons_text());
+    Changes { states, solids, heads, world, cordons }
+}
+
+/// Puts changes worked out by [`changes_between`] over the open map as one undo step.
+pub fn lay_back(world: &mut World, label: &str, c: Changes) -> Result<usize, String> {
+    let n = c.count();
+    // a material no brush of the saved map has is not loaded: without this the brushes that come back have
+    // no faces
+    let mats: std::collections::BTreeSet<String> = c
+        .solids
+        .iter()
+        .filter_map(|(_, t, _)| t.as_deref())
+        .flat_map(|t| t.lines())
+        .filter_map(|l| {
+            let p: Vec<&str> = l.split('"').collect();
+            (p.len() >= 5 && p[1] == "material").then(|| p[3].to_string())
+        })
+        .collect();
+    for m in &mats {
+        brushes::ensure_material(world, m);
+    }
+    let from = world.resource::<editor::History>().undo.len();
+    let r = (|| {
+        if !c.states.is_empty() || !c.solids.is_empty() {
+            editor::apply_mixed(world, label, c.states, c.solids)?;
+        }
+        if !c.heads.is_empty() {
+            editor::apply_full(world, label, Vec::new(), c.heads, None)?;
+        }
+        for (k, v) in c.world {
+            editor::apply_world_key(world, label, &k, v)?;
+        }
+        if let Some(after) = c.cordons {
+            let mut ed = world.resource_mut::<editor::Editor>();
+            let before = ed.doc.cordons_text();
+            ed.doc.set_cordons(after.clone());
+            ed.revision += 1;
+            world.resource_mut::<editor::History>().undo.push(editor::Group { label: label.to_string(), cordons: Some((before, after)), ..Default::default() });
+        }
+        Ok::<(), String>(())
+    })();
+    // whatever went in is one step: one Ctrl+Z takes all of it back
+    let mut h = world.resource_mut::<editor::History>();
+    if h.undo.len() > from + 1 {
+        let rest: Vec<editor::Group> = h.undo.drain(from + 1..).collect();
+        let g = &mut h.undo[from];
+        for r in rest {
+            g.changes.extend(r.changes);
+            g.solids.extend(r.solids);
+            g.forget.extend(r.forget);
+            g.world.extend(r.world);
+            g.heads.extend(r.heads);
+            g.shells.extend(r.shells);
+            g.groups.extend(r.groups);
+            if r.cordons.is_some() {
+                g.cordons = r.cordons;
+            }
+        }
+    }
+    r.map(|()| n)
+}
+
 /// Nothing of this document is left to offer back: it was saved or undone to its file (`discarded` false),
 /// or the owner chose to throw the changes away (then the copy is set aside as .discarded.vmf).
 pub fn drop_autosave(_world: &mut World, discarded: bool) {
@@ -1173,6 +1416,14 @@ pub fn check_autosave(world: &mut World) {
         let age_min = f.modified.elapsed().map(|e| e.as_secs() / 60).unwrap_or(0);
         let ed = world.resource::<editor::Editor>();
         let (auto, id) = match crashcopy::load(&f.file, &ed.doc) {
+            // the map already holds work laid back from its tab: a copy left by another window was made
+            // without it, and laying it over would undo that work, so it opens as a map of its own
+            crashcopy::Kept::Same(_, id) if ed.doc.is_dirty() => {
+                if other.is_none() {
+                    other = Some(Restore { file: f.file, age_min, same: false, states: Vec::new(), solids: Vec::new(), world: Vec::new(), heads: Vec::new(), said: id.changes });
+                }
+                continue;
+            }
             crashcopy::Kept::Same(auto, id) => (auto, id),
             crashcopy::Kept::Other { said, marked } => {
                 // an unmarked copy older than the map is what the map was before it was saved
@@ -1189,49 +1440,7 @@ pub fn check_autosave(world: &mut World) {
                 continue;
             }
         };
-        let mut states = Vec::new();
-        let cur: HashSet<u64> = ed.doc.points().map(|(id, _)| id).collect();
-        for (id, e) in auto.points() {
-            if ed.doc.get(id) != Some(e) {
-                if ed.doc.get(id).is_some() && !ed.doc.is_point(id) {
-                    continue;
-                }
-                states.push((id, Some(e.clone())));
-            }
-        }
-        let auto_ids: HashSet<u64> = auto.points().map(|(id, _)| id).collect();
-        for id in cur {
-            if !auto_ids.contains(&id) {
-                states.push((id, None));
-            }
-        }
-        // brushes, with the entity each one belongs to; a brush entity the map lacks comes as a new one
-        let mut solids: Vec<doc::SolidState> = Vec::new();
-        for (id, owner) in auto.solids() {
-            let text = auto.solid(id).map(str::to_string);
-            if ed.doc.solid(id).map(str::to_string) == text {
-                continue;
-            }
-            let owner = match owner {
-                &doc::SolidOwner::Entity(e) if !ed.doc.has_slot(e) => doc::SolidOwner::New { id: e, kv: auto.owner_kv(owner).unwrap_or_default(), conn: auto.owner_conn(owner) },
-                o => o.clone(),
-            };
-            solids.push((id, text, owner));
-        }
-        let auto_solids: HashSet<u64> = auto.solids().map(|(id, _)| id).collect();
-        for (id, owner) in ed.doc.solids() {
-            if !auto_solids.contains(&id) {
-                solids.push((id, None, owner.clone()));
-            }
-        }
-        // a brush entity of the map whose keys or outputs changed while its brushes stayed
-        let heads: Vec<(u64, doc::Head, doc::Head)> = auto
-            .heads()
-            .into_iter()
-            .filter(|(id, _)| ed.doc.has_slot(*id) && ed.doc.is_brush_ent(*id))
-            .filter_map(|(id, h)| ed.doc.head(id).filter(|b| *b != h).map(|b| (id, b, h)))
-            .collect();
-        let world_keys: Vec<(String, String)> = id.world.into_iter().filter(|(k, v)| ed.doc.world_key(k).as_deref() != Some(v.as_str())).collect();
+        let Changes { states, solids, heads, world: world_keys, .. } = changes_between(&auto, &ed.doc, id.world);
         if states.is_empty() && solids.is_empty() && world_keys.is_empty() && heads.is_empty() {
             crashcopy::remove(&f.file);
             continue;
@@ -1321,6 +1530,7 @@ fn autosave(world: &mut World, mut seen: Local<Option<(u64, u64)>>, mut snapped:
         if !ed.doc.is_dirty() {
             *seen = Some(now);
             crashcopy::clear(crashcopy::Clear::Saved);
+            tabs::clean(&ed.doc.path);
         } else if snapped.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
             // the snapshot clones every changed brush: twice a second at most while a stroke changes them each frame
             *seen = Some(now);

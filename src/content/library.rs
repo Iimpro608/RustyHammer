@@ -3,10 +3,10 @@
 //! gives enabled packs to the compilers and packs the files a map uses into its BSP. A map remembers which packs
 //! it used in a file beside it (`<map>.packs.json`), never in the VMF.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -64,6 +64,9 @@ pub struct Manifest {
     /// Material (under materials/, no extension) → its title and how it lies on a face.
     #[serde(default)]
     pub textures: BTreeMap<String, TexNote>,
+    /// Personal materials hidden from the material picker (files remain on disk so maps still read and pack them).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub archived: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -202,6 +205,230 @@ pub fn note_of(material: &str) -> Option<TexNote> {
     CACHE.read().unwrap().packs.iter().filter(|p| p.m.on).find_map(|p| p.m.textures.get(&m).cloned())
 }
 
+/// Snapshot of authored «Мои текстуры» materials and which exact ids are hidden from the picker.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MineCatalog {
+    pub rev: u64,
+    pub on: bool,
+    pub authored: BTreeSet<String>,
+    pub archived: BTreeSet<String>,
+}
+
+/// Normalizes a material id inside «Мои текстуры» and refuses empty or traversal paths.
+pub(crate) fn mine_material_key(material: &str) -> Option<String> {
+    let m = normalize(material);
+    let m = m.trim_start_matches("materials/").trim_end_matches(".vmt");
+    if m.is_empty() || m.contains(':') || m.starts_with('/') || m.split('/').any(|c| c.is_empty() || c == "." || c == "..") {
+        return None;
+    }
+    let rel = format!("materials/{m}.vmt");
+    crate::vfs::safe_rel(&rel).then(|| m.to_string())
+}
+
+/// Cheap per-frame snapshot of authored and archived personal «Мои текстуры» materials.
+pub fn mine_catalog() -> Arc<MineCatalog> {
+    static LAST: Mutex<Option<Arc<MineCatalog>>> = Mutex::new(None);
+    ensure_loaded();
+    let rev = CACHE.read().unwrap().rev;
+    if let Some(c) = LAST.lock().unwrap().as_ref() {
+        if c.rev == rev {
+            return c.clone();
+        }
+    }
+    let mut out = MineCatalog { rev, ..Default::default() };
+    let mine = CACHE.read().unwrap().packs.iter().find(|p| p.id == MINE).cloned();
+    if let Some(p) = mine {
+        out.on = p.m.on;
+        if p.m.on {
+            for k in p.m.textures.keys() {
+                if let Some(m) = mine_material_key(k) {
+                    let vmt = p.dir.join(format!("materials/{m}.vmt"));
+                    if vmt.is_file() && !is_link_or_junction(&vmt) {
+                        out.authored.insert(m);
+                    }
+                }
+            }
+            for k in &p.m.archived {
+                if let Some(m) = mine_material_key(k) {
+                    if out.authored.contains(&m) {
+                        out.archived.insert(m);
+                    }
+                }
+            }
+        }
+    }
+    let out = Arc::new(out);
+    *LAST.lock().unwrap() = Some(out.clone());
+    out
+}
+
+/// Hides or restores one genuine authored material of «Мои текстуры» in `pack.json`, leaving files on disk untouched.
+pub fn set_mine_archived(material: &str, archived: bool) -> Result<bool, String> {
+    let key = mine_material_key(material).ok_or("некорректное имя материала")?;
+    let p = get(MINE).ok_or("набор «Мои текстуры» не найден")?;
+    if !p.m.on {
+        return Err("набор «Мои текстуры» выключен".into());
+    }
+    let _lock = lock_now(&p.dir)?;
+    let mut m = current(&p)?;
+    if !m.on {
+        return Err("набор «Мои текстуры» выключен".into());
+    }
+    let vmt = p.dir.join(format!("materials/{key}.vmt"));
+    let authored = m.textures.keys().any(|k| mine_material_key(k).as_deref() == Some(key.as_str()));
+    if !vmt.is_file() || is_link_or_junction(&vmt) || !authored {
+        return Err("это не материал из «Моих текстур»".into());
+    }
+    let changed = if archived {
+        m.archived.insert(key)
+    } else {
+        let before = m.archived.len();
+        m.archived.retain(|k| mine_material_key(k).as_deref() != Some(key.as_str()));
+        m.archived.len() != before
+    };
+    if changed {
+        save_manifest(&p.dir, &m)?;
+        reload();
+    }
+    Ok(changed)
+}
+
+/// Every folder from `home` down to `rel` is a plain folder, not a link or junction.
+fn plain_dir(home: &Path, rel: &str) -> bool {
+    let mut cur = home.to_path_buf();
+    for comp in Path::new(rel).components() {
+        let std::path::Component::Normal(part) = comp else { return false };
+        cur.push(part);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_dir() && !is_link_or_junction(&cur) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Files of the authored «Мои текстуры» material `key` that go when it is deleted for good: its material, the part
+/// textures named after it, our own DX12 companion, the pictures it was made from. Part names that are materials
+/// of their own, a hand-written companion and anything another material of the pack names stay. Err when another
+/// material of the pack is built on this one.
+fn mine_delete_plan(home: &Path, key: &str) -> Result<Vec<String>, String> {
+    use super::import;
+    let vmt_rel = format!("materials/{key}.vmt");
+    let mut mat_files = vec![vmt_rel.clone()];
+    let pbr_rel = format!("materials/{key}_pbr.vmt");
+    if std::fs::read_to_string(home.join(&pbr_rel)).is_ok_and(|t| import::is_own_pbr_vmt_for(key, &t)) {
+        mat_files.push(pbr_rel);
+    }
+    for suf in std::iter::once("").chain(import::PART_SUFFIXES.iter().copied().filter(|s| *s != "_pbr")) {
+        let part = format!("{key}{suf}");
+        let rel = format!("materials/{part}.vtf");
+        let own_material = !suf.is_empty() && home.join(format!("materials/{part}.vmt")).exists();
+        if !own_material && home.join(&rel).is_file() {
+            mat_files.push(rel);
+        }
+    }
+    let entry = super::Entry { rel: vmt_rel.clone(), kind: super::Kind::Material, files: mat_files.clone(), bytes: 0, name: key.to_string(), title: None };
+    let keep = super::keep_on_remove(home, &[], &[], &entry);
+    if keep.contains(&vmt_rel) {
+        return Err("На эту текстуру опирается другая ваша текстура — сначала удалите ту".into());
+    }
+    let mut out: Vec<String> = mat_files.into_iter().filter(|f| !keep.contains(f) && !is_link_or_junction(&home.join(f))).collect();
+
+    let push_files_in = |dir_rel: &str, stem: Option<&str>, out: &mut Vec<String>| {
+        if !plain_dir(home, dir_rel) {
+            return;
+        }
+        let mut found: Vec<String> = std::fs::read_dir(home.join(dir_rel))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && !is_link_or_junction(p))
+            .filter(|p| stem.is_none_or(|s| p.file_stem().is_some_and(|x| x.to_string_lossy() == s)))
+            .filter_map(|p| p.file_name().map(|n| format!("{dir_rel}/{}", n.to_string_lossy())))
+            .collect();
+        found.sort();
+        out.extend(found);
+    };
+    let second = format!("{key}_b");
+    let pictures = std::iter::once(key).chain((!home.join(format!("materials/{second}.vmt")).exists()).then_some(second.as_str()));
+    for m in pictures {
+        let rel = format!("{}/{m}", import::SOURCES);
+        let (dir, stem) = rel.rsplit_once('/').unwrap_or((import::SOURCES, m));
+        push_files_in(dir, Some(stem), &mut out);
+    }
+    push_files_in(&import::frames_rel(key), None, &mut out);
+    push_files_in(&import::set_rel(key), None, &mut out);
+    Ok(out)
+}
+
+/// Deletes one authored material of «Мои текстуры» for good (see [`mine_delete_plan`]) and its note in pack.json.
+/// The files step aside first and come back if any of them will not go. Returns the paths deleted.
+pub fn delete_mine(material: &str) -> Result<Vec<String>, String> {
+    let key = mine_material_key(material).ok_or("некорректное имя материала")?;
+    if key.starts_with("skybox/") {
+        return Err("Небо так не удаляется: оно сделано из шести картинок и стоит у всей карты".into());
+    }
+    let p = get(MINE).ok_or("набор «Мои текстуры» не найден")?;
+    if !p.m.on {
+        return Err("набор «Мои текстуры» выключен".into());
+    }
+    let _lock = lock_now(&p.dir)?;
+    let mut m = current(&p)?;
+    if !m.on {
+        return Err("набор «Мои текстуры» выключен".into());
+    }
+    let vmt = p.dir.join(format!("materials/{key}.vmt"));
+    let authored = m.textures.keys().any(|k| mine_material_key(k).as_deref() == Some(key.as_str()));
+    if !vmt.is_file() || is_link_or_junction(&vmt) || !authored {
+        return Err("это не материал из «Моих текстур»".into());
+    }
+    let plan = mine_delete_plan(&p.dir, &key)?;
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let aside_root = p.dir.join(".delete");
+    let aside = aside_root.join(format!("{}-{nanos}", std::process::id()));
+    let mut moved: Vec<&String> = Vec::new();
+    let mut step = || -> Result<(), String> {
+        for rel in &plan {
+            let from = p.dir.join(rel);
+            let to = aside.join(rel);
+            if let Some(d) = to.parent() {
+                std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+            }
+            std::fs::rename(&from, &to).map_err(|e| format!("{}: {e}", from.display()))?;
+            moved.push(rel);
+        }
+        Ok(())
+    };
+    if let Err(e) = step() {
+        let stuck: Vec<&&String> = moved.iter().filter(|rel| std::fs::rename(aside.join(rel), p.dir.join(rel)).is_err()).collect();
+        if !stuck.is_empty() {
+            return Err(format!("{}; часть файлов текстуры не вернулась на место и лежит в {}", e, aside.display()));
+        }
+        let _ = std::fs::remove_dir_all(&aside);
+        let _ = std::fs::remove_dir(&aside_root);
+        return Err(format!("текстура не удалилась: {}", e));
+    }
+    m.textures.retain(|k, _| mine_material_key(k).as_deref() != Some(key.as_str()));
+    m.archived.retain(|k| mine_material_key(k).as_deref() != Some(key.as_str()));
+    m.changed = now();
+    count_into(&mut m, &files_of(&p.dir));
+    let saved = save_manifest(&p.dir, &m);
+    let _ = std::fs::remove_dir_all(&aside);
+    let _ = std::fs::remove_dir(&aside_root);
+    for d in [super::import::frames_rel(&key), super::import::set_rel(&key)] {
+        if plain_dir(&p.dir, &d) {
+            let _ = std::fs::remove_dir(p.dir.join(d));
+        }
+    }
+    reload();
+    // the files are gone either way: a note left in pack.json names nothing and is skipped by the catalogue
+    if let Err(e) = saved {
+        crate::wlog!("наборы: {e}");
+    }
+    Ok(plan)
+}
+
 fn save_manifest(dir: &Path, m: &Manifest) -> Result<(), String> {
     let t = serde_json::to_string_pretty(m).map_err(|e| e.to_string())? + "\n";
     // whole or not at all: a reader never meets half a file
@@ -250,13 +477,108 @@ fn lock_now(dir: &Path) -> Result<PackLock, String> {
     lock_for(dir, std::time::Duration::from_secs(2))
 }
 
-/// Moves the kept pictures of `old` into the pack now at `dst` where the texture made from each is the same file
-/// in both. False when one that belongs could not be moved or could not be told apart (a file that did not read).
+/// Compiled texture suffixes belonging to one material's texture set.
+const SET_COMPILED_SUFFIXES: [&str; 4] = ["", "_normal", "_normalh", "_mrao"];
+
+/// True when `p` is a symlink or (on Windows) an NTFS reparse point such as a directory junction.
+fn is_link_or_junction(p: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(p) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Removes `pack_dir/sources/<m>.set/slots.txt` for each material `<m>` whose compiled `.vtf` file changed
+/// during [`merge_in`]. Source pictures are never deleted, and no symlink or junction is ever followed.
+fn lock_changed_sets(pack_dir: &Path, changed: &BTreeSet<String>) {
+    use super::import::SOURCES;
+    if changed.is_empty() {
+        return;
+    }
+    let sources_dir = pack_dir.join(SOURCES);
+    let Ok(src_meta) = std::fs::symlink_metadata(&sources_dir) else {
+        return;
+    };
+    if !src_meta.file_type().is_dir() || is_link_or_junction(&sources_dir) {
+        return;
+    }
+    let mut mats: BTreeSet<String> = BTreeSet::new();
+    for rel in changed {
+        let Some(stem) = rel.strip_prefix("materials/").and_then(|r| r.strip_suffix(".vtf")) else {
+            continue;
+        };
+        if !stem.is_empty() && crate::vfs::safe_rel(&format!("materials/{stem}.vmt")) {
+            mats.insert(stem.to_string());
+        }
+        for suf in ["_normal", "_normalh", "_mrao"] {
+            if let Some(base) = stem.strip_suffix(suf) {
+                if !base.is_empty() && crate::vfs::safe_rel(&format!("materials/{base}.vmt")) {
+                    mats.insert(base.to_string());
+                }
+            }
+        }
+    }
+    for m in mats {
+        let set_rel = super::import::set_rel(&m);
+        if !crate::vfs::safe_rel(&set_rel) {
+            continue;
+        }
+        let mut cur = pack_dir.to_path_buf();
+        let mut safe = true;
+        for comp in Path::new(&set_rel).components() {
+            let std::path::Component::Normal(part) = comp else {
+                safe = false;
+                break;
+            };
+            cur.push(part);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) if meta.file_type().is_dir() && !is_link_or_junction(&cur) => {}
+                _ => {
+                    safe = false;
+                    break;
+                }
+            }
+        }
+        if !safe {
+            continue;
+        }
+        let slots = cur.join("slots.txt");
+        if let Ok(meta) = std::fs::symlink_metadata(&slots) {
+            if meta.file_type().is_file() && !is_link_or_junction(&slots) {
+                let _ = std::fs::remove_file(&slots);
+            }
+        }
+    }
+}
+
+/// Moves the kept pictures of `old` into the pack now at `dst`: colour and animation sources follow `<m>.vtf`,
+/// set map pictures inside `sources/<m>.set/` are always preserved, and `slots.txt` is kept only when every
+/// compiled `.vtf` part of the set is unchanged (otherwise omitted so the set locks). Links and junctions are
+/// never followed. False when a file could not be moved or read.
 fn keep_sources(old: &Path, dst: &Path) -> bool {
     use super::import::SOURCES;
     let mut ok = true;
     let mut stack = vec![old.join(SOURCES)];
+    let read_opt = |root: &Path, rel_path: &str| match std::fs::read(root.join(rel_path)) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
     while let Some(d) = stack.pop() {
+        if is_link_or_junction(&d) {
+            continue;
+        }
         let entries = match std::fs::read_dir(&d) {
             Ok(e) => e,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -271,29 +593,68 @@ fn keep_sources(old: &Path, dst: &Path) -> bool {
                 continue;
             };
             let p = e.path();
+            if is_link_or_junction(&p) {
+                continue;
+            }
             if p.is_dir() {
                 stack.push(p);
                 continue;
             }
             let Ok(rel) = p.strip_prefix(old) else { continue };
-            // the frames after an animation's first picture lie in «<texture>.frames/» and go with that texture
-            let of = match p.parent().filter(|d| d.extension().is_some_and(|e| e == "frames")) {
+            let to = dst.join(rel);
+            if to.exists() {
+                continue;
+            }
+            let in_set = p.parent().is_some_and(|dir| dir.extension().is_some_and(|e| e == "set"));
+            // the frames after an animation's first picture and extra maps of a set go with that texture
+            let of = match p.parent().filter(|d| d.extension().is_some_and(|e| e == "frames" || e == "set")) {
                 Some(d) => d.with_extension(""),
                 None => p.with_extension(""),
             };
-            let Ok(m) = of.strip_prefix(old.join(SOURCES)).map(|m| m.to_path_buf()) else { continue };
-            // a texture gone from either side is no match; one that would not read keeps the old folder
-            let vtf = |root: &Path| match std::fs::read(root.join("materials").join(&m).with_extension("vtf")) {
-                Ok(b) => Ok(Some(b)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(e),
+            let Ok(m) = of.strip_prefix(old.join(SOURCES)) else { continue };
+            let m_str = m.to_string_lossy().replace('\\', "/");
+
+            let keep = if in_set {
+                let stem = p.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+                if stem == "slots" {
+                    if !dst.join(format!("materials/{m_str}_pbr.vmt")).is_file() {
+                        false
+                    } else {
+                        let mut all_match = true;
+                        let mut read_err = false;
+                        for suf in SET_COMPILED_SUFFIXES {
+                            let out_rel = format!("materials/{m_str}{suf}.vtf");
+                            match (read_opt(old, &out_rel), read_opt(dst, &out_rel)) {
+                                (Ok(pa), Ok(pb)) => {
+                                    if pa != pb {
+                                        all_match = false;
+                                        break;
+                                    }
+                                }
+                                _ => {
+                                    read_err = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if read_err {
+                            ok = false;
+                            continue;
+                        }
+                        all_match
+                    }
+                } else {
+                    true
+                }
+            } else {
+                let base_rel = format!("materials/{m_str}.vtf");
+                let (Ok(a), Ok(b)) = (read_opt(old, &base_rel), read_opt(dst, &base_rel)) else {
+                    ok = false;
+                    continue;
+                };
+                a.is_some() && a == b
             };
-            let (Ok(a), Ok(b)) = (vtf(old), vtf(dst)) else {
-                ok = false;
-                continue;
-            };
-            let to = dst.join(rel);
-            if a.is_none() || a != b || to.exists() {
+            if !keep {
                 continue;
             }
             if let Some(parent) = to.parent() {
@@ -352,7 +713,11 @@ pub fn remove(id: &str) -> Result<(), String> {
 
 pub fn set_texture(id: &str, material: &str, note: TexNote) -> Result<(), String> {
     edit(id, |m| {
-        m.textures.insert(normalize(material), note);
+        let key = normalize(material);
+        m.textures.insert(key.clone(), note);
+        if id == MINE {
+            m.archived.remove(&key);
+        }
         m.changed = now();
     })?;
     Ok(())
@@ -362,7 +727,9 @@ pub fn set_texture(id: &str, material: &str, note: TexNote) -> Result<(), String
 pub fn note_held(dir: &Path, material: &str, note: TexNote) -> Result<(), String> {
     let p = dir.join(MANIFEST);
     let mut m = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str::<Manifest>(&t).ok()).ok_or_else(|| format!("{}: не читается", p.display()))?;
-    m.textures.insert(normalize(material), note);
+    let key = normalize(material);
+    m.textures.insert(key.clone(), note);
+    m.archived.remove(&key);
     m.changed = now();
     count_into(&mut m, &files_of(dir));
     save_manifest(dir, &m)?;
@@ -416,8 +783,16 @@ pub fn recount(id: &str) -> Result<Pack, String> {
 }
 
 fn count_into(m: &mut Manifest, files: &[(String, PathBuf)]) {
+    let by: std::collections::HashMap<&str, &PathBuf> = files.iter().map(|(r, p)| (r.as_str(), p)).collect();
     m.models = files.iter().filter(|(r, _)| r.starts_with("models/") && r.ends_with(".mdl")).count();
-    m.materials = files.iter().filter(|(r, _)| r.starts_with("materials/") && r.ends_with(".vmt")).count();
+    m.materials = files
+        .iter()
+        .filter(|(r, _)| r.starts_with("materials/") && r.ends_with(".vmt"))
+        .filter(|(r, _)| {
+            let name = r.trim_start_matches("materials/").trim_end_matches(".vmt");
+            !super::import::is_pbr_part(name, |base| by.get(format!("materials/{base}.vmt").as_str()).and_then(|p| std::fs::read_to_string(p).ok()))
+        })
+        .count();
     m.sounds = files.iter().filter(|(r, _)| r.starts_with("sound/")).count();
     m.bytes = files.iter().map(|(_, p)| std::fs::metadata(p).map(|x| x.len()).unwrap_or(0)).sum();
 }
@@ -719,12 +1094,16 @@ fn install(root: &Path, stage: &Path, mut m: Manifest, unnamed: &str, mine_as: &
                 for (k, v) in &p.m.textures {
                     m.textures.entry(k.clone()).or_insert_with(|| v.clone());
                 }
+                m.archived = p.m.archived.clone();
                 m.name = p.m.name.clone();
+            } else {
+                m.archived.clear();
             }
             (p.id.clone(), true)
         }
         None => {
             m.on = true;
+            m.archived.clear();
             let base = crate::content::import::slug(&m.name);
             let mut id = base.clone();
             let mut k = 2;
@@ -837,20 +1216,24 @@ pub fn merge_in(stage: &Path, carried: Manifest, label: &str) -> Result<Merged, 
     // a tie is no proof the incoming copy is newer (two packs from before the mark have 0): ours stay
     let theirs_newer = carried.changed > p.m.changed;
     let mut out = Merged { name: p.m.name.clone(), switched_on: !p.m.on, ..Default::default() };
+    let mut changed_files: BTreeSet<String> = BTreeSet::new();
     for (rel, src) in &files {
         let dst = p.dir.join(rel);
         if !dst.is_file() {
             put_file(src, &dst)?;
+            changed_files.insert(normalize(rel));
             out.added += 1;
         } else if !same_bytes(src, &dst) {
             if theirs_newer {
                 put_file(src, &dst)?;
+                changed_files.insert(normalize(rel));
                 out.updated += 1;
             } else {
                 out.kept += 1;
             }
         }
     }
+    lock_changed_sets(&p.dir, &changed_files);
     let _ = std::fs::remove_dir_all(stage);
     let all = files_of(&p.dir);
     edit_held(p, |m| {
@@ -873,6 +1256,7 @@ pub fn export(id: &str, dest: &Path) -> Result<u64, String> {
     let p = get(id).ok_or("такого набора нет")?;
     let mut m = p.m.clone();
     m.on = true;
+    m.archived.clear();
     let manifest = serde_json::to_vec_pretty(&m).map_err(|e| e.to_string())?;
     let mut entries = vec![(MANIFEST.to_string(), ZipSrc::Bytes(manifest))];
     entries.extend(files_of(&p.dir).into_iter().filter(|(r, _)| r != MANIFEST).map(|(r, f)| (r, ZipSrc::File(f))));
@@ -1190,8 +1574,32 @@ pub fn off_pack_with(rel: &str) -> Option<Pack> {
 }
 
 #[cfg(test)]
+pub(crate) struct TestRootGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+impl Drop for TestRootGuard {
+    fn drop(&mut self) {
+        choose_root(None);
+    }
+}
+
+#[cfg(test)]
+static LIB_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn test_hold_root(lib: PathBuf) -> TestRootGuard {
+    let g = LIB_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    choose_root(Some(lib));
+    TestRootGuard(g)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hold_root(lib: PathBuf) -> TestRootGuard {
+        test_hold_root(lib)
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("rh_lib_{name}_{}", std::process::id()));
@@ -1222,6 +1630,30 @@ mod tests {
         // b came back from the archive as another picture: its old source would make the old one again
         assert!(!new.join("sources/m/b.png").exists());
         assert!(!new.join("sources/m/b.frames/000.png").exists());
+
+        // when a part map (_normal/_mrao/_normalh) changed, set source pictures stay while slots.txt is omitted so the set locks
+        for (root, nor, mrao, norh) in [(&old, "N1", "M1", "H1"), (&new, "N2", "M1", "H1")] {
+            std::fs::write(root.join("materials/m/c.vtf"), "C").unwrap();
+            std::fs::write(root.join("materials/m/c_normal.vtf"), nor).unwrap();
+            std::fs::write(root.join("materials/m/c_mrao.vtf"), mrao).unwrap();
+            std::fs::write(root.join("materials/m/c_normalh.vtf"), norh).unwrap();
+            std::fs::write(root.join("materials/m/c_pbr.vmt"), "pbr").unwrap();
+            std::fs::write(root.join("materials/m/d.vtf"), "D").unwrap();
+            std::fs::write(root.join("materials/m/d_normal.vtf"), "DN").unwrap();
+            std::fs::write(root.join("materials/m/d_mrao.vtf"), "DM").unwrap();
+            std::fs::write(root.join("materials/m/d_pbr.vmt"), "pbr").unwrap();
+        }
+        std::fs::create_dir_all(old.join("sources/m/c.set")).unwrap();
+        std::fs::write(old.join("sources/m/c.set/normal.png"), "cn").unwrap();
+        std::fs::write(old.join("sources/m/c.set/slots.txt"), "normal\n").unwrap();
+        std::fs::create_dir_all(old.join("sources/m/d.set")).unwrap();
+        std::fs::write(old.join("sources/m/d.set/normal.png"), "dn").unwrap();
+        std::fs::write(old.join("sources/m/d.set/slots.txt"), "normal\n").unwrap();
+        assert!(keep_sources(&old, &new));
+        assert_eq!(std::fs::read_to_string(new.join("sources/m/c.set/normal.png")).unwrap(), "cn");
+        assert!(!new.join("sources/m/c.set/slots.txt").exists(), "changed _normal drops slots.txt so set locks");
+        assert_eq!(std::fs::read_to_string(new.join("sources/m/d.set/normal.png")).unwrap(), "dn");
+        assert!(new.join("sources/m/d.set/slots.txt").is_file());
         let _ = (std::fs::remove_dir_all(old), std::fs::remove_dir_all(new));
     }
 
@@ -1317,7 +1749,7 @@ mod tests {
     fn shared_packs_merge_and_maps_round_trip() {
         let d = tmp("share");
         let lib = d.join("lib");
-        choose_root(Some(lib.clone()));
+        let _guard = hold_root(lib.clone());
         let read = |p: &Path| std::fs::read_to_string(p).unwrap();
         let m = |changed| Manifest { name: "Кирпичи".into(), uid: "brick0001".into(), changed, ..Default::default() };
 
@@ -1346,6 +1778,23 @@ mod tests {
         assert_eq!(read(&dir.join("materials/b/a.vmt")), "A2");
         assert_eq!(packs().len(), 1, "no second copy of the pack");
         assert!(merge_in(&stage_with(&lib, &[("materials/b/x.vmt", "X")]), Manifest { uid: "../x".into(), ..m(1) }, "Карта").is_err());
+
+        // merge_in keeps all source pictures and removes only slots.txt when a compiled part changes
+        write_file(&dir, "materials/b/brick.vtf", b"col_v1").unwrap();
+        write_file(&dir, "materials/b/brick_normal.vtf", b"nor_v1").unwrap();
+        write_file(&dir, "materials/b/brick_mrao.vtf", b"mrao_v1").unwrap();
+        write_file(&dir, "materials/b/brick_pbr.vmt", b"pbr").unwrap();
+        write_file(&dir, "sources/b/brick.png", b"col_src").unwrap();
+        write_file(&dir, "sources/b/brick.set/normal.png", b"nor_src").unwrap();
+        write_file(&dir, "sources/b/brick.set/metal.png", b"met_src").unwrap();
+        write_file(&dir, "sources/b/brick.set/slots.txt", b"normal\nmetal\n").unwrap();
+        let s = stage_with(&lib, &[("materials/b/brick_normal.vtf", "nor_v2")]);
+        let r = merge_in(&s, m(250), "Карта").unwrap();
+        assert_eq!(r.updated, 1);
+        assert!(dir.join("sources/b/brick.png").is_file(), "colour source survives merge_in");
+        assert!(dir.join("sources/b/brick.set/normal.png").is_file(), "normal source survives merge_in");
+        assert!(dir.join("sources/b/brick.set/metal.png").is_file(), "metal source survives merge_in");
+        assert!(!dir.join("sources/b/brick.set/slots.txt").exists(), "slots.txt removed so set locks");
 
         // a teammate's «Мои текстуры» next to one's own: other name, other material folder
         let (mine, my_folder) = ensure_mine().unwrap();
@@ -1384,7 +1833,7 @@ mod tests {
         let e = crate::content::share::receive(&z2).unwrap_err();
         assert!(e.contains("более новой версией"), "{e}");
         assert!(!d.join("maps").join("x").exists());
-        choose_root(None);
+        drop(_guard);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1396,6 +1845,340 @@ mod tests {
         assert!(root_refused(&game.join("packs")).is_some());
         let docs = d.join("Documents").join("RustyHammer").join("packs");
         assert!(root_refused(&docs).is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn keep_sources_decides_per_file_and_keeps_colour_when_only_companion_changes() {
+        let d = tmp("keep_sources_per_file");
+        let old = d.join("old");
+        let dst = d.join("dst");
+
+        // Case 1: only companion _pbr.vmt changed ($surfaceprop); colour and all map sources survive
+        write_file(&old, "materials/m/wall.vtf", b"col").unwrap();
+        write_file(&old, "materials/m/wall_normal.vtf", b"nor").unwrap();
+        write_file(&old, "materials/m/wall_mrao.vtf", b"mrao").unwrap();
+        write_file(&old, "materials/m/wall_pbr.vmt", b"\"PBR_Brush\" { \"$surfaceprop\" \"rock\" }").unwrap();
+        write_file(&old, "sources/m/wall.png", b"col_src").unwrap();
+        write_file(&old, "sources/m/wall.set/normal.png", b"nor_src").unwrap();
+        write_file(&old, "sources/m/wall.set/roughness.png", b"rgh_src").unwrap();
+        write_file(&old, "sources/m/wall.set/slots.txt", b"normal\nroughness\n").unwrap();
+
+        write_file(&dst, "materials/m/wall.vtf", b"col").unwrap();
+        write_file(&dst, "materials/m/wall_normal.vtf", b"nor").unwrap();
+        write_file(&dst, "materials/m/wall_mrao.vtf", b"mrao").unwrap();
+        write_file(&dst, "materials/m/wall_pbr.vmt", b"\"PBR_Brush\" { \"$surfaceprop\" \"brick\" }").unwrap();
+
+        // Case 2: _normal.vtf changed while colour and _mrao.vtf stayed the same -> colour and metal survive, normal & roughness drop
+        write_file(&old, "materials/m/tile.vtf", b"tcol").unwrap();
+        write_file(&old, "materials/m/tile_normal.vtf", b"tnor1").unwrap();
+        write_file(&old, "materials/m/tile_mrao.vtf", b"tmrao").unwrap();
+        write_file(&old, "materials/m/tile_pbr.vmt", b"pbr").unwrap();
+        write_file(&old, "sources/m/tile.png", b"tcol_src").unwrap();
+        write_file(&old, "sources/m/tile.set/normal.png", b"tnor_src").unwrap();
+        write_file(&old, "sources/m/tile.set/roughness.png", b"trgh_src").unwrap();
+        write_file(&old, "sources/m/tile.set/metal.png", b"tmet_src").unwrap();
+        write_file(&old, "sources/m/tile.set/slots.txt", b"normal\nroughness\nmetal\n").unwrap();
+
+        write_file(&dst, "materials/m/tile.vtf", b"tcol").unwrap();
+        write_file(&dst, "materials/m/tile_normal.vtf", b"tnor2").unwrap();
+        write_file(&dst, "materials/m/tile_mrao.vtf", b"tmrao").unwrap();
+        write_file(&dst, "materials/m/tile_pbr.vmt", b"pbr").unwrap();
+
+        assert!(keep_sources(&old, &dst));
+        assert!(dst.join("sources/m/wall.png").is_file(), "colour source survives companion surfaceprop change");
+        assert!(dst.join("sources/m/wall.set/normal.png").is_file());
+        assert!(dst.join("sources/m/wall.set/roughness.png").is_file());
+        assert!(dst.join("sources/m/wall.set/slots.txt").is_file());
+
+        assert!(dst.join("sources/m/tile.png").is_file(), "colour source survives _normal.vtf change");
+        assert!(dst.join("sources/m/tile.set/normal.png").is_file(), "normal source picture kept");
+        assert!(dst.join("sources/m/tile.set/roughness.png").is_file(), "roughness source picture kept");
+        assert!(dst.join("sources/m/tile.set/metal.png").is_file(), "metal source picture kept");
+        assert!(!dst.join("sources/m/tile.set/slots.txt").exists(), "slots.txt omitted so set locks");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn merge_in_roughness_change_keeps_all_source_pictures_and_locks_set() {
+        use crate::content::import::{Clear, MaterialJob, Motion, TexMaps, Use, make_material, set_sources_missing};
+
+        let d = tmp("merge_rough_lock");
+        let lib = d.join("lib");
+        let _guard = hold_root(lib.clone());
+        let m = |changed| Manifest { name: "Набор".into(), uid: "roughset01".into(), changed, ..Default::default() };
+
+        let s0 = stage_with(&lib, &[("materials/b/init.vmt", "I")]);
+        merge_in(&s0, m(100), "Карта").unwrap();
+        let dir = get("nabor").unwrap().dir;
+
+        let col = d.join("col.png");
+        let nor = d.join("nor.png");
+        let rgh1 = d.join("rgh1.png");
+        let rgh2 = d.join("rgh2.png");
+        let hgt = d.join("hgt.png");
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([160, 120, 100, 255])).save(&col).unwrap();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([128, 128, 255, 255])).save(&nor).unwrap();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([210, 210, 210, 255])).save(&rgh1).unwrap();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([40, 40, 40, 255])).save(&rgh2).unwrap();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([100, 100, 100, 255])).save(&hgt).unwrap();
+
+        let make_job = |rgh: PathBuf| MaterialJob {
+            image: col.clone(),
+            material: "b/rough".into(),
+            usage: Use::Wall,
+            second: None,
+            surface: "rock".into(),
+            clear: Clear::None,
+            glow: false,
+            relief: None,
+            shiny: false,
+            grain: false,
+            motion: Motion::Still,
+            sides: Vec::new(),
+            anim: None,
+            copy: None,
+            set: Some(TexMaps { normal: Some(nor.clone()), roughness: Some(rgh), height: Some(hgt.clone()), ..Default::default() }),
+            preserve_from: None,
+        };
+        make_material(&dir, &make_job(rgh1)).unwrap();
+        assert!(!set_sources_missing(&dir, "b/rough"));
+
+        let v2 = d.join("v2");
+        std::fs::create_dir_all(&v2).unwrap();
+        make_material(&v2, &make_job(rgh2)).unwrap();
+
+        let stage = lib.join(format!(".adding_{}", new_uid()));
+        write_file(&stage, "materials/b/rough_mrao.vtf", &std::fs::read(v2.join("materials/b/rough_mrao.vtf")).unwrap()).unwrap();
+        write_file(&stage, "materials/b/rough_normal.vtf", &std::fs::read(v2.join("materials/b/rough_normal.vtf")).unwrap()).unwrap();
+        let res = merge_in(&stage, m(200), "Карта").unwrap();
+        assert_eq!(res.updated, 2);
+
+        // Every source picture stays intact on disk; only slots.txt is removed so the set reports locked
+        assert!(dir.join("sources/b/rough.png").is_file(), "colour source stays");
+        assert!(dir.join("sources/b/rough.set/normal.png").is_file(), "normal source stays");
+        assert!(dir.join("sources/b/rough.set/roughness.png").is_file(), "roughness source stays");
+        assert!(dir.join("sources/b/rough.set/height.png").is_file(), "height source stays");
+        assert!(!dir.join("sources/b/rough.set/slots.txt").exists(), "slots.txt removed");
+        assert!(set_sources_missing(&dir, "b/rough"), "set reports locked after merge");
+
+        drop(_guard);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn merge_in_and_keep_sources_ignore_set_folder_junction_outside_pack() {
+        let d = tmp("merge_junc");
+        let lib = d.join("lib");
+        let outside = d.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("slots.txt"), b"normal\nroughness\n").unwrap();
+        std::fs::write(outside.join("normal.png"), b"outside_nor").unwrap();
+        std::fs::write(outside.join("roughness.png"), b"outside_rgh").unwrap();
+
+        let _guard = hold_root(lib.clone());
+        let m = |changed| Manifest { name: "Джанк".into(), uid: "juncpack01".into(), changed, ..Default::default() };
+        let s0 = stage_with(
+            &lib,
+            &[
+                ("materials/b/junc.vtf", "col1"),
+                ("materials/b/junc_normal.vtf", "nor1"),
+                ("materials/b/junc_mrao.vtf", "mrao1"),
+                ("materials/b/junc_pbr.vmt", "pbr"),
+            ],
+        );
+        merge_in(&s0, m(100), "Карта").unwrap();
+        let dir = get("dzhank").unwrap().dir;
+        std::fs::create_dir_all(dir.join("sources/b")).unwrap();
+        let link = dir.join("sources/b/junc.set");
+
+        #[cfg(windows)]
+        let linked = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&outside)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, &link).is_ok();
+        #[cfg(not(any(windows, unix)))]
+        let linked = false;
+        if !linked {
+            eprintln!("ignored-at-runtime: merge_in_and_keep_sources_ignore_set_folder_junction_outside_pack — could not create link at {}", link.display());
+            drop(_guard);
+            let _ = std::fs::remove_dir_all(&d);
+            return;
+        }
+
+        let s1 = stage_with(&lib, &[("materials/b/junc_normal.vtf", "nor2"), ("materials/b/junc_mrao.vtf", "mrao2")]);
+        let res = merge_in(&s1, m(200), "Карта").unwrap();
+        assert_eq!(res.updated, 2);
+
+        // Nothing inside the outside junction target was deleted or modified
+        assert_eq!(std::fs::read(outside.join("slots.txt")).unwrap(), b"normal\nroughness\n");
+        assert_eq!(std::fs::read(outside.join("normal.png")).unwrap(), b"outside_nor");
+        assert_eq!(std::fs::read(outside.join("roughness.png")).unwrap(), b"outside_rgh");
+
+        // keep_sources also ignores the junction and leaves the outside directory untouched
+        let dst = d.join("dst");
+        write_file(&dst, "materials/b/junc.vtf", b"col1").unwrap();
+        write_file(&dst, "materials/b/junc_normal.vtf", b"nor3").unwrap();
+        write_file(&dst, "materials/b/junc_mrao.vtf", b"mrao3").unwrap();
+        write_file(&dst, "materials/b/junc_pbr.vmt", b"pbr").unwrap();
+        assert!(keep_sources(&dir, &dst));
+        assert_eq!(std::fs::read(outside.join("slots.txt")).unwrap(), b"normal\nroughness\n");
+        assert_eq!(std::fs::read(outside.join("normal.png")).unwrap(), b"outside_nor");
+        assert_eq!(std::fs::read(outside.join("roughness.png")).unwrap(), b"outside_rgh");
+
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(&link);
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&link);
+        drop(_guard);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn mine_archive_persists_by_exact_id_keeps_files_and_refuses_foreign_packs() {
+        let d = tmp("mine_archive");
+        let lib = d.join("lib");
+        let _guard = hold_root(lib.clone());
+
+        // Old pack.json without `archived` deserializes cleanly.
+        let legacy: Manifest = serde_json::from_str(r#"{"name":"Мои текстуры","uid":"u1"}"#).unwrap();
+        assert!(legacy.archived.is_empty());
+
+        let (mine, folder) = ensure_mine().unwrap();
+        let id1 = format!("{folder}/kirpich");
+        let id2 = format!("{folder}/kirpich_2");
+        let loose = format!("{folder}/loose");
+        write_file(&mine.dir, &format!("materials/{id1}.vmt"), b"\"LightmappedGeneric\" { \"$basetexture\" \"x\" }").unwrap();
+        write_file(&mine.dir, &format!("materials/{id1}.vtf"), b"vtf1").unwrap();
+        write_file(&mine.dir, &format!("materials/{id1}_normal.vtf"), b"nor1").unwrap();
+        write_file(&mine.dir, &format!("materials/{id1}_pbr.vmt"), b"pbr1").unwrap();
+        write_file(&mine.dir, &format!("materials/{id2}.vmt"), b"\"LightmappedGeneric\" { \"$basetexture\" \"y\" }").unwrap();
+        write_file(&mine.dir, &format!("materials/{loose}.vmt"), b"\"LightmappedGeneric\" {}").unwrap();
+        // Same display title for two separate exact material ids.
+        set_texture(MINE, &id1, TexNote { title: "Кирпич".into(), ..Default::default() }).unwrap();
+        set_texture(MINE, &id2, TexNote { title: "Кирпич".into(), ..Default::default() }).unwrap();
+
+        // Connected peer pack and online server pack beside MINE.
+        let s_peer = stage_with(&lib, &[("materials/peer/wall.vmt", "\"LightmappedGeneric\" {}")]);
+        let mut peer_m = Manifest { name: "Чужой".into(), uid: "peerpack01".into(), changed: 10, ..Default::default() };
+        peer_m.textures.insert("peer/wall".into(), TexNote { title: "Стена".into(), ..Default::default() });
+        merge_in(&s_peer, peer_m, "Карта").unwrap();
+        let srv_dir = lib.join("server-room1");
+        write_file(&srv_dir, "materials/srv/wall.vmt", b"\"LightmappedGeneric\" {}").unwrap();
+        let mut srv_m = Manifest { name: "Сервер".into(), uid: "srvpack01".into(), on: true, ..Default::default() };
+        srv_m.textures.insert("srv/wall".into(), TexNote { title: "Стена".into(), ..Default::default() });
+        save_manifest(&srv_dir, &srv_m).unwrap();
+        reload();
+
+        // Archive only id1: files remain untouched, MINE stays enabled, id2 stays visible, loose is not authored.
+        assert!(set_mine_archived(&id1, true).unwrap());
+        assert_eq!(std::fs::read(mine.dir.join(format!("materials/{id1}.vmt"))).unwrap(), b"\"LightmappedGeneric\" { \"$basetexture\" \"x\" }");
+        assert_eq!(std::fs::read(mine.dir.join(format!("materials/{id1}.vtf"))).unwrap(), b"vtf1");
+        assert_eq!(std::fs::read(mine.dir.join(format!("materials/{id1}_normal.vtf"))).unwrap(), b"nor1");
+        assert_eq!(std::fs::read(mine.dir.join(format!("materials/{id1}_pbr.vmt"))).unwrap(), b"pbr1");
+        assert!(get(MINE).unwrap().m.on);
+
+        // Fresh reload simulates a new process reading pack.json from disk.
+        reload();
+        let cat = mine_catalog();
+        assert!(cat.on);
+        assert!(cat.authored.contains(&id1) && cat.authored.contains(&id2));
+        assert!(!cat.authored.contains(&loose));
+        assert!(cat.archived.contains(&id1));
+        assert!(!cat.archived.contains(&id2));
+
+        // Foreign, server, stock, loose, and traversal ids are refused.
+        assert!(set_mine_archived("peer/wall", true).is_err());
+        assert!(set_mine_archived("srv/wall", true).is_err());
+        assert!(set_mine_archived("brick/stock", true).is_err());
+        assert!(set_mine_archived(&loose, true).is_err());
+        assert!(set_mine_archived("../evil", true).is_err());
+
+        // Export strips local archive flags from exported pack.json.
+        let z = d.join("mine.zip");
+        export(MINE, &z).unwrap();
+        let mut zr = Zip::open(&z).unwrap();
+        let me = zr.entries.iter().find(|e| e.name == MANIFEST).unwrap().clone();
+        let exported: Manifest = serde_json::from_slice(&zr.read(&me).unwrap()).unwrap();
+        assert!(exported.archived.is_empty());
+
+        // Explicit restore brings id1 back; re-saving via note_held also unarchives an archived id.
+        assert!(set_mine_archived(&id1, false).unwrap());
+        assert!(!mine_catalog().archived.contains(&id1));
+        assert!(set_mine_archived(&id1, true).unwrap());
+        assert!(mine_catalog().archived.contains(&id1));
+        note_held(&mine.dir, &id1, TexNote { title: "Кирпич".into(), ..Default::default() }).unwrap();
+        assert!(!mine_catalog().archived.contains(&id1));
+
+        drop(_guard);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn delete_mine_takes_its_files_and_note_and_leaves_shared_handwritten_and_other_textures() {
+        let d = tmp("mine_delete");
+        let lib = d.join("lib");
+        let _guard = hold_root(lib.clone());
+        let (mine, folder) = ensure_mine().unwrap();
+        let a = format!("{folder}/kamen");
+        let b = format!("{folder}/derevo");
+        let c = format!("{folder}/patched");
+        let w = |rel: String, bytes: &[u8]| write_file(&mine.dir, &rel, bytes).unwrap();
+        w(format!("materials/{a}.vmt"), format!("\"LightmappedGeneric\"\r\n{{\r\n\t\"$basetexture\" \"{a}\"\r\n\t\"$bumpmap\" \"{a}_normal\"\r\n\t\">=DX120\"\r\n\t{{\r\n\t\t\"$fallbackmaterial\" \"{a}_pbr\"\r\n\t}}\r\n}}\r\n").as_bytes());
+        w(format!("materials/{a}.vtf"), b"a");
+        w(format!("materials/{a}_normal.vtf"), b"a_nor");
+        w(format!("materials/{a}_mrao.vtf"), b"a_mrao");
+        w(format!("materials/{a}_b.vtf"), b"a_b");
+        w(format!("materials/{a}_pbr.vmt"), b"\"PBR_Brush\"\r\n{\r\n\t\"$basetexture\" \"by/hand\"\r\n}\r\n");
+        w(format!("sources/{a}.png"), b"pic");
+        w(format!("sources/{a}.jpg"), b"old pic");
+        w(format!("sources/{a}_b.png"), b"pic b");
+        w(format!("sources/{a}.frames/001.png"), b"f1");
+        w(format!("sources/{a}.set/normal.png"), b"n");
+        w(format!("sources/{a}.set/slots.txt"), b"normal\n");
+        // another texture of the pack takes kamen_mrao as its second picture
+        w(format!("materials/{b}.vmt"), format!("\"LightmappedGeneric\"\r\n{{\r\n\t\"$basetexture\" \"{b}\"\r\n\t\"$basetexture2\" \"{a}_mrao\"\r\n}}\r\n").as_bytes());
+        w(format!("materials/{b}.vtf"), b"b");
+        w(format!("sources/{b}.png"), b"pic of b");
+        set_texture(MINE, &a, TexNote { title: "Камень".into(), ..Default::default() }).unwrap();
+        set_texture(MINE, &b, TexNote { title: "Дерево".into(), ..Default::default() }).unwrap();
+        assert!(set_mine_archived(&a, true).unwrap());
+
+        assert!(delete_mine("skybox/mytex_x_nebo").is_err());
+        assert!(delete_mine("../evil").is_err());
+        assert!(delete_mine(&format!("{folder}/nothing")).is_err());
+
+        let removed = delete_mine(&a).unwrap();
+        for gone in [format!("materials/{a}.vmt"), format!("materials/{a}.vtf"), format!("materials/{a}_normal.vtf"), format!("materials/{a}_b.vtf"), format!("sources/{a}.png"), format!("sources/{a}.jpg"), format!("sources/{a}_b.png"), format!("sources/{a}.frames/001.png"), format!("sources/{a}.set/normal.png"), format!("sources/{a}.set/slots.txt")] {
+            assert!(!mine.dir.join(&gone).exists(), "{gone} stays");
+            assert!(removed.contains(&gone), "{gone} not reported: {removed:?}");
+        }
+        assert!(!mine.dir.join(format!("sources/{a}.frames")).exists() && !mine.dir.join(format!("sources/{a}.set")).exists());
+        assert_eq!(std::fs::read(mine.dir.join(format!("materials/{a}_mrao.vtf"))).unwrap(), b"a_mrao", "named by another texture");
+        assert!(mine.dir.join(format!("materials/{a}_pbr.vmt")).is_file(), "a hand-written companion is not ours to delete");
+        assert_eq!(std::fs::read(mine.dir.join(format!("materials/{b}.vtf"))).unwrap(), b"b");
+        assert_eq!(std::fs::read(mine.dir.join(format!("sources/{b}.png"))).unwrap(), b"pic of b");
+        assert!(mine.dir.join(format!("materials/{b}.vmt")).is_file());
+        assert!(!mine.dir.join(".delete").exists());
+
+        reload();
+        let p = get(MINE).unwrap();
+        assert!(!p.m.textures.contains_key(&a) && p.m.textures.contains_key(&b));
+        assert!(p.m.archived.is_empty());
+        let cat = mine_catalog();
+        assert!(!cat.authored.contains(&a) && cat.authored.contains(&b));
+        assert!(delete_mine(&a).is_err(), "gone already");
+
+        // a texture another one is built on stays whole
+        w(format!("materials/{c}.vmt"), format!("\"patch\"\r\n{{\r\n\t\"include\" \"materials/{b}.vmt\"\r\n\t\"insert\"\r\n\t{{\r\n\t\t\"$surfaceprop\" \"wood\"\r\n\t}}\r\n}}\r\n").as_bytes());
+        assert!(delete_mine(&b).is_err());
+        assert!(mine.dir.join(format!("materials/{b}.vmt")).is_file() && mine.dir.join(format!("materials/{b}.vtf")).is_file());
+
+        drop(_guard);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

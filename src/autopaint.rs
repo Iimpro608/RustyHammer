@@ -253,6 +253,7 @@ fn make_plan(world: &mut World, faces: Vec<(usize, Vec<f64>)>) -> (Vec<Change>, 
 /// The brush circle at `c`: the patches it reaches and how much of each vertex it paints.
 fn circle(world: &mut World, under: usize, c: V3, r: f64) -> Vec<(usize, Vec<f64>)> {
     let band = r + 64.0;
+    let walls = crate::blockwall::near(world, [c[0] - r, c[1] - r], [c[0] + r, c[1] + r]);
     world.resource_scope(|_, mut t: Mut<Terrain>| {
         let surf = t.surface(under, c, r);
         surf.iter()
@@ -263,7 +264,7 @@ fn circle(world: &mut World, under: usize, c: V3, r: f64) -> Vec<(usize, Vec<f64
                     .iter()
                     .map(|v| {
                         let d = ((v[0] - c[0]).powi(2) + (v[1] - c[1]).powi(2)).sqrt();
-                        if d < r && (v[2] - c[2]).abs() <= band && !crate::sculpt::covered(&t, &surf, pi, *v, c[2]) {
+                        if d < r && (v[2] - c[2]).abs() <= band && !crate::sculpt::covered(&t, &surf, pi, *v, c[2]) && walls.as_ref().is_none_or(|w| w.open(c, *v)) {
                             // full strength over the inner half, fading to the rim
                             1.0 - ramp(r * 0.5, r, d)
                         } else {
@@ -560,7 +561,7 @@ pub fn card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi, planned: (usize,
         return;
     }
     if t.auto_roles.iter().all(|r| r.is_none()) {
-        t.auto_roles = default_roles(&t.swatches);
+        t.auto_roles = default_roles(&t.paired);
     }
     let ctx = ui.ctx().clone();
     for (i, role) in ROLES.iter().enumerate() {
@@ -599,7 +600,7 @@ pub fn card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi, planned: (usize,
                             t.auto_pick = None;
                         }
                     }
-                    for (k, (tex, name)) in t.swatches.clone().iter().enumerate() {
+                    for (k, (tex, name)) in t.paired.clone().iter().enumerate() {
                         let (r, resp) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
                         if let Some(id) = t.thumbs.get(&ctx, tex) {
                             ui.painter().image(id, r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);

@@ -1,0 +1,421 @@
+# Words of the catalogue search, by meaning. One concept per line:
+#   name > parent, parent: word word ~word !word
+# The name is a word too. Words of every language go on the same line; forms the endings rule cannot make
+# (камень/камни, leaf/leaves) are listed. ~word: this concept only secondarily. !word: whole tokens only, never
+# half of a glued name or a typo. Parents make kinds: a search for «tree» also finds what is under it.
+# Concepts under _mod are describing words: in a glued name («chestbig») the other half is the thing.
+
+# ---- describing words
+_mod:
+big > _mod: large huge giant great grand bigger большой большая большое большие крупный огромный великий великан гигант великий groß gross grande grand duzy büyük geant
+small > _mod: little tiny mini smal маленький маленькая маленькое маленькие малый мелкий небольшой крошечный klein pequeno petit maly küçük
+tall > _mod: high высокий высокая высокое высокие hoch alto haut wysoki yüksek hohe
+low > _mod: низкий низкая низкое низкие niedrig bajo bas niski alçak
+long > _mod: длинный длинная длинное длинные lang largo long dlugi uzun
+short > _mod: короткий короткая короткое короткие kurz corto court krotki kısa
+broken > _mod: damaged destroyed ruined smashed cracked burned burnt burning wrecked busted scortch сломанный сломанная разбитый разбитая разрушенный горелый сгоревший обгорелый kaputt roto cassé zniszczony kırık
+old > _mod: ancient rusty rotten aged old_ старый старая старое древний ржавый гнилой alt viejo vieux stary eski
+new > _mod: clean новый новая новое чистый neu nuevo nouveau nowy yeni
+open > _mod: opened открытый открытая offen abierto ouvert otwarty açık
+closed > _mod: locked shut закрытый закрытая запертый geschlossen cerrado fermé zamkniety kapalı
+empty > _mod: пустой пустая пустое leer vacio vide pusty boş
+full > _mod: полный полная полное voll lleno plein pelny dolu
+round > _mod: круглый круглая круглое rund redondo rond okragly yuvarlak
+square > _mod: квадратный квадратная eckig cuadrado carré kwadratowy
+straight > _mod: прямой прямая gerade recto droit prosty düz
+bent > _mod: bend curved crooked кривой кривая изогнутый gebogen curvo courbé krzywy eğri
+fallen > _mod: упавший упавшая упавшее поваленный lying лежачий gefallen caido tombé
+dead > _mod: dry withered сухой сухое сухая засохший засохшее мертвый мёртвый tot muerto mort martwy ölü
+young > _mod: молодой молодая молодое jung joven jeune mlody genç
+hanging > _mod: hang hangs подвесной подвесная висячий hängend colgante suspendu wiszacy asılı
+wall_mounted > _mod: настенный настенная wandlampe
+red > _mod: красный красная красное rot rojo rouge czerwony kırmızı
+green > _mod: зеленый зелёный зеленая зелёная grün verde vert zielony yeşil
+blue > _mod: синий синяя голубой blau azul bleu niebieski mavi
+yellow > _mod: желтый жёлтый желтая gelb amarillo jaune zolty sarı
+black > _mod: черный чёрный черная schwarz negro noir czarny siyah
+white > _mod: белый белая белое weiß weiss blanco blanc bialy beyaz
+brown > _mod: коричневый коричневая braun marron brazowy kahverengi
+grey > _mod: gray серый серая grau gris szary gri
+golden > _mod: gilded золотой золотая золотое golden_ dorado doré złoty altın
+dark > _mod: темный тёмный темная dunkel oscuro sombre ciemny karanlık
+group > _mod: cluster pile heap stack set bunch row куча груда кучка штабель группа набор россыпь россыпью haufen monton tas stos yığın
+part > _mod: piece chunk fragment section segment кусок часть обломок фрагмент teil trozo morceau kawalek parça
+
+# ---- nature
+nature: natural природа природный natur naturaleza nature_ przyroda doğa outdoor
+forest > nature: forests wood_ лес леса лесной лесная чаща роща бор wald forst bosque selva forêt bois_ las orman
+plant > nature: plants vegetation veg fol foliage flora greenery green_ растение растения растительность зелень флора planta plante roslina bitki pflanze pflanzen herb_ sideplant interiorplant
+tree > plant: trees treegroup дерево деревья деревьев деревце деревца дерева !древо дерево_ baum bäume baume arbol arboles arbre arbres drzewo drzewa ağaç agac лісове дерева lifetree treeb treew treeg seaoftrees
+conifer > tree: coniferous evergreen хвойное хвойные хвойный nadelbaum conifera conifère iglaste
+pine > conifer: pines pinetree сосна сосны сосен сосновый сосновая kiefer pino sosna
+spruce > conifer: ель ели елей ёлка ёлки ёлок еловый еловая ялина fichte abeto épicéa świerk swierk ladin
+fir > conifer: !fir пихта пихты tanne tannen hohetanne hohetannen sapin jodła jodla köknar christmas
+cedar > conifer: кедр кедры zeder cedro cèdre cedr sedir
+cypress > conifer: кипарис кипарисы zypresse ciprés cyprès cyprys selvi
+larch > conifer: лиственница lärche alerce mélèze modrzew
+deciduous_tree > tree: deciduous broadleaf hardwood лиственное лиственный лиственные laubbaum caducifolio feuillu liściaste
+oak > deciduous_tree: oaks дуб дубы дубов дубовый дубовая дубки eiche roble chêne chene dąb dab meşe
+birch > deciduous_tree: берёза береза берёзы берез березовый берёзовый birke abedul bouleau brzoza
+ash_tree > deciduous_tree: ясень ясени !ash esche fresno frêne jesion dişbudak
+willow > deciduous_tree: ива ивы ивовый верба weide sauce saule wierzba söğüt
+maple > deciduous_tree: клён клен клёны ahorn arce érable klon akçaağaç
+elm > deciduous_tree: !elm вяз вязы ulme olmo orme wiąz karaağaç
+beech > deciduous_tree: бук буки buche haya hêtre buk kayın
+poplar > deciduous_tree: тополь тополя pappel álamo peuplier topola kavak
+aspen > deciduous_tree: осина осины espe álamo_temblón tremble osika
+linden > deciduous_tree: lime_tree липа липы linde tilo tilleul lipa ıhlamur
+alder > deciduous_tree: ольха erle aliso aulne olcha
+chestnut > deciduous_tree: каштан каштаны kastanie castaño châtaignier kasztan kestane
+hawthorn > deciduous_tree: боярышник weißdorn espino aubépine głóg
+fruit_tree > deciduous_tree: orchard appletree fruittree плодовое яблоня яблони груша вишня obstbaum frutal fruitier
+palm > tree: palms palmtree smallpalm palmroots пальма пальмы пальм palme palmera palmier palma palmiye
+bamboo > plant: бамбук bambus bambú bambou bambus bambu
+banyan > tree: баньян фикус ficus
+bonsai > tree: бонсай bonsais
+jungle_tree > tree: jungletree тропическое
+dead_tree > tree: deadtree oldtree сухостой корч мёртвое_дерево
+cactus > plant: cacti кактус кактусы kaktus cactus_ cactusbig cactuslong agave агава
+bush > plant: bushes shrub shrubs bushy bushcluster psibushes куст кусты кустов кустик кустарник кустарники busch büsche strauch sträucher arbusto buisson krzak krzew çalı
+hedge > bush: hedges hedgerow живая изгородь hecke seto haie żywopłot çit_bitkisi
+grass > plant: grasses weed weeds turf lawn groundcover watergrass трава травы травка травой газон бурьян сорняк gras rasen hierba césped herbe trawa çimen
+reed > grass: reeds cattail тростник камыш rohr schilf junco roseau trzcina kamış
+wheat > grass: grain cereal пшеница рожь колос колосья weizen trigo blé pszenica buğday riceplant rice_plant
+fern > plant: ferns farn farnteppich папоротник папоротники helecho fougère paproć eğrelti wallfern
+flower > plant: flowerbed flowerbeds клумба flowers bloom blossom rose roses tulip lily lilies sunflower цветок цветы цветов цветочек роза розы тюльпан лилия подсолнух blume blumen flor flores fleur fleurs kwiat çiçek waterlili wisteria
+mushroom > plant: mushrooms shroom shrooms mushoom fungus fungi toadstool гриб грибы грибов мухомор поганка pilz pilze seta hongo champignon grzyb mantar
+vine > plant: vines liana lianas ivy creeper плющ лиана лианы вьюн лоза ranke efeu enredadera hiedra lierre bluszcz sarmaşık
+moss > plant: мох мха мхи lichen лишайник moos musgo mousse mech yosun
+water_plant > plant: waterplant lily_pad duckweed waterhyacinthplant кувшинка ряска водоросли seaweed algae seerose alga
+herb > plant: herbs swampherb травы_лечебные трава_лечебная зелье_трава kraut kräuter hierba_medicinal herbe_médicinale zioło itpl
+leaf > plant: leaves leafs foliage_ лист листья листва листок листьев blatt blätter blaetter blaetterdach hoja hojas feuille feuilles liść yaprak frond needles
+bark > tree: кора коры rinde corteza écorce kora kabuk
+branch > _stumps: branches twig twigs stick sticks ветка ветки ветвь сук сучья хворост ast äste zweig rama branche gałąź
+root > _stumps: roots корень корни коряга коряги wurzel wurzeln raíz raíces racine racines korzeń kök
+_stumps > nature, wood: коряга коряги коряг
+stump > _stumps: stumps пень пни пней пенёк пенек baumstumpf stumpf tocón souche pniak kütük churbak чурбак чурка
+log > _stumps: logs trunk trunks timber firewood driftwood бревно брёвна бревна бревен брёвен полено поленья дрова ствол baumstamm stamm holzstamm tronco bûche rondin kłoda pień odun kütük brevno
+hay > grass: haystack bale straw_bale сено стог солома_тюк тюк heu heno foin siano saman
+berry > plant: berries berrys ягода ягоды малина черника beere beeren baya baie jagoda
+thorn > plant: thorns spike_plant колючка шипы шип dorn dornes espina épine epines kolec diken
+
+rock > nature: rocks stone_ boulder boulders камень камни камней камня камешек камешки валун валуны глыба глыбы булыжник булыжники stein steine fels felsen roca piedra rocher roche pierre kamień kamien głaz kaya taş rockwall couplestones ncstone
+cliff > rock: cliffs crag rockcliff скала скалы утёс утес обрыв скальный klippe acantilado falaise klif uçurum
+pebble > rock: pebbles gravel галька гравий щебень kies guijarro galet żwir çakıl
+mountain > rock: mountains hill hills гора горы холм холмы горный berg hügel montaña colline góra wzgórze dağ tepe
+cave > rock: caves cavern grotto пещера пещеры грот höhle cueva grotte jaskinia mağara cavewebs caveformation
+stalactite > cave: stalactites stalagmite stalagmites stalagtite stalag сталактит сталагмит tropfstein estalactita
+crystal > nature, magic: crystals cristal кристалл кристаллы кристал kristall cristal_ kryształ kristal kybercrystal
+ore > rock: ores oretrail oreheap mineral minerals vein руда руды жила самородок erz mineral_ mena minerai ruda maden rareore
+sand > nature: песок песка пески дюна sand_ arena_ sable piasek kum
+earth > nature: dirt soil ground mud земля грунт грязь почва erde boden schlamm tierra barro terre boue ziemia błoto toprak çamur terrain
+water > nature: воды вода водой wasser agua eau woda river lake pond sea ocean река озеро пруд море water_
+ice > nature: icicle icicles лёд лед льда сосулька сосульки eis hielo glace lód buz icestone
+snow > nature: снег снега сугроб schnee nieve neige śnieg snowstone
+fire > nature: flame flames burning_ огонь огня пламя feuer fuego feu ogień ateş flame_
+smoke > fire: дым дыма rauch humo fumée dym duman
+cloud > nature: clouds облако облака туман fog mist wolke nube nuage chmura bulut
+sky > nature: skybox небо небеса himmel cielo ciel niebo gökyüzü dsky
+
+# ---- animals and creatures
+animal: animals creature creatures beast beasts животное животные зверь звери существо tier tiere animal_ bête zwierzę hayvan
+horse > animal: horses pony лошадь лошади конь кони пони pferd caballo cheval koń
+cow > animal: cattle bull ox корова коровы бык вол kuh rind vaca vache krowa inek
+sheep > animal: lamb !ram овца овцы баран ягнёнок schaf oveja mouton owca koyun
+pig > animal: hog boar swine свинья свиньи кабан поросёнок schwein cerdo cochon świnia domuz
+chicken > animal: !hen rooster chickens курица курицы петух цыплёнок huhn pollo gallina poulet kurczak tavuk chickenstick
+goat > animal: коза козы козёл ziege cabra chèvre koza keçi
+dog > animal: dogs puppy собака собаки пёс пес щенок hund perro chien köpek
+cat > animal: кошка кошки кот коты katze gato chat kot kedi
+wolf > animal: wolves волк волки wolf_ lobo loup wilk
+bear > animal: медведь медведи bär oso ours niedźwiedź ayı
+deer > animal: stag elk moose олень олени лось hirsch ciervo cerf jeleń geyik caribou
+fox > animal: лиса лисы лис fuchs zorro renard lis tilki
+rabbit > animal: hare bunny кролик кролики заяц hase conejo lapin królik tavşan
+rat > animal: rats mouse mice крыса крысы мышь мыши ratte maus rata ratón rat_ souris szczur mysz fare molerat
+bird > animal: birds crow raven owl hawk eagle pigeon птица птицы ворона ворон сова ястреб орёл орел голубь vogel pájaro ave oiseau ptak kuş oriole
+fish > animal: fishes рыба рыбы рыбка fisch pez pescado poisson ryba balık swordfish
+shark > fish: акула hai tiburón requin rekin köpekbalığı swampshark
+snake > animal: snakes serpent змея змеи змей schlange serpiente serpent_ wąż yılan
+spider > animal: spiders паук пауки spinne araña araignée pająk örümcek web cobweb паутина
+insect > animal: insects bug bugs fly butterfly bee !ant насекомое бабочка муха пчела муравей жук insekt insecto insecte owad böcek bloodfly
+frog > animal: toad лягушка жаба frosch rana grenouille żaba kurbağa
+lizard > animal: ящерица ящерицы eidechse lagarto lézard jaszczurka kertenkele armadillo
+dragon > creature: dragons wyvern drake дракон драконы змей_горыныч drache dragón dragon_ smok ejderha wooddragon
+creature > animal: monster monsters чудовище монстр монстры чудище тварь ungeheuer monstruo monstre potwór canavar
+undead > creature: zombie zombies ghoul ghouls lich mummy vampire ghost зомби вурдалак лич мумия вампир призрак нежить untote muerto_viviente mort-vivant nieumarły
+demon > creature: demons devil fiend демон демоны бес черт чёрт dämon teufel demonio démon diabeł şeytan demoniaque
+golem > creature: голем golem_ stoneguardian
+troll > creature: тролль тролли ogre orc orcs goblin goblins огр орк орки гоблин гоблины ork kobold gob
+elemental_life > creature: slime humanslime слизь
+human > _people: people person man woman men women citizen villager peasant npc человек люди мужчина женщина житель крестьянин mensch mann frau humano homme femme człowiek insan
+knight > human: knights рыцарь рыцари ritter caballero chevalier rycerz şövalye blackknight deathknight
+soldier > human: soldiers warrior guard militia солдат солдаты воин стражник ополченец soldat soldado żołnierz asker
+_people: человечки
+
+# ---- remains, graves
+grave > _death: graves tomb tombs gravestone headstone tombstone могила могилы надгробие надгробия надгробный памятник grab grabstein tumba tombe grób mezar
+cross > grave: crosses крест кресты kreuz cruz croix krzyż haç
+coffin > grave: coffins sarcophagus sarcofag гроб гробы саркофаг sarg ataúd cercueil trumna tabut
+skull > bone: skulls череп черепа черепок schädel calavera crâne czaszka kafatası ramskull
+skeleton > bone: skeletons скелет скелеты skel skelett esqueleto squelette szkielet iskelet
+bone > _death: bones кость кости костей kosti knochen hueso kość kemik ribcage
+corpse > _death: corpses body carcass dead_body труп трупы тело туша leiche cadáver cadavre zwłoki ceset burntcorpse
+blood > _death: кровь blut sangre sang krew kan
+_death: кладбище кладбища погост cemetery graveyard friedhof cementerio cimetière cmentarz mezarlık смерть смерти death tod muerte mort śmierć ölüm
+
+# ---- buildings and parts
+building > structure: buildings здание здания строение gebäude edificio bâtiment budynek bina facade
+structure: постройка постройки structures construction сооружение конструкция bau struktur estructura structure_
+house > building: houses home hut huts cottage cabin shack shed barn дом дома домик изба избы хижина хата сарай амбар лачуга haus häuser hütte casa cabaña maison cabane dom chata kulübe destroyedhouse farmhouse
+castle > building: castles fortress fort keep citadel castel замок замка замки крепость форт burg schloss festung castillo château zamek
+tower > building: towers turret башня башни вышка turm torre tour wieża kule lookout spire
+church > building: chapel cathedral temple shrine церковь храм часовня собор kirche kapelle iglesia église kościół kilise temple_ torii
+tent > building, camp: tents шатёр шатер палатка палатки шатры zelt tienda tente namiot çadır orctent
+stall > building: stand market marketstall kiosk booth прилавок лоток ларёк ларек рынок киоск stand_ puesto étal stragan tezgah
+mill > building: windmill watermill stonemill мельница мельницы mühle molino moulin młyn değirmen
+well > building: колодец колодца колодцы brunnen pozo puits studnia kuyu
+bridge > structure: bridges bigbridge bridgestand bridgestone мост мосты мостик brücke puente pont köprü
+wall > building: walls smallwall stonewall secretwall стена стены стенка стен ограда_стена mauer pared muro mur ściana duvar holzwand decowall rockwall_
+roof > building: roofs rooftop decoroof крыша крыши кровля навес dach techo toit dach_ çatı blaetterdach
+floor > building: floors пол пола полы настил boden_ suelo sol podłoga zemin
+ceiling > building: потолок потолка потолки decke techo_ plafond sufit tavan
+door > building: doors doorway doorframe secretdoor bigdoor дверь двери дверца дверной tür türe puerta porte drzwi kapı
+gate > door: gates maingate gateway ворота калитка врата tor puerta_grande portail brama kapı_
+window > building: windows windowsill shutter shutters окно окна окошко ставни ставня fenster ventana fenêtre okno pencere
+stairs > building: stair staircase steps step лестница лестницы ступени ступенька treppe stufe escalera escalier schody merdiven
+ladder > stairs: ladders стремянка приставная приставные leiter escalera_de_mano échelle drabina
+pillar > building: pillars column columns coloumn collumn pole_ post posts колонна колонны столб столбы столп säule pfeiler columna pilar colonne pilier kolumna filar sütun woodpillar
+beam > building: beams girder rafter балка балки брус перекладина balken viga poutre belka kiriş
+arch > building: arches archway арка арки свод bogen_ arco arche łuk kemer gewoelbe vault
+chimney > building: chimneys дымоход труба_печная schornstein chimenea cheminée komin baca
+balcony > building: балкон балконы balkon balcón balcon
+platform > building: платформа помост подмостки plattform plataforma plateforme podest
+scaffold > structure: scaffolding леса_строительные строительные_леса gerüst andamio échafaudage rusztowanie iskele
+ruins > building: ruin ruined ruins_ руины развалины руина ruine ruinen ruina ruines ruiny harabe
+column_capital > pillar: capital капитель
+plank > building: planks board boards woodplanks plankbroken workplank доска доски досок доска_ планка brett bretter tabla planche deska tahta
+fence > structure: fences fencing palisade railing railings handrail picket забор заборы забора ограда ограды изгородь частокол перила плетень zaun geländer valla cerca clôture barrière_ płot ogrodzenie çit korkuluk
+barrier > structure: barricade barricades roadblock barikada barier барьер барьеры баррикада заграждение ограждение barriere barrera barrière bariera bariyer jersey_barrier
+sandbag > barrier: sandbags мешки_с_песком мешок_с_песком sandsack
+pipe > structure: pipes tube tubes waterpipe трубa труба трубы трубка rohr_ tubo tuyau rura boru vent ventilation duct
+pole > structure: poles mast столб_ шест мачта stange poste poteau słup direk
+street_lamp > lamp: streetlight streetlamp lamppost фонарный уличный_фонарь straßenlaterne farola réverbère latarnia sokak_lambası
+statue > decor, structure: statues sculpture bust idol figure figurine statuechunk crossleggedstatuechunk decorativehead статуя статуи скульптура бюст идол фигура фигурка изваяние statue_ estatua posąg heykel totem тотем
+fountain > structure: fountains фонтан фонтаны brunnen_ fuente fontaine fontanna çeşme
+altar > church: altars алтарь алтари жертвенник altar_ autel ołtarz sunak pentagram пентаграмма
+gallows > structure, camp: galgen pillory stocks виселица виселицы позорный колодки horca gibet szubienica darağacı
+cage > structure, camp: cages клетка клетки käfig jaula cage_ klatka kafes prison тюрьма jail
+dock > structure: docks pier harbour harbor jetty причал пристань гавань порт hafen steg muelle quai port_ przystań liman
+road > structure: roads street path track tracks curb дорога дороги улица тропа тропинка бордюр straße weg camino calle route rue droga ulica yol cobble брусчатка
+rails > road: rail railway railroad рельсы рельс железная_дорога schiene schienen vía rail_ szyny ray
+tunnel > structure: tunnels туннель тоннель tunnel_ túnel tunel
+tile_part > building: tiles плитка плитки fliese azulejo carreau płytka fayans
+block > structure: blocks cinderblock brick_block блок блоки кирпичи block_ bloque bloc blok
+
+# ---- furniture
+furniture: furnitures furnishing мебель мебели меблировка möbel mueble muebles meuble meubles meble mobilya
+table > furniture: tables desk desks furnituretable tablejournal tableconsole стол столы стола столов столик столики парта письменный tisch mesa table_ stół stol masa
+chair > furniture: chairs chairlow seat seats стул стулья стула стульев сиденье сидение stuhl stühle silla chaise krzesło sandalye
+armchair > chair: armchairs кресло кресла sessel sillón fauteuil fotel koltuk
+stool > chair: stools табурет табуретка табуретки taburet hocker taburete tabouret stołek tabure
+throne > chair: thrones трон трона престол thron trono trône tron taht
+bench > furniture: benches скамья скамьи скамейка скамейки лавка лавки банкетка bank_ banco banc ławka
+sofa > furniture: sofas couch couches диван диваны софа kanapa canapé koltuk_takımı
+bed > furniture: beds bedroll cot bunk bedhigh bedlow poorbed mattress кровать кровати койка койки постель лежанка матрас нары bett betten cama lit_ łóżko yatak
+shelf > furniture: shelves shelving rack racks bookshelf bookcase полка полки стеллаж стеллажи этажерка regal estante étagère półka raf
+cabinet > furniture: cabinets cupboard cupboards wardrobe wardrobes closet dresser drawer drawers sideboard шкаф шкафы шкафчик шкафа комод тумба тумбочка буфет сервант гардероб schrank kommode armario cómoda armoire placard szafa komoda dolap
+chest > container, furniture: chests chestbig chestsmall chestlarge occhestlarge occhestsmall occhestmedium occhestsmalllocked trunk_ coffer treasure сундук сундуки сундука ларец ларь шкатулка truhe kiste_ cofre baúl coffre skrzynia sandık
+carpet > furniture: carpets rug rugs tapestry ковёр ковер ковры коврик гобелен половик teppich alfombra tapis dywan halı kilim
+curtain > furniture: curtains drape drapes занавеска занавески штора шторы занавес портьера vorhang cortina rideau zasłona perde
+pillow > furniture: pillows cushion cushions pillowfloor подушка подушки kissen almohada coussin oreiller poduszka yastık
+painting > decor, furniture: paintings picture pictures portrait frame frames modularpainting drawing картина картины портрет рама рамка gemälde bild cuadro tableau obraz tablo kakemono
+mirror > furniture: mirrors зеркало зеркала spiegel espejo miroir lustro ayna
+clock > furniture: clocks часы uhr reloj horloge zegar saat
+fireplace > furniture: fireplaces fireplacebig hearth stove stoves oven ovens furnace kiln cooker irori камин камина очаг очаги печь печи печка печки плита духовка буржуйка kamin ofen herd chimenea_ horno cheminée_ four kominek piec ocak fırın plita
+anvil > furniture: anvils bsanvil наковальня наковальни amboss yunque enclume kowadło örs
+workbench > table: верстак верстаки werkbank banco_de_trabajo établi warsztat tezgah_
+sink > furniture: sinks washbasin раковина умывальник рукомойник waschbecken lavabo évier zlew lavabo_
+toilet > furniture: toilets wc unitaz unytaz унитаз туалет толчок toilette inodoro toaleta tuvalet
+bathtub > furniture: bath bathtubs ванна ванны badewanne bañera baignoire wanna küvet
+fridge > furniture: refrigerator холодильник холодильники kühlschrank nevera frigo lodówka buzdolabı
+locker > cabinet: lockers шкафчик_ раздевалка spind taquilla casier szafka
+safe > container: сейф сейфы tresor caja_fuerte coffre-fort sejf kasa
+desk_lamp > lamp: lampfloor торшер настольная настольный абажур stehlampe
+kitchen > furniture: кухня кухонный кухонная küche cocina cuisine kuchnia mutfak
+
+# ---- containers and wares
+container > ware: containers storage тара ёмкость емкость контейнер контейнеры behälter contenedor conteneur pojemnik
+barrel > container: barrels barrelgroup oildrum keg kegs cask casks metalbarrel drum_ бочка бочки бочек бочонок бочонки кадка кадушка fass fässer tonne barril tonneau beczka fıçı varil
+crate > container: crates cratea crateb cratehd cratepile occratelarge occratesmall occratesmalllocked box boxes cardboardbox metalbox ящик ящики ящика ящиков коробка коробки короб коробок kiste kisten karton caja cajas caisse boîte skrzynka kutu sandık_
+sack > container: sacks bag bags pouch backpack saecke мешок мешки мешков мешочек сумка сумки рюкзак котомка sack_ säcke saco bolsa sac sakwa worek çuval çanta
+basket > container: baskets корзина корзины корзинка лукошко korb cesta panier kosz sepet
+bucket > container: buckets pail ведро вёдра ведра ведёрко eimer cubo seau wiadro kova
+jar > container: jars vase vases urn urns amphora pot_ кувшин кувшины ваза вазы урна амфора банка банки горшок_ krug vasija jarra jarrón vase_ cruche dzban wazon kavanoz testi
+bottle > container: bottles flask flasks vial vials beerbottle бутылка бутылки бутыль склянка флакон фляга фляжка flasche botella bouteille butelka şişe
+box_small > container: casket coffret шкатулка_ ларчик
+pallet > container: pallets поддон поддоны palette palé palette_ paleta palet
+tank_container > container: tank_ cistern propane gas_tank canister cylinder цистерна баллон баллоны канистра канистры kanister bombona tüp gaz
+trash_can > container, trash: dumpster bin bins trashcan garbage_can wastebasket мусорка мусорный урна_ бак контейнер_мусорный mülleimer basura poubelle kosz_na_śmieci çöp_kutusu
+suitcase > container: suitcases luggage briefcase чемодан чемоданы портфель koffer maleta valise walizka bavul
+package > container: parcel packages посылка свёрток пакет paket paquete colis paczka
+quiver > container: колчан köcher carcaj carquois kołczan sadak
+
+ware > _home: utensil utensils dishes tableware kitchenware glassware утварь посуда посуды утвари geschirr vajilla vaisselle naczynia mutfak_eşyası
+cup > ware: cups mug mugs goblet goblets tankard chalice glass_ кружка кружки чашка чашки кубок кубки бокал стакан стаканы tasse becher krug_ taza vaso copa tasse_ gobelet kubek fincan bardak
+plate > ware: !plate plates !dish dishes_ platter тарелка тарелки тарелок блюдо блюдца поднос teller plato assiette talerz tabak
+bowl > ware: bowls миска миски чаша чаши плошка schüssel cuenco bol miska kase
+pot > ware: !pot pots cauldron cauldrons kettle pan pans fryingpan котёл котел котелок кастрюля горшок горшки сковорода сковородка чайник topf kessel pfanne olla caldero marmite chaudron casserole poêle garnek kocioł tencere kazan
+spoon > ware: spoons fork forks knife_ cutlery ложка ложки вилка вилки löffel cuchara cuillère łyżka kaşık
+candlestick > ware, light: подсвечник канделябр kerzenständer candelabro bougeoir świecznik şamdan
+
+# ---- food
+food > ware: foods meal meals eat edible itfo ration feast еда еды пища продукты провизия харч kost essen lebensmittel comida nourriture jedzenie yemek
+bread > food: loaf loaves bun хлеб хлеба буханка батон каравай булка brot pan_ pain chleb ekmek
+cheese > food: сыр сыра käse queso fromage ser peynir
+meat > food: ham hams mutton beef steak roast sausage sausages bacon мясо мяса окорок колбаса колбасы сосиска ветчина жаркое fleisch wurst carne viande saucisse mięso et_ sucuk
+fish_food > food: fishsoup уха рыба_жареная
+fruit > food: fruits apple apples pear pears orange_ banana grape grapes плод плоды фрукт фрукты яблоко яблоки груша груши банан виноград obst apfel fruta manzana fruit_ pomme owoc jabłko meyve elma crimsonfruit
+vegetable > food: vegetables carrot carrots cabbage potato potatoes turnip onion tomato pumpkin овощ овощи морковь капуста картофель картошка репа лук_ помидор тыква gemüse karotte verdura légume warzywo sebze
+egg > food: eggs яйцо яйца huevo œuf jajko yumurta
+drink > food: drinks beer wine rum !ale mead booze milk juice water_bottle пиво вино ром молоко сок напиток напитки медовуха квас bier wein getränk cerveza vino bebida bière vin boisson piwo wino napój içecek bira şarap
+pie > food: pies cake cakes пирог пироги торт пирожок kuchen pastel tarte gâteau ciasto pasta_ kingpie
+soup > food: stew stews суп похлёбка похлебка каша рагу suppe eintopf sopa ragoût soupe zupa çorba
+honey > food: мёд мед honig miel miód
+salt > food: соль salz sól tuz spice spices специи
+sweet > food: candy sweets chocolate конфета конфеты сладости шоколад süßigkeiten dulce bonbon cukierek şeker
+potion > magic, ware: potions elixir elixier elixirs itpo antidote зелье зелья эликсир эликсиры снадобье trank heiltrank poción potion_ eliksir iksir holywater
+
+# ---- gear and weapons
+gear: equipment снаряжение снаряжения экипировка амуниция ausrüstung equipo équipement ekwipunek teçhizat
+weapon > gear: weapons arms melee itmw оружие оружия waffe waffen arma armas arme armes broń silah beliarweapon
+sword > weapon: swords blade blades greatsword saber sabre rapier katana wakizashi tanto excalibur bastard broadsword longsword shortsword smithsword orcsword swordcane меч мечи мечей клинок клинки сабля сабли шпага катана палаш schwert klinge espada épée lame miecz kılıç
+dagger > weapon: daggers knife knives kunai dirk кинжал кинжалы нож ножи dolch messer daga cuchillo poignard couteau sztylet nóż hançer bıçak machete мачете
+axe > weapon: axes hatchet orcaxe battleaxe топор топоры топорик секира axt beil hacha hache topór balta
+mace > weapon: maces club clubs cudgel nailmace morningstar flail булава булавы дубина дубинка палица кистень моргенштерн keule streitkolben maza masse buzdygan topuz
+hammer > weapon: hammers warhammer sledgehammer молот молоты молоток кувалда hammer_ martillo marteau młot çekiç
+spear > weapon: spears lance halberd pike polearm trident копьё копье копья пика алебарда трезубец speer lanze hellebarde lanza hallebarde włócznia mızrak
+bow > weapon: !bow bows longbow itrw лук луки лука bogen arco_ arc_ łuk_ yay
+crossbow > bow: crossbows itrwcrossbow арбалет арбалеты armbrust ballesta arbalète kusza arbalet
+arrow > weapon: arrows !bolt !bolts стрела стрелы болт pfeil flecha flèche strzała
+staff > weapon: staffs staves magestaff wand rod посох посохи жезл палочка волшебная stab bastón bâton laska asa
+shield > gear: shields buckler heater kite dfshield щит щиты щита schild escudo bouclier tarcza kalkan
+armor > gear: armors armour armure armorset cuirass chainmail plate_armor livingarmor itar доспех доспехи доспеха броня латы кольчуга rüstung armadura armure_ zbroja zırh
+helmet > armor: helmets helm шлем шлемы шлема каска helm_ casco casque hełm kask
+gun > weapon: guns firearm pistol rifle shotgun revolver smg musket cannon cannons canonball canonballs rockgun пистолет ружьё ружье винтовка автомат пушка пушки ядро gewehr pistole kanone pistola rifle_ cañón fusil canon broń_palna tabanca tüfek
+explosive > weapon: explosives bomb bombs dynamite grenade tnt mine_ бомба бомбы динамит граната взрывчатка sprengstoff bombe granate bomba explosif dinamit
+armor_stand > furniture: armorholder armorstand weaponrack стойка стойки манекен ständer soporte présentoir stojak
+
+# ---- tools
+tool > gear: tools instrument инструмент инструменты орудие werkzeug herramienta outil narzędzie alet
+pickaxe > tool: pickaxes pick кирка кирки kirka spitzhacke pico pioche kilof kazma
+shovel > tool: shovels spade лопата лопаты schaufel spaten pala pelle łopata kürek
+saw > tool: saws baumsaege пила пилы ножовка säge sierra scie piła testere
+scythe > tool: scythes sickle sickles коса косы серп sense sichel guadaña hoz faux sierp tırpan orak
+rake > tool: rakes pitchfork pitchforks грабли вилы rechen heugabel rastrillo horca_ râteau fourche grabie dirgen tırmık
+broom > tool: brooms brush_ метла метлы веник щётка besen escoba balai miotła süpürge
+tongs > tool: щипцы клещи zange tenazas pince szczypce maşa
+wrench > tool: spanner гаечный ключ_гаечный schraubenschlüssel llave_inglesa clé_anglaise klucz anahtar_
+fishing_rod > tool: fishingrod удочка angel caña canne wędka olta
+lockpick > tool: lockpicks отмычка отмычки dietrich ganzúa crochet wytrych maymuncuk
+key > gear: keys itke ключ ключи ключа schlüssel llave clé klucz anahtar
+rope > tool: ropes cord string twine ironropeholder верёвка веревка канат трос бечёвка seil cuerda corde lina halat rigging
+chain > tool: chains цепь цепи цепочка kette cadena chaîne łańcuch zincir
+torture > tool: torture_rack rack_torture дыба пытка пыточный folter tortura torture_ tortury işkence
+musical > tool: instrument_musical lute bagpipe drum drums cello gong pauke лютня волынка барабан гонг виолончель laute dudelsack trommel laúd tambor luth tambour lutnia davul
+spinning > tool: spinning_wheel woodspool spool прялка катушка spinnrad rueca rouet kołowrotek
+
+# ---- magic and valuables
+magic: magical spell spells rune runes itru magie magique charm enchant магия магический заклинание заклинания волшебство чары руна руны zauber magia sihir büyü
+scroll > paper: scrolls itsc itwr свиток свитки свитка грамота schriftrolle pergament pergamino parchemin zwój parşömen
+book > paper: books tome grimoire library journal книга книги книг фолиант гримуар библиотека журнал buch bücher libro livre książka kitap
+paper > _home: papers note notes letter letters newspaper document documents map_ бумага бумаги записка письмо газета документ карта_ papier papel papier_ gazeta kağıt
+map_paper > paper: !map maps карта карты landkarte mapa carte_ harita
+valuable > ware, gear: valuables treasure_ itmi ценность ценности драгоценность сокровище сокровища wertsachen tesoro trésor skarb hazine
+coin > valuable: coins oldcoin gold_coin монета монеты деньги золото münze münzen moneda pièce moneta para
+gem > valuable: gems jewel jewels jewelry gemstone diamond ruby emerald pearl pearls darkpearl nugget самоцвет драгоценный камешек_ алмаз рубин изумруд жемчуг жемчужина самородок_ edelstein juwel gema joya gemme bijou klejnot mücevher
+ring > valuable: rings itri кольцо кольца перстень ring_ anillo anneau pierścień yüzük
+amulet > valuable: amulets necklace pendant talisman itam амулет амулеты ожерелье кулон талисман halskette collar collier naszyjnik kolye
+trophy > valuable: trophies itat pelt pelts fur claw claws teeth horn horns witchertrophy трофей трофеи шкура клык когти рог рога trophäe fell trofeo trophée trofeum ganimet
+relic > valuable: relics artifact artifacts реликвия артефакт артефакты reliquie reliquia relique relikwia emanet
+portal > magic: portals portalring sportal teleport портал портала порталы врата_магические teleporter
+bannkreis > magic: magic_circle круг_магический
+
+# ---- light and fire
+light > _home: lights lighting illumination свет освещение светильник светильники light_ licht luz lumière światło ışık
+lamp > light: lamps lampceil lamppaper lampfloor_ лампа лампы лампочка люстра_ lampe lámpara lampe_ lampa lamba
+lantern > light: lanterns biglantern фонарь фонари фонаря фонарик laterne linterna farol lanterne latarnia fener
+torch > light: torches itlstorch sconce факел факелы факела fackel antorcha torche pochodnia meşale
+candle > light: candles свеча свечи свечей свечка свечки kerze kerzen vela bougie świeca mum
+chandelier > light: chandeliers люстра люстры kronleuchter candelabro_ lustre żyrandol avize
+brazier > light: braziers fire_bowl жаровня жаровни fire_basket feuerschale brasero brasero_ koksownik mangal
+campfire > fire, light: campfires bonfire bonefire fire_pit logsburn костёр костер костра костры кострище lagerfeuer hoguera feu_de_camp ognisko kamp_ateşi firecamp
+spotlight > light: spotlights floodlight searchlight прожектор прожекторы scheinwerfer foco projecteur reflektor projektör
+sign_light > light: neon неон
+
+# ---- signs and decor
+decor > _home: decoration decorations deco decorate ornament ornaments декор украшение украшения убранство dekoration decoración décoration dekoracja süs
+sign > decor, camp: signs signpost signposts guidepost roadsigns road_sign billboard bigsign plaque указатель указатели табличка табличка_ вывеска вывески знак знаки щит_рекламный schild_ wegweiser señal letrero panneau enseigne znak tabela levha tabela_
+banner > decor, camp: banners flag flags pennant standart standard emblem emblemes знамя знамёна флаг флаги флажок штандарт стяг герб эмблема banner_ fahne flagge bandera estandarte drapeau bannière flaga sztandar bayrak sancak
+poster > sign: posters плакат плакаты афиша объявление plakat cartel affiche
+carving > decor: carvings carvingparts relief резьба резной барельеф schnitzerei talla sculpture_ rzeźba oyma
+vase_decor > decor: pottery ritualpottery ceramics керамика гончарный töpferei cerámica poterie ceramika çömlek
+
+# ---- camp and transport
+camp > _home: encampment лагерь лагеря стоянка привал lager campamento campement obóz kamp
+vehicle: vehicles transport транспорт техника fahrzeug vehículo véhicule pojazd araç
+car > vehicle: машина машины cars auto automobile sedan jeep машина_ автомобиль автомобили легковушка тачка wagen_ coche carro voiture samochód araba
+truck > vehicle: trucks lorry грузовик грузовики фура lastwagen lkw camión camion ciężarówka kamyon
+bus > vehicle: buses автобус автобусы bus_ autobús autobus otobüs
+train > vehicle: trains locomotive wagon_ railcar minecart поезд поезда вагон вагонетка локомотив zug lok tren train_ pociąg tren_
+bicycle > vehicle: bike bikes motorcycle велосипед мотоцикл fahrrad bicicleta vélo rower bisiklet
+plane > vehicle: airplane aircraft helicopter самолёт самолет вертолёт вертолет flugzeug avión avion samolot uçak
+tank_vehicle > vehicle: !tank танк panzer tanque char_ czołg
+boat > vehicle, camp: boats rowboat ship ships shipwreck canoe raft лодка лодки корабль корабли судно плот ладья boot schiff barco bote bateau navire łódź statek tekne gemi
+cart > vehicle, camp: carts wagon wagons carriage cartwheel handcart wheelbarrow samuraicart телега телеги повозка тележка тачка_ карета арба wagen karren carreta carro_ charrette chariot wóz araba_
+wheel > vehicle, camp: wheels vwheel tire tires tyre колесо колёса колеса шина шины reifen rueda roue koło tekerlek
+anchor > _home: anchors якорь якоря anker ancla ancre kotwica çapa
+
+# ---- debris and junk
+debris > _home: rubble wreckage scrap gib gibs junk metaljunk leftovers обломки обломок мусор_строительный щебень_ лом хлам schutt trümmer escombros débris gruz enkaz
+trash > debris: garbage rubbish litter waste junk_ мусор мусора отходы отбросы müll abfall basura_ ordures śmieci çöp
+mess > debris: dirty clutter беспорядок
+paper_trash > trash: cardboard картон karton_ cartón carton tektura
+
+# ---- city and modern things
+electronics > _home: electric electrical электрика электроника elektronik electrónica électronique
+computer > electronics: computers pc monitor monitors screen keyboard laptop компьютер компьютеры монитор мониторы экран клавиатура ноутбук rechner ordenador ordinateur komputer bilgisayar consolebox console
+tv > electronics: television телевизор телевизоры fernseher televisión télévision telewizor televizyon
+phone > electronics: phones telephone payphone телефон телефоны таксофон telefon teléfono téléphone telefon_
+radio > electronics: радио приёмник radio_ rádio
+battery > electronics: batteries battary батарея батарейка аккумулятор batterie batería pile_ bateria
+machine > electronics: machines vendingmachine vendingmachinesoda generator engine автомат_ аппарат генератор двигатель станок maschine máquina machine_ maszyna makine
+radiator > furniture: heater_ батарея_отопления радиатор heizkörper radiador radiateur kaloryfer kalorifer conditioner кондиционер
+traffic_cone > barrier: cone cones конус конусы pylon pylone cono cône pachołek
+hydrant > structure: fire_hydrant гидрант hydrant_ hidrante bouche_d'incendie hydrant_ yangın_musluğu
+mailbox > structure: postbox почтовый ящик_почтовый briefkasten buzón boîte_aux_lettres skrzynka_pocztowa
+booth > building: kabinka kabinli cabin_ кабинка будка kabine cabina cabine budka kabin
+police > human: полиция полицейский polizei policía police_ policja polis
+medkit > gear: medic medkit health healthkit first_aid аптечка аптечки бинт лекарство medizin botiquín trousse_de_secours apteczka ilk_yardım pill pills таблетки
+toy > _home: toys ball balls doll dolls игрушка игрушки мяч кукла spielzeug juguete jouet zabawka oyuncak
+cloth > _material: fabric fabrics textile canvas linen ткань ткани материя холст полотно stoff tela tissu tkanina kumaş
+clothes > cloth: clothing garb dress shirt cape capes cloak coat hat hats boots одежда платье рубаха плащ шапка шляпа сапоги kleidung ropa vêtement ubranie kıyafet womensclothing
+mask > clothes: masks masque маска маски maske máscara masque_ maska maske_
+
+# ---- materials (what a thing is made of)
+_material:
+wood > _material: wooden timber_ lumber holz madera bois drewno ahşap деревянный деревянная деревянное деревянные древесина ~дерево ~дерева
+metal > _material: metals metallic metall iron steel bronze copper brass !tin металл металла металлический металлическая железо железный железная сталь стальной бронза медь латунь eisen stahl hierro acero fer acier żelazo stal demir çelik
+stone > _material: stones stony каменный каменная каменное ~камень ~камня steinern piedra_ pierre_ kamienny taş_ marble granite sandstone basicstone deepstone rootstone мрамор гранит песчаник
+brick > _material: bricks кирпич кирпичи кирпича кирпичный кирпичная ziegel ladrillo brique cegła tuğla
+concrete > _material: concreate бетон бетонный бетонная beton hormigón béton beton_
+glass > _material: стекло стекла стеклянный стеклянная glas vidrio verre szkło
+leather > _material: hide hides кожа кожи кожаный кожаная leder cuero cuir skóra deri
+straw > _material: thatch солома соломы соломенный соломенная stroh paja paille słoma saman_
+clay > _material: ceramic porcelain terracotta глина глины глиняный глиняная керамический фарфор ton keramik arcilla argile glina kil seramik
+flesh > _material: плоть мясо_ fleisch_ carne_ chair_ mięso_
+wax > _material: воск воска восковой wachs cera cire wosk balmumu
+gold > metal: золото золота золотой_ gold_ oro or_ złoto altın_
+silver > metal: серебро серебра серебряный silber plata argent srebro gümüş
+plastic > _material: пластик пластиковый пластиковая пластмасса kunststoff plástico plastique plastik
+_home:

@@ -36,6 +36,15 @@ pub struct DecalUi {
 }
 
 impl DecalUi {
+    /// The decal being dragged or turned and the one selected go; the material and angle stay.
+    pub fn drop_held(&mut self) {
+        self.drag = None;
+        self.turn = None;
+        self.sel = None;
+        self.sel_key = None;
+        self.preview = None;
+    }
+
     /// A picture being laid or sized under the left button, or turned by its knob.
     pub fn held(&self) -> bool {
         self.drag.is_some() || self.turn.is_some()

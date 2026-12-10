@@ -6,6 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+#[path = "ground_net.rs"]
+pub mod ground;
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Ent {
     /// Keyvalues in file order, `id` included.
@@ -341,6 +344,77 @@ fn next_heads() -> u64 {
 /// Between the file's cordon blocks in [`Doc::cordons_text`]: a character no VMF holds, read as a space.
 pub const CORDON_SEP: &str = "\u{0}";
 
+/// Dry-run id allocator copied from a [`Doc`]. Lets planners allocate ids without mutating the live
+/// document when a plan may be refused or cancelled; with `strict_lease`, refuses to allocate outside
+/// leased ranges or at/above [`crate::collab::proto::ID_LIMIT`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdPreview {
+    next_id: u64,
+    lease: Option<(u64, u64)>,
+    lease_next: Option<(u64, u64)>,
+    strict_lease: bool,
+}
+
+impl IdPreview {
+    pub fn next_id(&mut self) -> Option<u64> {
+        let limit = crate::collab::proto::ID_LIMIT;
+        if self.strict_lease {
+            if let Some((n, end)) = self.lease {
+                let end_lim = end.min(limit);
+                if n < end_lim {
+                    let id = n;
+                    let next_n = n + 1;
+                    self.lease = if next_n < end {
+                        Some((next_n, end))
+                    } else {
+                        self.lease_next.take().or(Some((next_n, end)))
+                    };
+                    self.next_id = self.next_id.max(id + 1);
+                    return Some(id);
+                }
+            }
+            if let Some((n, end)) = self.lease_next.take() {
+                let end_lim = end.min(limit);
+                if n < end_lim {
+                    let id = n;
+                    self.lease = Some((n + 1, end));
+                    self.next_id = self.next_id.max(id + 1);
+                    return Some(id);
+                }
+                self.lease = Some((n, end));
+            }
+            return None;
+        }
+        let id = match (self.lease, self.lease_next) {
+            (Some((n, end)), _) if n < end => n,
+            (_, Some((n, _))) => n,
+            (Some((n, _)), None) => self.next_id.max(n),
+            (None, _) => self.next_id,
+        };
+        if id >= limit {
+            return None;
+        }
+        self.next_id = self.next_id.max(id + 1);
+        if let Some((n, end)) = self.lease.as_mut() {
+            if id >= *n && id < *end {
+                *n = id + 1;
+            }
+        }
+        if let Some((a, end)) = self.lease_next {
+            if id >= a && id < end {
+                self.lease = Some((id + 1, end));
+                self.lease_next = None;
+            }
+        }
+        if self.lease.is_some_and(|(n, end)| n >= end) {
+            if let Some(next) = self.lease_next.take() {
+                self.lease = Some(next);
+            }
+        }
+        Some(id)
+    }
+}
+
 pub struct Doc {
     pub path: PathBuf,
     text: String,
@@ -409,14 +483,24 @@ pub enum NetKey {
     Aside(String),
     /// The build areas: the whole `cordons` block, edited in place in the file's text.
     Cordons,
+    /// Displacement numbers and side materials of a brush, only those a change touched (see `ground`).
+    Ground(u64),
 }
 
 impl NetKey {
     /// The thing a person can hold: entities and brushes by id; world keys are nobody's.
     pub fn held_id(&self) -> Option<u64> {
         match self {
-            NetKey::Ent(id) | NetKey::Solid(id) | NetKey::Head(id) => Some(*id),
+            NetKey::Ent(id) | NetKey::Solid(id) | NetKey::Head(id) | NetKey::Ground(id) => Some(*id),
             NetKey::World(_) | NetKey::Aside(_) | NetKey::Cordons => None,
+        }
+    }
+
+    /// The key whose state stands for this one as a whole: a ground change is part of its brush.
+    pub fn whole(&self) -> NetKey {
+        match self {
+            NetKey::Ground(id) => NetKey::Solid(*id),
+            k => k.clone(),
         }
     }
 }
@@ -431,6 +515,8 @@ pub enum NetState {
     Head(Option<Head>),
     Aside(Option<String>),
     Cordons(Option<String>),
+    /// Some numbers of a brush (none: the key has no state of its own, its brush has).
+    Ground(Option<ground::Cells>),
 }
 
 impl NetState {
@@ -450,6 +536,7 @@ impl NetState {
             NetState::Head(h) => h.is_some(),
             NetState::Aside(t) => t.is_some(),
             NetState::Cordons(t) => t.is_some(),
+            NetState::Ground(c) => c.is_some(),
         }
     }
 
@@ -458,9 +545,20 @@ impl NetState {
         matches!(
             (key, self),
             (NetKey::Ent(_), NetState::Ent(_)) | (NetKey::Solid(_), NetState::Solid(..)) | (NetKey::World(_), NetState::World(_)) | (NetKey::Head(_), NetState::Head(_)) | (NetKey::Aside(_), NetState::Aside(_))
-                | (NetKey::Cordons, NetState::Cordons(_))
+                | (NetKey::Cordons, NetState::Cordons(_)) | (NetKey::Ground(_), NetState::Ground(Some(_)))
         )
     }
+}
+
+/// Shared-editing state preserved across parking and reloading an Online map tab.
+#[derive(Clone, Debug, Default)]
+pub struct NetDocState {
+    pub lease: Option<(u64, u64)>,
+    pub lease_next: Option<(u64, u64)>,
+    pub next_id: u64,
+    pub asides: BTreeMap<String, String>,
+    pub extras: BTreeMap<u64, String>,
+    pub net: Option<BTreeMap<NetKey, NetState>>,
 }
 
 /// Size and modification time of a file.
@@ -822,7 +920,10 @@ impl Doc {
     }
 
     pub fn world_key_file(&self, key: &str) -> Option<String> {
-        let start = self.text.find("\nworld")?;
+        if let Some(r) = self.world_value_range(key) {
+            return Some(self.text[r].to_string());
+        }
+        let start = if self.text.starts_with("world") { 0 } else { self.text.find("\nworld")? };
         let end = self.text[start..].find("\n\tsolid").map(|e| start + e).unwrap_or(self.text.len().min(start + 8192));
         let pat = format!("\"{key}\" \"");
         let i = self.text[start..end].find(&pat)? + start + pat.len();
@@ -901,6 +1002,27 @@ impl Doc {
         Some(a + self.lease_next.map(|(n, e)| e.saturating_sub(n)).unwrap_or(0))
     }
 
+    /// Remaining leased ids below [`crate::collab::proto::ID_LIMIT`] across `lease` and `lease_next`.
+    /// Returns 0 when no lease is active or both ranges are exhausted.
+    pub fn lease_capacity(&self) -> u64 {
+        let limit = crate::collab::proto::ID_LIMIT;
+        let cap = |r: (u64, u64)| r.1.min(limit).saturating_sub(r.0);
+        self.lease.map(cap).unwrap_or(0) + self.lease_next.map(cap).unwrap_or(0)
+    }
+
+    /// Dry-run id allocator over this document's current leases and id floor.
+    /// Does not mutate `self` until [`Self::commit_id_preview`] is called.
+    pub fn id_preview(&self, strict_lease: bool) -> IdPreview {
+        IdPreview { next_id: self.next_id, lease: self.lease, lease_next: self.lease_next, strict_lease }
+    }
+
+    /// Commits ids consumed by an [`IdPreview`] into this document.
+    pub fn commit_id_preview(&mut self, p: IdPreview) {
+        self.next_id = self.next_id.max(p.next_id);
+        self.lease = p.lease;
+        self.lease_next = p.lease_next;
+    }
+
     pub fn has_lease_next(&self) -> bool {
         self.lease_next.is_some()
     }
@@ -910,14 +1032,53 @@ impl Doc {
         self.next_id
     }
 
+    /// Shared-editing state kept alongside the document when its tab is parked and reloaded later.
+    pub fn save_net_doc_state(&self) -> NetDocState {
+        NetDocState {
+            lease: self.lease,
+            lease_next: self.lease_next,
+            next_id: self.next_id,
+            asides: self.asides.clone(),
+            extras: self.extras.clone(),
+            net: self.net.clone(),
+        }
+    }
+
+    /// Restores shared-editing state onto a freshly reloaded document of the same parked session.
+    pub fn restore_net_doc_state(&mut self, s: NetDocState) {
+        self.lease = s.lease;
+        self.lease_next = s.lease_next;
+        self.next_id = self.next_id.max(s.next_id);
+        self.asides = s.asides;
+        self.extras = s.extras;
+        self.net = Some(s.net.unwrap_or_default());
+    }
+
     /// Starts or stops keeping before-states for shared editing.
     pub fn track_net(&mut self, on: bool) {
         self.net = if on { Some(self.net.take().unwrap_or_default()) } else { None };
     }
 
+    /// Whether this document is currently tracking before-states for shared editing.
+    pub fn is_net_tracked(&self) -> bool {
+        self.net.is_some()
+    }
+
     /// Whether `key` changed here since the last take.
     pub fn net_touched(&self, key: &NetKey) -> bool {
         self.net.as_ref().is_some_and(|m| m.contains_key(key))
+    }
+
+    /// The noted before-state of `key` since the last take, if it was touched locally.
+    pub fn net_before_of(&self, key: &NetKey) -> Option<&NetState> {
+        self.net.as_ref().and_then(|m| m.get(key))
+    }
+
+    /// Drops tracked before-states whose current value matches what was noted.
+    pub fn prune_unchanged_net(&mut self) {
+        let Some(mut m) = self.net.take() else { return };
+        m.retain(|k, before| !before.same(&self.net_state(k)));
+        self.net = Some(m);
     }
 
     pub(crate) fn net_before(&self) -> impl Iterator<Item = (&NetKey, &NetState)> {
@@ -954,14 +1115,24 @@ impl Doc {
             NetKey::Head(id) => NetState::Head(if self.get(*id).is_some() { None } else { self.head(*id) }),
             NetKey::Aside(k) => NetState::Aside(self.asides.get(k).cloned()),
             NetKey::Cordons => NetState::Cordons(self.cordons_text()),
+            NetKey::Ground(_) => NetState::Ground(None),
         }
     }
 
     /// Puts one thing into `state` without noting it as a change of this editor. Returns the brushes whose
     /// drawing it touched (a brush itself, or the brushes of a brush entity whose keys changed).
     pub fn apply_net(&mut self, key: &NetKey, state: &NetState) -> Result<Vec<u64>, String> {
-        let saved = self.net.take();
+        let mut saved = self.net.take();
         let r = self.apply_net_inner(key, state);
+        // others' ground numbers go into the noted state of the brush too, or this editor's next change of it
+        // would carry them as its own
+        if let (Ok(_), NetKey::Ground(id), NetState::Ground(Some(c)), Some(m)) = (&r, key, state, saved.as_mut()) {
+            if let Some(NetState::Solid(Some(t), _)) = m.get_mut(&NetKey::Solid(*id)) {
+                if let Ok(n) = ground::apply(t, c) {
+                    *t = n;
+                }
+            }
+        }
         self.net = saved;
         r
     }
@@ -990,6 +1161,48 @@ impl Doc {
         self.net.as_ref().map_or(0, |m| m.len())
     }
 
+    /// Whether `id` is a brush entity backed by an `entity` block in `self.text`.
+    fn has_file_brush_entity(&self, id: u64) -> bool {
+        self.slots
+            .get(&id)
+            .is_some_and(|s| !s.point && s.cur.is_some() && s.orig.as_ref().is_some_and(Ent::has_solids))
+            && self.segs.iter().any(|s| matches!(s, Seg::Entity { id: e, .. } if *e == id))
+    }
+
+    /// Authoritative `SolidOwner::New` metadata for brush entity `id` already known in this `Doc`,
+    /// preferring a live brush over a retained deleted sibling (needed when an atomic packet deletes
+    /// the last old brush before adding its replacement).
+    fn known_new_owner(&self, id: u64) -> Option<SolidOwner> {
+        let mut retained = None;
+        for s in self.solids.values() {
+            if let SolidOwner::New { id: e, .. } = &s.owner {
+                if *e == id {
+                    if s.cur.is_some() {
+                        return Some(s.owner.clone());
+                    }
+                    if retained.is_none() {
+                        retained = Some(s.owner.clone());
+                    }
+                }
+            }
+        }
+        retained
+    }
+
+    /// Maps an incoming new brush's owner to this document's local representation of the same
+    /// existing brush entity, so a peer synced from a snapshot (`Entity(E)`) and one that created `E`
+    /// (`New { id: E, .. }`) both render the brush under a single entity block.
+    fn normalize_net_solid_owner(&self, owner: &SolidOwner) -> SolidOwner {
+        match owner {
+            SolidOwner::World => SolidOwner::World,
+            SolidOwner::Entity(e) if !self.has_file_brush_entity(*e) => {
+                self.known_new_owner(*e).unwrap_or_else(|| owner.clone())
+            }
+            SolidOwner::New { id, .. } if self.has_file_brush_entity(*id) => SolidOwner::Entity(*id),
+            _ => owner.clone(),
+        }
+    }
+
     fn apply_net_inner(&mut self, key: &NetKey, state: &NetState) -> Result<Vec<u64>, String> {
         match (key, state) {
             (NetKey::Ent(id), NetState::Ent(e)) => {
@@ -1011,7 +1224,8 @@ impl Doc {
                 if self.solids.contains_key(id) {
                     self.put_solid(*id, t.clone())?;
                 } else if let Some(t) = t {
-                    self.add_solid(*id, t.clone(), owner.clone())?;
+                    let owner = self.normalize_net_solid_owner(owner);
+                    self.add_solid(*id, t.clone(), owner)?;
                 }
                 Ok(vec![*id])
             }
@@ -1028,6 +1242,15 @@ impl Doc {
                 }
                 Ok(Vec::new())
             }
+            (NetKey::Ground(id), NetState::Ground(Some(c))) => {
+                let text = self.solid(*id).ok_or_else(|| format!("brush {id}: not in the map"))?;
+                let t = ground::apply(text, c)?;
+                if t != text {
+                    self.put_solid(*id, Some(t))?;
+                }
+                Ok(vec![*id])
+            }
+            (NetKey::Ground(_), NetState::Ground(None)) => Ok(Vec::new()),
             _ => Err(format!("{key:?}: a state of another kind")),
         }
     }
@@ -1371,6 +1594,9 @@ impl Doc {
             }
         }
         self.solids_rev = next_heads();
+        if let Some(t) = &text {
+            self.next_id = self.next_id.max(max_id_in(t) + 1);
+        }
         s.cur = text;
         s.ver += 1;
         if s.orig != s.cur {
@@ -1396,7 +1622,9 @@ impl Doc {
             self.links_rev = next_heads();
         }
         self.solids_rev = next_heads();
-        self.next_id = self.next_id.max(id + 1);
+        // its sides carry ids of their own: a brush laid back from elsewhere (a parked tab, a crash copy) may hold
+        // higher ones than the map had, and the next new brush must not take them again
+        self.next_id = self.next_id.max(id + 1).max(max_id_in(&text) + 1);
         self.lease_take(id);
         self.solids.insert(id, SolidSlot { owner, range: None, orig: None, cur: Some(text), ver: 0 });
         self.ch_solids.insert(id);
@@ -1805,6 +2033,11 @@ pub fn write_atomic(path: &Path, text: &str, backup_dir: Option<&Path>) -> Resul
     write_atomic_keep(path, text, backup_dir, 30)
 }
 
+/// The highest `"id" "N"` in a piece of VMF text (a brush and its sides), 0 when there is none.
+fn max_id_in(text: &str) -> u64 {
+    text.match_indices("\"id\" \"").filter_map(|(i, m)| text[i + m.len()..].split('"').next()?.parse::<u64>().ok()).max().unwrap_or(0)
+}
+
 /// Like `write_atomic`, keeping `keep` backups of the file.
 pub fn write_atomic_keep(path: &Path, text: &str, backup_dir: Option<&Path>, keep: usize) -> Result<Option<PathBuf>, String> {
     let mut backup = None;
@@ -1817,7 +2050,8 @@ pub fn write_atomic_keep(path: &Path, text: &str, backup_dir: Option<&Path>, kee
         prune_backups(dir, &stem, keep.max(1));
         backup = Some(b);
     }
-    let tmp = path.with_extension("vmf.wfedit-tmp");
+    // per process: two windows saving the same map must not write into one temporary file
+    let tmp = path.with_extension(format!("vmf.{}.wfedit-tmp", std::process::id()));
     std::fs::write(&tmp, text.as_bytes()).map_err(|e| format!("{}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
@@ -1945,6 +2179,18 @@ mod tests {
         e.set("targetname", "a\nb".to_string());
         assert!(d.put(5, Some(e)).is_err());
         assert_eq!(d.render(), SAMPLE);
+    }
+
+    #[test]
+    fn a_brush_laid_back_with_higher_side_ids_keeps_them_its_own() {
+        let mut d = Doc::from_text("x.vmf".into(), SAMPLE.into()).unwrap();
+        let id = d.alloc_id();
+        let side = id + 500;
+        d.add_solid(id, format!("\tsolid\n\t{{\n\t\t\"id\" \"{id}\"\n\t\tside\n\t\t{{\n\t\t\t\"id\" \"{side}\"\n\t\t}}\n\t}}\n"), SolidOwner::World).unwrap();
+        assert!(d.alloc_id() > side);
+        let t = d.solid(2).unwrap().replace("\"id\" \"2\"", &format!("\"id\" \"2\"\n\t\tside\n\t\t{{\n\t\t\t\"id\" \"{}\"\n\t\t}}", side + 100));
+        d.put_solid(2, Some(t)).unwrap();
+        assert!(d.alloc_id() > side + 100);
     }
 
     #[test]
@@ -2328,6 +2574,213 @@ mod tests {
         b.apply_net(&ch[0].0, &ch[0].2).unwrap();
         assert_eq!(b.cordons_text(), None);
     }
+
+    fn sample_solid(id: u64, side_id: u64, plane: &str, material: &str) -> String {
+        format!(
+            "\tsolid\n\t{{\n\t\t\"id\" \"{id}\"\n\t\tside\n\t\t{{\n\t\t\t\"id\" \"{side_id}\"\n\t\t\t\"plane\" \"{plane}\"\n\t\t\t\"material\" \"{material}\"\n\t\t\t\"uaxis\" \"[1 0 0 0] 0.25\"\n\t\t\t\"vaxis\" \"[0 -1 0 0] 0.25\"\n\t\t}}\n\t}}\n"
+        )
+    }
+
+    #[test]
+    fn online_split_of_new_brush_entity_normalizes_owner_and_round_trips() {
+        let mut server = Doc::from_text("m.vmf".into(), SAMPLE.into()).unwrap();
+        let eid = server.alloc_id();
+        let s1 = server.alloc_id();
+        let s1_side = server.alloc_id();
+        let s1_text = sample_solid(s1, s1_side, "(0 0 0) (0 64 0) (64 64 0)", "BRICK/BRICKWALL001A");
+        let extra = "\teditor\n\t{\n\t\t\"color\" \"0 255 0\"\n\t}\n".to_string();
+        server.set_extra(eid, extra.clone());
+        server
+            .add_solid(
+                s1,
+                s1_text,
+                SolidOwner::New {
+                    id: eid,
+                    kv: vec![("classname".into(), "func_detail".into())],
+                    conn: String::new(),
+                },
+            )
+            .unwrap();
+        let mut h = server.head(eid).unwrap();
+        h.set("classname", "func_door");
+        h.set("targetname", "gate_a");
+        h.conn = "\tconnections\n\t{\n\t\t\"OnOpen\" \"lamp,TurnOn,,0,-1\"\n\t}\n".into();
+        server.apply_net(&NetKey::Head(eid), &NetState::Head(Some(h.clone()))).unwrap();
+
+        // Participant B opens a full snapshot where `eid` is a file-backed brush entity.
+        let mut client_b = Doc::from_text("m.vmf".into(), server.render()).unwrap();
+        assert!(client_b.has_slot(eid));
+        assert_eq!(client_b.solid_owner(s1), Some(&SolidOwner::Entity(eid)));
+
+        // B splits `s1` into `s1_split` + `s2` with `Entity(eid)`, plus ordinary World and Entity(9) brushes.
+        client_b.track_net(true);
+        let s1_split = sample_solid(s1, s1_side, "(0 0 0) (0 32 0) (64 32 0)", "BRICK/BRICKWALL001A");
+        client_b.put_solid(s1, Some(s1_split.clone())).unwrap();
+        let s2 = client_b.alloc_id();
+        let s2_side = client_b.alloc_id();
+        let s2_text = sample_solid(s2, s2_side, "(0 32 0) (0 64 0) (64 64 0)", "CONCRETE/CONCRETEFLOOR001A");
+        client_b.add_solid(s2, s2_text.clone(), SolidOwner::Entity(eid)).unwrap();
+        let w_id = client_b.alloc_id();
+        let w_side = client_b.alloc_id();
+        let w_text = sample_solid(w_id, w_side, "(0 0 64) (64 0 64) (64 64 64)", "DEV/DEV_MEASUREGENERIC01");
+        client_b.add_solid(w_id, w_text.clone(), SolidOwner::World).unwrap();
+        let e9_id = client_b.alloc_id();
+        let e9_side = client_b.alloc_id();
+        let e9_text = sample_solid(e9_id, e9_side, "(0 0 128) (64 0 128) (64 64 128)", "TOOLS/TOOLSNODRAW");
+        client_b.add_solid(e9_id, e9_text.clone(), SolidOwner::Entity(9)).unwrap();
+
+        let changes = client_b.take_net();
+        for (key, _before, after) in &changes {
+            server.apply_net(key, after).unwrap();
+        }
+
+        assert_eq!(server.solid_owner(s2), server.solid_owner(s1));
+        assert!(matches!(server.solid_owner(s2), Some(SolidOwner::New { id, .. }) if *id == eid));
+        assert_eq!(server.solid_owner(w_id), Some(&SolidOwner::World));
+        assert_eq!(server.solid_owner(e9_id), Some(&SolidOwner::Entity(9)));
+        assert_eq!(server.solid(s1), Some(s1_split.as_str()));
+        assert_eq!(server.solid(s2), Some(s2_text.as_str()));
+
+        let rendered = server.render();
+        assert_eq!(rendered.matches(&format!("\"id\" \"{eid}\"")).count(), 1, "{rendered}");
+        let back = Doc::from_text("m.vmf".into(), rendered).unwrap();
+        assert_eq!(back.digest(), server.digest());
+        assert_eq!(back.digest(), client_b.digest());
+        assert_eq!(back.head(eid).unwrap(), h);
+        assert_eq!(back.shell(eid).unwrap().1, extra);
+        assert_eq!(back.solid(s1), Some(s1_split.as_str()));
+        assert_eq!(back.solid(s2), Some(s2_text.as_str()));
+        assert_eq!(back.solid_owner(s1), Some(&SolidOwner::Entity(eid)));
+        assert_eq!(back.solid_owner(s2), Some(&SolidOwner::Entity(eid)));
+        assert_eq!(back.solid(w_id), Some(w_text.as_str()));
+        assert_eq!(back.solid_owner(w_id), Some(&SolidOwner::World));
+        assert_eq!(back.solid(e9_id), Some(e9_text.as_str()));
+        assert_eq!(back.solid_owner(e9_id), Some(&SolidOwner::Entity(9)));
+    }
+
+    #[test]
+    fn online_brush_owner_atomic_replace_symmetric_and_undo_restore() {
+        // 1. Atomic packet deletes the last old brush before adding its replacement (`s1 < s2`).
+        let mut server = Doc::from_text("m.vmf".into(), SAMPLE.into()).unwrap();
+        let eid = server.alloc_id();
+        let s1 = server.alloc_id();
+        let s1_side = server.alloc_id();
+        let s1_text = sample_solid(s1, s1_side, "(0 0 0) (0 64 0) (64 64 0)", "BRICK/BRICKWALL001A");
+        let extra = "\teditor\n\t{\n\t\t\"color\" \"220 30 220\"\n\t}\n".to_string();
+        server.set_extra(eid, extra.clone());
+        server
+            .add_solid(
+                s1,
+                s1_text,
+                SolidOwner::New {
+                    id: eid,
+                    kv: vec![("classname".into(), "func_detail".into()), ("rh_tag".into(), "arch".into())],
+                    conn: "\tconnections\n\t{\n\t\t\"OnUser1\" \"a,b,,0,-1\"\n\t}\n".into(),
+                },
+            )
+            .unwrap();
+        let expected_head = server.head(eid).unwrap();
+
+        let mut client_b = Doc::from_text("m.vmf".into(), server.render()).unwrap();
+        client_b.track_net(true);
+        let s2 = client_b.alloc_id();
+        let s2_side = client_b.alloc_id();
+        assert!(s1 < s2);
+        let s2_text = sample_solid(s2, s2_side, "(0 0 16) (0 64 16) (64 64 16)", "METAL/METALWALL001A");
+        client_b.put_solid(s1, None).unwrap();
+        client_b.add_solid(s2, s2_text.clone(), SolidOwner::Entity(eid)).unwrap();
+        let changes = client_b.take_net();
+        assert_eq!(changes[0].0, NetKey::Solid(s1));
+        assert_eq!(changes[1].0, NetKey::Solid(s2));
+        for (key, _before, after) in &changes {
+            server.apply_net(key, after).unwrap();
+        }
+        assert!(server.solid(s1).is_none());
+        assert_eq!(server.solid(s2), Some(s2_text.as_str()));
+        assert!(matches!(server.solid_owner(s2), Some(SolidOwner::New { id, .. }) if *id == eid));
+        let rendered = server.render();
+        assert_eq!(rendered.matches(&format!("\"id\" \"{eid}\"")).count(), 1, "{rendered}");
+        let back = Doc::from_text("m.vmf".into(), rendered).unwrap();
+        assert_eq!(back.digest(), server.digest());
+        assert_eq!(back.digest(), client_b.digest());
+        assert_eq!(back.head(eid).unwrap(), expected_head);
+        assert_eq!(back.shell(eid).unwrap().1, extra);
+        assert_eq!(back.solid(s2), Some(s2_text.as_str()));
+
+        // 2. Symmetric direction: `server` adds a brush with `SolidOwner::New { id: eid, .. }` and
+        // `client_b` (where `eid` is file-backed) normalizes it to `SolidOwner::Entity(eid)` with one head.
+        server.track_net(true);
+        let s3 = server.alloc_id().max(client_b.peek_id());
+        server.reserve_to(s3);
+        let s3_side = server.alloc_id();
+        let s3_text = sample_solid(s3, s3_side, "(0 0 32) (0 64 32) (64 64 32)", "WOOD/WOODWALL001A");
+        let new_owner = server.solid_owner(s2).unwrap().clone();
+        server.add_solid(s3, s3_text.clone(), new_owner).unwrap();
+        let srv_changes = server.take_net();
+        for (key, _before, after) in &srv_changes {
+            client_b.apply_net(key, after).unwrap();
+        }
+        assert_eq!(client_b.solid_owner(s3), Some(&SolidOwner::Entity(eid)));
+        let b_rendered = client_b.render();
+        assert_eq!(b_rendered.matches(&format!("\"id\" \"{eid}\"")).count(), 1, "{b_rendered}");
+        let b_back = Doc::from_text("m.vmf".into(), b_rendered).unwrap();
+        assert_eq!(b_back.digest(), client_b.digest());
+        assert_eq!(b_back.digest(), server.digest());
+        assert_eq!(b_back.solid(s2), Some(s2_text.as_str()));
+        assert_eq!(b_back.solid(s3), Some(s3_text.as_str()));
+        assert_eq!(b_back.solid_owner(s3), Some(&SolidOwner::Entity(eid)));
+
+        // 3. Live `New` sibling metadata is preferred over a retained deleted sibling.
+        let mut pref = Doc::from_text("m.vmf".into(), SAMPLE.into()).unwrap();
+        let p_eid = pref.alloc_id();
+        let p1 = pref.alloc_id();
+        let p1_side = pref.alloc_id();
+        pref.add_solid(
+            p1,
+            sample_solid(p1, p1_side, "(0 0 0) (0 16 0) (16 16 0)", "TOOLS/TOOLSNODRAW"),
+            SolidOwner::New { id: p_eid, kv: vec![("classname".into(), "func_detail".into())], conn: String::new() },
+        )
+        .unwrap();
+        pref.put_solid(p1, None).unwrap();
+        let p2 = pref.alloc_id();
+        let p2_side = pref.alloc_id();
+        let live_owner = SolidOwner::New {
+            id: p_eid,
+            kv: vec![("classname".into(), "func_illusionary".into())],
+            conn: String::new(),
+        };
+        pref.add_solid(
+            p2,
+            sample_solid(p2, p2_side, "(0 0 8) (0 16 8) (16 16 8)", "TOOLS/TOOLSNODRAW"),
+            live_owner.clone(),
+        )
+        .unwrap();
+        let p3 = pref.alloc_id();
+        let p3_side = pref.alloc_id();
+        let p3_text = sample_solid(p3, p3_side, "(0 0 16) (0 16 16) (16 16 16)", "TOOLS/TOOLSNODRAW");
+        pref.apply_net(&NetKey::Solid(p3), &NetState::Solid(Some(p3_text), SolidOwner::Entity(p_eid))).unwrap();
+        assert_eq!(pref.solid_owner(p3), Some(&live_owner));
+
+        // 4. Previously emptied and rebased file brush entity still restores via `SolidOwner::New`.
+        let mut undo_doc = Doc::from_text("m.vmf".into(), SAMPLE.into()).unwrap();
+        let head9 = undo_doc.head(9).unwrap();
+        let t10 = undo_doc.solid(10).unwrap().to_string();
+        undo_doc.put_solid(10, None).unwrap();
+        let saved = undo_doc.render();
+        undo_doc.rebase(saved).unwrap();
+        assert!(!undo_doc.has_slot(9));
+        let kv9 = head9.kv.iter().filter(|(k, _)| k != "id").cloned().collect();
+        let restore_owner = SolidOwner::New { id: 9, kv: kv9, conn: head9.conn.clone() };
+        undo_doc
+            .apply_net(&NetKey::Solid(10), &NetState::Solid(Some(t10.clone()), restore_owner.clone()))
+            .unwrap();
+        assert_eq!(undo_doc.solid_owner(10), Some(&restore_owner));
+        let restored = Doc::from_text("m.vmf".into(), undo_doc.render()).unwrap();
+        assert_eq!(restored.digest(), undo_doc.digest());
+        assert_eq!(restored.solid(10), Some(t10.as_str()));
+        assert_eq!(restored.solid_owner(10), Some(&SolidOwner::Entity(9)));
+        assert_eq!(restored.head(9).unwrap().class(), "func_detail");
+    }
 }
 
 #[cfg(test)]
@@ -2344,5 +2797,40 @@ mod twice_tests {
         let mut h = Head { kv: e.kv.clone(), conn: String::new() };
         h.set("_LIGHT", "7 7 7 7");
         assert_eq!(h.kv.iter().filter(|(_, v)| v == "7 7 7 7").count(), 2);
+    }
+
+    #[test]
+    fn lease_preview_switches_to_next_and_never_falls_through() {
+        let world = "world\n{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n}\n";
+        let mut d = Doc::from_text(PathBuf::from("m.vmf"), world.into()).unwrap();
+        assert_eq!(d.lease_capacity(), 0);
+        assert_eq!(d.id_preview(true).next_id(), None, "strict preview refuses without a lease");
+        assert_eq!(d.id_preview(false).next_id(), Some(2), "local preview still uses next_id");
+
+        d.give_lease(100, 103);
+        d.give_lease(200, 204);
+        assert_eq!(d.lease_capacity(), 7);
+        let mut p = d.id_preview(true);
+        let got: Vec<u64> = (0..7).map(|_| p.next_id().unwrap()).collect();
+        assert_eq!(got, vec![100, 101, 102, 200, 201, 202, 203]);
+        assert_eq!(p.next_id(), None, "strict preview stops at end of lease_next without fallthrough");
+        // Uncommitted preview did not consume live document ids.
+        assert_eq!(d.lease_capacity(), 7);
+        assert_eq!(d.peek_id(), 100);
+
+        d.commit_id_preview(p);
+        assert_eq!(d.lease_capacity(), 0);
+        assert_eq!(d.lease_left(), Some(0));
+        assert!(!d.has_lease_next());
+
+        // ID_LIMIT boundary is strictly enforced.
+        let lim = crate::collab::proto::ID_LIMIT;
+        let mut d2 = Doc::from_text(PathBuf::from("m.vmf"), world.into()).unwrap();
+        d2.give_lease(lim - 2, lim + 5);
+        assert_eq!(d2.lease_capacity(), 2);
+        let mut p2 = d2.id_preview(true);
+        assert_eq!(p2.next_id(), Some(lim - 2));
+        assert_eq!(p2.next_id(), Some(lim - 1));
+        assert_eq!(p2.next_id(), None);
     }
 }

@@ -261,6 +261,10 @@ pub enum Action {
         brightness: Option<f32>,
         #[serde(default)]
         kv: Option<Map<String, Value>>,
+        /// A model pushed into a wall gets its opening in the same step (`modelcut`). Requests from outside
+        /// leave walls alone unless they ask.
+        #[serde(default)]
+        cut: Option<bool>,
     },
     Hide {
         #[serde(default)]
@@ -422,11 +426,17 @@ pub enum Action {
         #[serde(default)]
         ungroup: bool,
     },
+    /// The selection (or these things and brushes) to the clipboard, in a form any map and any running editor
+    /// can paste.
     Copy {
         #[serde(default)]
         ids: Option<Vec<u64>>,
+        #[serde(default)]
+        brushes: Option<Vec<u64>>,
     },
-    /// Paste the copied entities with their bottom centre at `pos` (default: where the view centre meets the ground).
+    /// Copy the selection, then delete it.
+    Cut,
+    /// Paste the clipboard with its bottom middle at `pos` (default: where the view centre meets the ground).
     Paste {
         #[serde(default)]
         pos: Option<[f32; 3]>,
@@ -756,6 +766,8 @@ pub enum Action {
     Game(crate::gameobj::GameReq),
     /// «Мои заготовки»: op list, save (name, replace), place (slug, at, yaw), rename, delete, export (path), import (path).
     Prefab(crate::prefab::PrefabReq),
+    /// Tabs of open maps: op state, switch (index or path), next (back), close (index or path, choice).
+    Tabs(crate::tabs::TabsReq),
     /// «Уронить» by physics: op start (ids), scatter (ids, count, radius inches, seed), status, cancel.
     Drop(crate::drop::DropReq),
     /// What a map made elsewhere holds that the editor does not show (kept as is on save); `close` closes the note.
@@ -883,7 +895,7 @@ impl Action {
     pub const NAMES: &[&str] = &[
         "status", "perf", "camera", "shot", "window_shot", "open", "save", "build", "list", "select", "raycast", "move", "rotate", "scale", "set", "transform", "ground", "duplicate", "delete",
         "place", "hide", "show", "undo", "redo", "focus", "teleport", "layers", "scatter", "erase", "randomize", "align", "select_like", "group",
-        "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
+        "copy", "cut", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
         "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "water", "disp", "face", "house", "input", "limits", "compile", "foliage", "populate",
         "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings", "bounds", "heightmap", "assets", "row", "copy_to", "repeat",
         "visgroups", "foreign", "io", "mech", "game", "prefab", "drop", "leak", "ready", "cubemaps", "send_pack", "decal", "collab", "shape", "objhist",
@@ -902,7 +914,7 @@ impl Action {
                 | Action::CrashTest { .. } | Action::Settings { .. } | Action::Tags { .. } | Action::Sound { entity: None, .. } | Action::Ui(_)
                 | Action::Kit { .. } | Action::Run { name: None } | Action::Limits { .. }
                 | Action::Open { .. } | Action::WindowShot { .. } | Action::App(_) | Action::SaveAs(_) | Action::Recent(_) | Action::Project(_) | Action::NewMap(_) | Action::BuildSettings { .. } | Action::Bounds(_)
-                | Action::Collab(_)
+                | Action::Collab(_) | Action::Tabs(_)
         )
     }
 }
@@ -912,6 +924,8 @@ pub type ActionResult = Result<Value, String>;
 pub struct Pending {
     pub action: Action,
     pub reply: Option<mpsc::Sender<ActionResult>>,
+    /// Queued by the editor's own interface, for the map open at the time; the control port's commands are not.
+    pub from_view: bool,
 }
 
 impl Pending {
@@ -1031,13 +1045,27 @@ impl Actions {
     }
 
     pub fn push(&mut self, action: Action) {
-        self.queue.push_back(Pending { action, reply: None });
+        self.queue.push_back(Pending { action, reply: None, from_view: true });
+    }
+
+    #[cfg(test)]
+    pub fn queued(&self) -> Vec<&Action> {
+        self.queue.iter().map(|p| &p.action).collect()
     }
 
     /// Queued like `push`, but its outcome is not shown in the status line.
     pub fn push_quiet(&mut self, action: Action) {
         let (tx, _) = mpsc::channel();
-        self.queue.push_back(Pending { action, reply: Some(tx) });
+        self.queue.push_back(Pending { action, reply: Some(tx), from_view: true });
+    }
+
+    /// Another map takes the window: what the interface asked of the old map and is still waiting behind the
+    /// load (a confirm pressed while the next map was opening) is dropped, so it cannot act on the new one by the
+    /// same ids. Commands from the control port and requests that need no map (open, tabs, settings) stay.
+    pub fn drop_old_map(&mut self) -> usize {
+        let n = self.queue.len();
+        self.queue.retain(|p| !p.from_view || !p.action.needs_scene());
+        n - self.queue.len()
     }
 
     /// A picture for the start screen, taken when the scene is ready; a newer request replaces an older one.
@@ -1047,6 +1075,22 @@ impl Actions {
 
     pub fn busy(&self) -> bool {
         self.job.is_some() || !self.queue.is_empty()
+    }
+
+    /// Whether a map-replacing or tab-switching action is already queued.
+    pub(crate) fn has_pending_map_change(&self) -> bool {
+        self.queue.iter().any(|p| {
+            replaces_map(&p.action)
+                || matches!(
+                    &p.action,
+                    Action::Tabs(
+                        crate::tabs::TabsReq::Switch { .. }
+                            | crate::tabs::TabsReq::Next { .. }
+                            | crate::tabs::TabsReq::Close { .. }
+                            | crate::tabs::TabsReq::LessonOver
+                    )
+                )
+        })
     }
 
     /// Anything that must be polled next frame: a command, a job, a build, a pending quit.
@@ -1287,6 +1331,10 @@ fn status(world: &mut World) -> Value {
         v["mode"] = json!(s.mode.map(|m| m.code()));
         v["asking"] = json!(s.confirm.is_some());
     }
+    if let Some(u) = world.get_resource::<crate::ui::UiState>() {
+        // empty before the first frame has loaded the set: checks read it once the editor is drawing
+        v["icons"] = json!({"loaded": u.icons.tex.len(), "missing_art": crate::icons::missing_art(&u.icons)});
+    }
     #[cfg(feature = "licensed")]
     if world.contains_resource::<crate::license::LicenseUi>() {
         v["license"] = crate::license::status(world);
@@ -1322,10 +1370,16 @@ fn status(world: &mut World) -> Value {
         v["undo"] = json!(h.undo.len());
         v["redo"] = json!(h.redo.len());
         v["undo_mb"] = json!(((h.undo.iter().chain(h.redo.iter()).map(crate::editor::Group::bytes).sum::<usize>() as f64) / 1048576.0 * 10.0).round() / 10.0);
-        v["selection"] =json!(sel.ids.iter().take(500).collect::<Vec<_>>());
+        v["selection"] = json!(sel.ids.iter().take(500).collect::<Vec<_>>());
         v["selection_count"] = json!(sel.ids.len());
+        let bsel: Vec<u64> = world.get_resource::<crate::brushes::BrushSel>().map(|b| b.ids.iter().take(500).copied().collect()).unwrap_or_default();
+        let bsel_count = world.get_resource::<crate::brushes::BrushSel>().map_or(0, |b| b.ids.len());
+        v["brush_selection"] = json!(bsel);
+        v["brush_selection_count"] = json!(bsel_count);
         let lib = world.resource::<crate::assets::Lib>();
         let s = &lib.stats;
+        v["material_relief"] = json!(lib.relief_applied);
+        v["material_relief_busy"] = json!(lib.relief_busy());
         v["counts"] = json!({
             "point_entities": ed.doc.points().count(),
             "props": world.resource::<Ents>().pick.values().filter(|p| p.model.is_some()).count(),
@@ -1354,12 +1408,12 @@ fn status(world: &mut World) -> Value {
         }
     }
     if let Some(c) = world.get_resource::<Catalog>() {
-        v["catalog"] = json!({"ready": c.ready(), "models": c.items.len(), "stock_only": c.export_error.is_some(), "stock": c.items.iter().filter(|i| i.pack == crate::stock::PACK).count(), "addons": c.items.iter().filter(|i| i.pack == crate::catalog::ADDON_PACK).count(), "addons_shown": c.items.iter().filter(|i| i.pack == crate::catalog::ADDON_PACK && !i.banned).count(), "sources": c.sources().into_iter().map(|(k, n)| json!([k, n])).collect::<Vec<_>>(), "thumbs_pending": c.pending_thumbs(), "thumbs_rendered": c.rendered, "thumbs_ready": c.thumbs.values().filter(|s| matches!(s, crate::catalog::ThumbState::Ready(_))).count()});
+        v["catalog"] = json!({"ready": c.ready(), "models": c.items.len(), "stock_only": c.export_error.is_some(), "stock": c.items.iter().filter(|i| i.pack == crate::stock::PACK).count(), "addons": c.items.iter().filter(|i| i.pack == crate::catalog::ADDON_PACK).count(), "addons_shown": c.items.iter().filter(|i| i.pack == crate::catalog::ADDON_PACK && !i.banned).count(), "sources": c.sources().into_iter().map(|(k, n)| json!([k, n])).collect::<Vec<_>>(), "thumbs_pending": c.pending_thumbs(), "thumbs_rendered": c.rendered, "tags": match c.tag_state { crate::catalog::TagState::Idle => "idle", crate::catalog::TagState::Running => "running", crate::catalog::TagState::Done(..) => "done" }, "thumbs_ready": c.thumbs.values().filter(|s| matches!(s, crate::catalog::ThumbState::Ready(_))).count()});
     }
     if world.contains_resource::<Editor>() {
         v["layers"] = layers_json(world);
         v["groups"] = json!(world.resource::<tools::Groups>().list.len());
-        v["clipboard"] = json!(world.resource::<tools::Clip>().ents.len());
+        v["clipboard"] = json!(world.resource::<tools::Clip>().count());
         v["figures"] = json!(world.resource::<tools::Figures>().0.len());
     }
     v["env"] = world.resource::<crate::env::EnvState>().info.clone();
@@ -1376,6 +1430,29 @@ fn status(world: &mut World) -> Value {
     if let Some(l) = world.get_resource::<crate::lit::Lit>() {
         v["light"] = json!({"mode": l.mode.label(), "overlay": l.overlay, "quality": l.quality, "status": crate::lit::status(l), "error": l.error, "exposure": l.exposure, "brighter": l.brighter, "lift": l.lift(), "farz": l.farz, "busy": l.busy(), "bsp": l.bake.as_ref().map(|b| b.path.display().to_string()), "moons": moons, "shadow_lights": shadow_lights, "shadow_cap": l.shadow_cap, "glows": glows});
     }
+    let req_preview = world
+        .get_resource::<crate::lit::Lit>()
+        .map_or(crate::material::MaterialPreview::Ordinary, |l| l.material_preview);
+    let (app_preview, preview_busy, supported, active) = world
+        .get_resource::<crate::assets::Lib>()
+        .map_or((crate::material::MaterialPreview::Ordinary, false, 0, 0), |lib| {
+            (
+                lib.preview_applied,
+                lib.preview_busy() || lib.preview_applied != req_preview,
+                lib.supported_dx12_count(),
+                lib.active_dx12_count(),
+            )
+        });
+    v["material_preview"] = json!({
+        "requested": req_preview.code(),
+        "requested_label": req_preview.label(),
+        "applied": app_preview.code(),
+        "applied_label": app_preview.label(),
+        "busy": preview_busy,
+        "relief": world.resource::<crate::settings::Settings>().material_relief,
+        "supported": supported,
+        "active": active,
+    });
     if let Some(r) = world.get_resource::<crate::Restore>() {
         v["restore_offer"] = json!({"file": r.file.display().to_string(), "age_min": r.age_min, "same_map": r.same, "changes": r.count(), "brushes": r.solids.len(), "world": r.world.len()});
     }
@@ -1496,21 +1573,36 @@ fn model_static(world: &mut World, model: &str) -> Result<(bool, bool), String> 
     Ok((info.static_prop, info.physics_only))
 }
 
-/// The class a prop of this model may use; asking for prop_static on a model without $staticprop, or on one
-/// vbsp keeps for physics only, is refused.
-pub(crate) fn prop_class(world: &mut World, model: &str, wanted: Option<&str>) -> Result<String, String> {
-    let (st, phys) = model_static(world, model)?;
+fn prop_class_for(model: &str, st: bool, phys: bool, wanted: Option<&str>) -> Result<String, String> {
     match wanted {
-        Some("prop_static") if !st => Err(format!(
+        Some(c) if c.eq_ignore_ascii_case("prop_static") && !st => Err(format!(
             "{model} has no $staticprop: as prop_static it would stand in its bind pose in game; use prop_dynamic"
         )),
-        Some("prop_static") if phys => Err(format!(
+        Some(c) if c.eq_ignore_ascii_case("prop_static") && phys => Err(format!(
             "{model} is a physics model (prop_data): vbsp deletes it as prop_static; use prop_physics"
         )),
         Some(c) => Ok(c.to_string()),
         None if phys => Ok("prop_physics".to_string()),
         None => Ok(if st { "prop_static" } else { "prop_dynamic" }.to_string()),
     }
+}
+
+/// Promotes a marked stationary `prop_dynamic_override` to native `prop_static` on model
+/// replacement only when both the new model and the entity's per-instance fields are native-static
+/// compatible.
+fn maybe_promote_still_override(e: &mut Ent, info: &scene::ModelInfo) {
+    if crate::things::is_still_override(e) && crate::things::can_native_static_ent(e, info) {
+        e.set("classname", "prop_static".to_string());
+        e.remove(crate::things::STILL_KEY);
+        editor::fix_scale_key(e);
+    }
+}
+
+/// The class a prop of this model may use; asking for prop_static on a model without $staticprop, or on one
+/// vbsp keeps for physics only, is refused.
+pub(crate) fn prop_class(world: &mut World, model: &str, wanted: Option<&str>) -> Result<String, String> {
+    let (st, phys) = model_static(world, model)?;
+    prop_class_for(model, st, phys, wanted)
 }
 
 /// Where the view centre meets the ground, in Bevy space.
@@ -1525,21 +1617,25 @@ fn places(world: &World) -> Vec<(String, [f32; 3], [f32; 2])> {
     world.resource::<crate::Places>().0.clone()
 }
 
-/// Delete, copy, hide and set down act on the brushes when they are what is selected.
+/// Delete, duplicate, hide, move and ground route through brushes when brushes (alone or mixed with
+/// point entities) are selected so everything moves, copies or deletes in one atomic undo step.
 fn brush_route(world: &World, a: &Action) -> Option<crate::brushes::BrushReq> {
-    let on = world.get_resource::<crate::brushes::BrushSel>().is_some_and(|s| !s.ids.is_empty()) && world.get_resource::<Selection>().is_some_and(|s| s.ids.is_empty());
-    if !on {
+    let has_brushes = world.get_resource::<crate::brushes::BrushSel>().is_some_and(|s| !s.ids.is_empty());
+    if !has_brushes {
         return None;
     }
+    let has_ents = world.get_resource::<Selection>().is_some_and(|s| !s.ids.is_empty());
     let op = match a {
         Action::Delete { ids: None } => "delete",
         Action::Duplicate { ids: None, .. } => "duplicate",
         Action::Hide { ids: None } => "hide",
-        Action::Ground { ids: None } => "ground",
+        Action::Move { ids: None, delta: Some(_), to: None } => "move",
+        Action::Ground { ids: None } if !has_ents => "ground",
         _ => return None,
     };
     let delta = match a {
         Action::Duplicate { offset: Some(o), .. } => Some([o[0] as f64, o[1] as f64, o[2] as f64]),
+        Action::Move { delta: Some(d), .. } => Some([d[0] as f64, d[1] as f64, d[2] as f64]),
         _ => None,
     };
     Some(crate::brushes::BrushReq { op: op.into(), delta, ..Default::default() })
@@ -1555,9 +1651,22 @@ pub(crate) fn replaces_map(a: &Action) -> bool {
     }
 }
 
+/// Actions that open another map in its own tab without forcing the current Online session out.
+fn opens_in_tab(a: &Action) -> bool {
+    use crate::app::{AppReq, DialogKind};
+    match a {
+        Action::NewMap(r) => !r.force,
+        Action::App(r) => matches!(
+            r,
+            AppReq::Open { force: false, .. } | AppReq::DialogResult { kind: DialogKind::Open, path: Some(_) }
+        ),
+        _ => false,
+    }
+}
+
 /// An action run at once, outside the queue: a typed number written before what comes next sees the map.
 pub fn run_now(world: &mut World, action: Action) {
-    if let Some(job) = execute(world, Pending { action, reply: None }) {
+    if let Some(job) = execute(world, Pending { action, reply: None, from_view: false }) {
         let mut a = world.resource_mut::<Actions>();
         if a.job.is_none() {
             a.job = Some(job);
@@ -1608,8 +1717,13 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
     if matches!(&action, Action::App(crate::app::AppReq::OpenShared { .. })) {
         if !client::is_shared_copy(world, &action) { return None; }
     } else if crate::collab::active(world) && replaces_map(&action) {
-        finish(world, p, Err("Чтобы сменить карту, выберите в меню «Онлайн» пункт «Закрыть комнату…» или «Отключиться…».".into()));
-        return None;
+        if !(opens_in_tab(&action) && crate::tabs::can_park(world)) {
+            if p.from_view && matches!(&action, Action::App(crate::app::AppReq::Close { .. })) {
+                crate::collab::room::ask_leave_or_stop(world);
+            }
+            finish(world, p, Err("Чтобы сменить карту, выберите в меню «Онлайн» пункт «Закрыть комнату…» или «Отключиться…».".into()));
+            return None;
+        }
     }
     if let Some(text) = crate::drop::refuses(world, &action) {
         crate::ui::modebar::say(world, text.clone(), None);
@@ -1758,7 +1872,18 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 crate::start_reload(world, path);
                 return Some(Job::Reopen { pending: p });
             }
-            crate::app::AppOut::Then(action) => return execute(world, Pending { action, reply: p.reply }),
+            crate::app::AppOut::Then(action) => return execute(world, Pending { action, reply: p.reply, from_view: p.from_view }),
+        },
+        Action::Tabs(req) => match crate::tabs::execute(world, req) {
+            crate::tabs::Out::Done(r) => r,
+            crate::tabs::Out::Load(path) => {
+                let mut s = world.resource_mut::<crate::app::Session>();
+                s.error = None;
+                s.opening = Some(path.clone());
+                crate::start_reload(world, path);
+                return Some(Job::Reopen { pending: p });
+            }
+            crate::tabs::Out::Then(action) => return execute(world, Pending { action, reply: p.reply, from_view: p.from_view }),
         },
         Action::SaveAs(r) => crate::app::save_as(world, &r.path),
         Action::Recent(r) => crate::app::recent_cmd(world, r),
@@ -1789,25 +1914,40 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             }
             Ok(crate::plainbuild::settings_json(world))
         }
-        Action::NewMap(r) => match crate::app::newmap::make(&r) {
-            Ok((_, info)) if r.dry => Ok(info),
-            Ok((path, _)) => {
-                world.resource_mut::<crate::app::Session>().new_map = false;
-                if r.relief.as_deref() == Some("image") {
-                    crate::heightmap::open_after_load();
+        Action::NewMap(r) => {
+            // reuse the loaded VFS only when the open project adds no extra mounts; ensure_own_in skips its project overlay
+            let has_mounts = world
+                .get_resource::<crate::app::project::ProjectState>()
+                .and_then(|p| p.get())
+                .is_some_and(|l| !l.proj.mounts.is_empty());
+            let vfs = (!has_mounts).then(|| world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone())).flatten();
+            match crate::app::newmap::make_with(&r, vfs.as_deref()) {
+                Ok((_, info)) if r.dry => Ok(info),
+                Ok((path, _)) => {
+                    world.resource_mut::<crate::app::Session>().new_map = false;
+                    if r.relief.as_deref() == Some("image") {
+                        crate::heightmap::open_after_load();
+                    }
+                    let action = Action::App(crate::app::AppReq::Open { path, force: r.force });
+                    return execute(world, Pending { action, reply: p.reply, from_view: p.from_view });
                 }
-                let action = Action::App(crate::app::AppReq::Open { path, force: r.force });
-                return execute(world, Pending { action, reply: p.reply });
+                Err(e) => {
+                    world.resource_mut::<crate::app::Session>().new_map_error = Some(e.clone());
+                    Err(e)
+                }
             }
-            Err(e) => {
-                world.resource_mut::<crate::app::Session>().new_map_error = Some(e.clone());
-                Err(e)
-            }
-        },
+        }
         // a shared map is written by its server
         Action::Save { path: None } if crate::collab::active(world) => crate::collab::client::request_save(world),
         Action::Collab(r) => crate::collab::client::request(world, r),
-        Action::Save { path: None } if crate::app::is_plain(world) => crate::app::save_plain(world),
+        Action::Save { path: None } if crate::app::is_plain(world) => {
+            let r = crate::app::save_plain(world);
+            let quit = std::mem::take(&mut world.resource_mut::<Actions>().quit_after_save);
+            if r.is_ok() && quit {
+                world.resource_mut::<Actions>().push(Action::Quit);
+            }
+            r
+        }
         Action::Save { path } => match save(world, path) {
             Ok(Some((written, proc, forget))) => {
                 return Some(Job::Script { pending: p, proc, kind: ScriptKind::Save { written, forget } });
@@ -1912,27 +2052,72 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             if !remove && !toggle {
                 crate::modes::follow(world, &ed_ok, &[]);
             }
-            let ed_ok = if exact { ed_ok } else { group_note(world, ed_ok, remove) };
-            let mut sel = world.resource_mut::<Selection>();
-            if clear {
-                sel.ids.clear();
-            }
-            if add {
-                sel.ids.extend(ed_ok);
-            } else if remove {
-                for id in ed_ok {
-                    sel.ids.remove(&id);
-                }
-            } else if toggle {
-                for id in ed_ok {
-                    if !sel.ids.remove(&id) {
-                        sel.ids.insert(id);
+            let expanded = if exact {
+                ed_ok
+            } else {
+                let mut v = group_note(world, ed_ok, remove);
+                let doc = &world.resource::<Editor>().doc;
+                for id in v.clone() {
+                    if let Some(sid) = crate::modeldoor::solid_of_model(doc, id) {
+                        if !v.contains(&sid) {
+                            v.push(sid);
+                        }
                     }
                 }
-            } else if !clear || !ed_ok.is_empty() {
-                sel.ids = ed_ok.into_iter().collect();
+                v
+            };
+            let (pts, sols) = tools::split_members(&world.resource::<Editor>().doc, &expanded);
+            let has_brushes = world.contains_resource::<crate::brushes::Brushes>();
+            if clear {
+                world.resource_mut::<Selection>().ids.clear();
             }
-            Ok(json!({"selection": sel.ids.iter().collect::<Vec<_>>()}))
+            if add {
+                world.resource_mut::<Selection>().ids.extend(pts);
+                if has_brushes && !sols.is_empty() {
+                    crate::brushes::select(world, sols.clone(), true, sols.first().copied(), None);
+                }
+            } else if remove {
+                {
+                    let mut sel = world.resource_mut::<Selection>();
+                    for id in &pts {
+                        sel.ids.remove(id);
+                    }
+                }
+                if has_brushes && !sols.is_empty() {
+                    crate::brushes::deselect(world, &sols);
+                }
+            } else if toggle {
+                let all_on = (!pts.is_empty() || !sols.is_empty())
+                    && pts.iter().all(|id| world.resource::<Selection>().ids.contains(id))
+                    && (!has_brushes || sols.iter().all(|id| world.resource::<crate::brushes::BrushSel>().ids.contains(id)));
+                if all_on {
+                    {
+                        let mut sel = world.resource_mut::<Selection>();
+                        for id in &pts {
+                            sel.ids.remove(id);
+                        }
+                    }
+                    if has_brushes && !sols.is_empty() {
+                        crate::brushes::deselect(world, &sols);
+                    }
+                } else {
+                    world.resource_mut::<Selection>().ids.extend(pts);
+                    if has_brushes && !sols.is_empty() {
+                        crate::brushes::select(world, sols.clone(), true, sols.first().copied(), None);
+                    }
+                }
+            } else if !clear || !pts.is_empty() || !sols.is_empty() {
+                if has_brushes {
+                    crate::brushes::select(world, Vec::new(), false, None, None);
+                    if !sols.is_empty() {
+                        crate::brushes::select(world, sols.clone(), true, sols.first().copied(), None);
+                    }
+                }
+                world.resource_mut::<Selection>().ids = pts.into_iter().collect();
+            }
+            let sel_out: Vec<u64> = world.resource::<Selection>().ids.iter().copied().collect();
+            let brush_out: Vec<u64> = world.get_resource::<crate::brushes::BrushSel>().map(|b| b.ids.iter().copied().collect()).unwrap_or_default();
+            Ok(json!({"selection": sel_out, "brushes": brush_out}))
         }
         Action::Raycast { from: Some(f), dir: Some(d), ground: true, .. } => (|| {
             let o = [f[0] as f64, f[1] as f64, f[2] as f64];
@@ -2054,6 +2239,18 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                             e.set("classname", c);
                             editor::fix_scale_key(&mut e);
                         }
+                    } else if crate::modeldoor::controller_of(&world.resource::<Editor>().doc, *id).is_some() {
+                        if let Some(info) = editor::model_info(world, &m) {
+                            let want = crate::modeldoor::visual_prop_class(&info);
+                            if !e.class().eq_ignore_ascii_case(want) {
+                                e.set("classname", want.to_string());
+                                editor::fix_scale_key(&mut e);
+                            }
+                        }
+                    } else if crate::things::is_still_override(&e) {
+                        if let Some(info) = editor::model_info(world, &m) {
+                            maybe_promote_still_override(&mut e, &info);
+                        }
                     }
                     if skin.is_none() {
                         let have: usize = e.get("skin").and_then(|s| s.trim().parse().ok()).unwrap_or(0);
@@ -2075,9 +2272,13 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                     e.set("skin", s.to_string());
                 }
                 if let Some(kv) = &kv {
+                    let mut class_changed = false;
                     for (k, v) in kv {
                         if k.eq_ignore_ascii_case("id") {
                             return Err("id cannot be set".into());
+                        }
+                        if k.eq_ignore_ascii_case("classname") {
+                            class_changed = true;
                         }
                         if v.is_null() {
                             e.remove(k);
@@ -2085,7 +2286,11 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                             e.set(k, val_str(v));
                         }
                     }
+                    if class_changed {
+                        editor::fix_scale_key(&mut e);
+                    }
                 }
+                crate::things::sanitize_still_marker(&mut e);
                 // swapped materials name the textures of the old model: another model starts with its own
                 if before.1.as_deref().map(crate::vfs::normalize) != e.get("model").map(crate::vfs::normalize) {
                     for k in crate::slots::keys_of(&e) {
@@ -2226,6 +2431,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             }
             Ok(r)
         })(),
+        Action::Duplicate { ids: None, offset: None } if crate::repeat::shown(world).again => crate::repeat::again_once(world).unwrap_or_else(|| Err("Нечего повторить".into())),
         Action::Duplicate { ids, offset } => (|| {
             let ids = target_ids(world, &ids)?;
             let off = match offset {
@@ -2265,6 +2471,19 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 ids.iter().any(|id| !crate::mechcount::counts_for(&ix, *id).is_empty())
             };
             let mut r = edited(world, "Копия", states)?;
+            let pair_solids: Vec<u64> = {
+                let doc = &world.resource::<Editor>().doc;
+                new_ids.iter().filter_map(|id| crate::modeldoor::solid_of_model(doc, *id)).collect()
+            };
+            if !pair_solids.is_empty() {
+                if world.contains_resource::<crate::brushes::Brushes>() {
+                    crate::brushes::select(world, pair_solids, false, None, None);
+                } else if let Some(mut bs) = world.get_resource_mut::<crate::brushes::BrushSel>() {
+                    bs.ids = pair_solids.into_iter().collect();
+                    bs.seed = None;
+                    bs.reach = None;
+                }
+            }
             world.resource_mut::<Selection>().ids = new_ids.iter().copied().collect();
             crate::repeat::copied_things(ids.clone(), new_ids);
             if counted && r.is_object() {
@@ -2283,7 +2502,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             crate::mechcount::tidy(world)?;
             Ok(r)
         })(),
-        Action::Place { model, class, pos, angles, skin, ground, color, brightness, kv } => (|| {
+        Action::Place { model, class, pos, angles, skin, ground, color, brightness, kv, cut } => (|| {
             let at_bevy = match pos {
                 Some(p) => Vec3::from_array(to_bevy32(p)),
                 None => view_ground(world).ok_or("the view centre does not point at the ground")?,
@@ -2323,7 +2542,25 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 }
             }
             let id = world.resource_mut::<Editor>().doc.alloc_id();
-            edited(world, "Новая вещь", vec![(id, Some(e.clone()))])?;
+            // pushed into a wall: the model and its opening are one step
+            let mut refused = None;
+            let opened = if cut == Some(true) && !ground && model.is_some() {
+                match crate::modelcut::cut_with(world, id, &e) {
+                    Ok(v) => v,
+                    Err(why) => {
+                        refused = Some(why);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if opened.is_none() {
+                edited(world, "Новая вещь", vec![(id, Some(e.clone()))])?;
+            }
+            if let Some(why) = &refused {
+                crate::ui::toast(world, &format!("Проём не прорезан: {why}"));
+            }
             // only a prop is set down; the step is part of the same undo
             if ground && model.is_some() {
                 let skip: HashSet<u64> = [id].into_iter().collect();
@@ -2348,7 +2585,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             }
             world.resource_mut::<Selection>().ids = [id].into_iter().collect();
             let e = get_ent(world, id);
-            Ok(json!({"id": id, "entity": ent_json(id, &e, world)}))
+            Ok(json!({"id": id, "entity": ent_json(id, &e, world), "opening": opened, "refused": refused}))
         })(),
         Action::Hide { ids } => (|| {
             let ids = target_ids(world, &ids)?;
@@ -2394,7 +2631,17 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         Action::Focus { ids } => (|| {
             let ids = match ids {
                 Some(v) if !v.is_empty() && v.iter().all(|id| world.resource::<Editor>().doc.solid(*id).is_some() || world.resource::<Editor>().doc.get(*id).is_some()) => v,
-                other => target_ids(world, &other)?,
+                Some(v) => target_ids(world, &Some(v))?,
+                None => {
+                    let mut all: Vec<u64> = world.resource::<Selection>().ids.iter().copied().collect();
+                    if let Some(b) = world.get_resource::<crate::brushes::BrushSel>() {
+                        all.extend(b.ids.iter().copied());
+                    }
+                    if all.is_empty() {
+                        return Err("nothing selected".into());
+                    }
+                    all
+                }
             };
             focus_ids(world, &ids)
         })(),
@@ -2525,16 +2772,37 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             Ok(json!({"selected": sel.ids.len(), "found": found.len()}))
         })(),
         Action::Group { ids, ungroup } => (|| {
-            let ids = target_ids(world, &ids)?;
-            tools::group(world, &ids, ungroup)
+            let list: Vec<u64> = match ids {
+                Some(v) => {
+                    let doc = &world.resource::<Editor>().doc;
+                    for id in &v {
+                        if !doc.is_point(*id) && doc.solid(*id).is_none() {
+                            return Err(format!("no entity or brush {id}"));
+                        }
+                    }
+                    v
+                }
+                None => {
+                    let mut all: Vec<u64> = world.resource::<Selection>().ids.iter().copied().collect();
+                    if let Some(b) = world.get_resource::<crate::brushes::BrushSel>() {
+                        all.extend(b.ids.iter().copied());
+                    }
+                    all
+                }
+            };
+            if list.is_empty() {
+                return Err("nothing selected".into());
+            }
+            tools::group(world, &list, ungroup)
         })(),
-        Action::Copy { ids } => (|| {
-            let ids = target_ids(world, &ids)?;
-            tools::copy(world, &ids)
-        })(),
+        Action::Copy { ids, brushes } => crate::mapclip::copy(world, ids, brushes).map(|r| r.0),
+        Action::Cut => match crate::mapclip::cut(world) {
+            Ok((_, delete)) => return execute(world, Pending { action: delete, reply: p.reply, from_view: p.from_view }),
+            Err(e) => Err(e),
+        },
         Action::Paste { pos } => (|| {
             let at = at_or_view(world, pos)?;
-            tools::paste(world, at)
+            crate::mapclip::paste(world, at)
         })(),
         Action::Measure { a, b, ids } => (|| match (a, b, ids) {
             (Some(a), Some(b), _) => Ok(tools::measure(a, b)),
@@ -2599,32 +2867,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             let doc_path = world.resource::<Editor>().doc.path.clone();
             let out = match (r.same, apply) {
                 (true, true) => {
-                    let n = r.count();
-                    let label = "Восстановление несохранённого";
-                    // a material no brush of the saved map has is not loaded: without this the brushes that
-                    // come back have no faces
-                    let mats: std::collections::BTreeSet<String> = r
-                        .solids
-                        .iter()
-                        .filter_map(|(_, t, _)| t.as_deref())
-                        .flat_map(|t| t.lines())
-                        .filter_map(|l| {
-                            let p: Vec<&str> = l.split('"').collect();
-                            (p.len() >= 5 && p[1] == "material").then(|| p[3].to_string())
-                        })
-                        .collect();
-                    for m in &mats {
-                        crate::brushes::ensure_material(world, m);
-                    }
-                    if !r.states.is_empty() || !r.solids.is_empty() {
-                        editor::apply_mixed(world, label, r.states, r.solids)?;
-                    }
-                    if !r.heads.is_empty() {
-                        editor::apply_full(world, label, Vec::new(), r.heads, None)?;
-                    }
-                    for (k, v) in r.world {
-                        editor::apply_world_key(world, label, &k, v)?;
-                    }
+                    let n = crate::lay_back(world, "Восстановление несохранённого", crate::Changes { states: r.states, solids: r.solids, heads: r.heads, world: r.world, cordons: None })?;
                     crate::crashcopy::adopt(&r.file, &doc_path);
                     crate::wlog!("несохранённая работа восстановлена: {} изменений", n);
                     json!({"restored": n})
@@ -2721,7 +2964,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                     .map(|i| {
                         json!({"model": i.path, "title": c.display(&i.path), "pack": i.pack_title, "cat": i.cat, "cat_label": i.cat_label, "static": i.static_prop,
                                "class": if i.static_prop {"prop_static"} else {"prop_dynamic"}, "hidden_by_default": i.banned || i.cat == "sky",
-                               "on_map": i.on_map, "favorite": c.favorites.contains(&i.path)})
+                               "on_map": i.on_map, "favorite": c.favorites.contains(&i.path), "why": c.why(&i.path, query.as_deref().unwrap_or(""))})
                     })
                     .collect();
                 let cats: Vec<Value> = c.cats.iter().chain(c.bans.iter()).map(|x| json!({"code": x.code, "label": x.label})).collect();
@@ -2786,6 +3029,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                         let v = n.json();
                         match n.save() {
                             Ok(()) => {
+                                crate::settings::set_material_relief(n.material_relief);
                                 *world.resource_mut::<crate::settings::Settings>() = n;
                                 Ok(json!({"settings": v, "file": crate::settings::file()}))
                             }
@@ -2823,7 +3067,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                         Ok(json!({"done": n, "ui": true}))
                     } else {
                         match crate::cmds::to_action(world, d.cmd) {
-                            Some(a) => return execute(world, Pending { action: a, reply: p.reply }),
+                            Some(a) => return execute(world, Pending { action: a, reply: p.reply, from_view: p.from_view }),
                             None => Ok(json!({"done": n})),
                         }
                     }
@@ -3139,9 +3383,15 @@ fn group_note(world: &mut World, ids: Vec<u64>, remove: bool) -> Vec<u64> {
         return all;
     }
     let mut other: Vec<crate::modes::Thing> = Vec::new();
-    for id in all.iter().filter(|id| !ids.contains(id) && !crate::modes::ent_ok(world, **id)) {
-        if let Some(t) = crate::modes::ent_thing(world, *id).filter(|t| !other.contains(t)) {
-            other.push(t);
+    for id in all.iter().filter(|id| !ids.contains(id)) {
+        if world.resource::<Editor>().doc.solid(*id).is_some() {
+            if !crate::modes::brush_ok(world, *id) && !other.contains(&crate::modes::Thing::Block) {
+                other.push(crate::modes::Thing::Block);
+            }
+        } else if !crate::modes::ent_ok(world, *id) {
+            if let Some(t) = crate::modes::ent_thing(world, *id).filter(|t| !other.contains(t)) {
+                other.push(t);
+            }
         }
     }
     if !other.is_empty() {
@@ -3402,7 +3652,7 @@ pub fn run_actions(world: &mut World) {
     if ready && world.resource::<Actions>().pic.is_none() {
         if let Some(action) = world.resource_mut::<Actions>().pic_req.take() {
             let (tx, _) = mpsc::channel();
-            let job = execute(world, Pending { action, reply: Some(tx) });
+            let job = execute(world, Pending { action, reply: Some(tx), from_view: false });
             world.resource_mut::<Actions>().pic = job;
         }
     }
@@ -3433,8 +3683,13 @@ pub fn run_actions(world: &mut World) {
             crate::ui::typing::flush(world);
         }
         let Some(front) = world.resource::<Actions>().queue.front().map(|p| p.action.needs_scene()) else { return };
-        let ready = world.resource::<Loaded>().done && world.get_resource::<Editor>().is_some();
-        let failed = world.resource::<Loaded>().error.clone().or_else(|| world.contains_resource::<crate::app::NoMap>().then(|| "no map is open".to_string()));
+        let has_open_map = world.get_resource::<Editor>().is_some() && !world.contains_resource::<crate::app::NoMap>();
+        let ready = world.resource::<Loaded>().done && has_open_map;
+        let failed = if has_open_map {
+            None
+        } else {
+            world.resource::<Loaded>().error.clone().or_else(|| world.contains_resource::<crate::app::NoMap>().then(|| "no map is open".to_string()))
+        };
         if front && !ready && failed.is_none() {
             return;
         }
@@ -3457,5 +3712,96 @@ pub fn run_actions(world: &mut World) {
             world.resource_mut::<Actions>().job = Some(job);
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod map_change_tests {
+    use super::*;
+
+    #[test]
+    fn a_confirm_pressed_for_the_old_map_does_not_run_on_the_new_one() {
+        let mut a = Actions::new(Duration::ZERO);
+        // «Удалить» confirmed while the next map was opening: it waits behind the load
+        a.push(Action::Delete { ids: Some(vec![12, 13]) });
+        a.push(Action::Tabs(crate::tabs::TabsReq::LessonOver));
+        let (tx, _rx) = mpsc::channel();
+        a.queue.push_back(Pending { action: Action::Delete { ids: Some(vec![12]) }, reply: Some(tx), from_view: false });
+        assert_eq!(a.drop_old_map(), 1);
+        // the tabs request needs no map, the control port's command is the check's own
+        assert_eq!(a.queue.len(), 2);
+        assert!(a.queue.iter().all(|p| !(p.from_view && matches!(p.action, Action::Delete { .. }))));
+    }
+
+    #[test]
+    fn prop_class_keeps_strict_static_guard_and_allows_dynamic_override() {
+        assert!(prop_class_for("models/anim.mdl", false, false, Some("prop_static")).is_err());
+        assert!(prop_class_for("models/barrel.mdl", true, true, Some("prop_static")).is_err());
+        assert_eq!(
+            prop_class_for("models/anim.mdl", false, false, Some("prop_dynamic_override")).as_deref(),
+            Ok("prop_dynamic_override")
+        );
+        assert_eq!(
+            prop_class_for("models/barrel.mdl", true, true, Some("prop_dynamic_override")).as_deref(),
+            Ok("prop_dynamic_override")
+        );
+        assert_eq!(
+            prop_class_for("models/rock.mdl", true, false, Some("prop_static")).as_deref(),
+            Ok("prop_static")
+        );
+        assert_eq!(prop_class_for("models/rock.mdl", true, false, None).as_deref(), Ok("prop_static"));
+        assert_eq!(prop_class_for("models/barrel.mdl", true, true, None).as_deref(), Ok("prop_physics"));
+    }
+
+    #[test]
+    fn model_replacement_keeps_still_override_when_instance_has_nonstatic_exception() {
+        let static_info = scene::ModelInfo {
+            ok: true,
+            static_prop: true,
+            physics_only: false,
+            pose_preview: crate::model::PosePreview::Pending,
+            skins: 1,
+            min: Vec3::ZERO,
+            max: Vec3::ONE,
+            rest_lift: 0.0,
+            tris: 12,
+            lods: 1,
+            card_share: 0.0,
+            error: None,
+            textures: vec![],
+            part_tex: vec![],
+        };
+
+        let mut with_body = Ent {
+            kv: vec![
+                ("classname".into(), "prop_dynamic_override".into()),
+                ("model".into(), "models/props/new.mdl".into()),
+                ("modelscale".into(), "1.5".into()),
+                ("body".into(), "2".into()),
+                (crate::things::STILL_KEY.into(), "1".into()),
+            ],
+            subs: String::new(),
+        };
+        maybe_promote_still_override(&mut with_body, &static_info);
+        assert_eq!(with_body.class(), "prop_dynamic_override");
+        assert_eq!(with_body.get(crate::things::STILL_KEY), Some("1"));
+        assert_eq!(with_body.get("body"), Some("2"));
+        assert_eq!(with_body.get("modelscale"), Some("1.5"));
+
+        let mut plain = Ent {
+            kv: vec![
+                ("classname".into(), "prop_dynamic_override".into()),
+                ("model".into(), "models/props/new.mdl".into()),
+                ("modelscale".into(), "1.5".into()),
+                ("skin".into(), "1".into()),
+                (crate::things::STILL_KEY.into(), "1".into()),
+            ],
+            subs: String::new(),
+        };
+        maybe_promote_still_override(&mut plain, &static_info);
+        assert_eq!(plain.class(), "prop_static");
+        assert_eq!(plain.get(crate::things::STILL_KEY), None);
+        assert_eq!(plain.get("uniformscale"), Some("1.5"));
+        assert_eq!(plain.get("modelscale"), None);
     }
 }

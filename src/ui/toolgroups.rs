@@ -148,6 +148,7 @@ pub static TOOLS: &[ToolDef] = &[
     tm("build.wall", Group::Build, Cmd::ToolBuild, Icon::BuildWall, "Стена", "{mouse:drag} по земле — стена; {mouse:left} по точкам — цепочка стен", true, "wall"),
     tm("build.floor", Group::Build, Cmd::ToolBuild, Icon::BuildFloor, "Пол", "{mouse:left} внутри стен — пол на всю комнату; {mouse:drag} — прямоугольник", false, "floor"),
     tm("build.ceiling", Group::Build, Cmd::ToolBuild, Icon::BuildCeiling, "Потолок", "{mouse:left} внутри стен — потолок под их верхом; {mouse:drag} — прямоугольник", false, "ceiling"),
+    t("tool.cut", Group::Build, Cmd::ToolCut, Icon::ToolCut, "Проём / вырез", "Дверь, окно, отверстие или дыра своей формы в стене или любом блоке; как именно — на карточке справа", true, false),
     tm("build.opening", Group::Build, Cmd::ToolBuild, Icon::BuildOpening, "Проём", "Дверь, окно, арка или ворота в стене или в любом блоке", true, "opening"),
     tm("build.roof", Group::Build, Cmd::ToolBuild, Icon::BuildRoof, "Крыша", "{mouse:left} по комнате — крыша на её стены; две комнаты буквой Г или Т получают одну крышу", true, "roof"),
     tm("build.stairs", Group::Build, Cmd::ToolBuild, Icon::BuildStairs, "Лестница", "Зажмите {mouse:left} внизу и тяните вверх — прямая лестница на этаж; если тянуть к двери — до её порога", true, "stairs"),
@@ -179,6 +180,7 @@ pub static TOOLS: &[ToolDef] = &[
     t("world.panel", Group::Light, Cmd::WorldPanel, Icon::World, "Мир", "Ночь, луна, туман и небо всей карты", true, false),
     t("tool.thing", Group::Game, Cmd::ToolThing, Icon::GroupObjects, "Объекты", "Каталог всего, что ставят для игры: игрок, свет, вещи, существа, оружие, звук, зоны, двери — выберите и {mouse:left} по месту", true, false),
     t("opt.heavy", Group::Opt, Cmd::Heavy, Icon::Heavy, "Тяжёлое", "Что нагружает карту и как облегчить", true, false),
+    t("opt.overlap", Group::Opt, Cmd::OptOverlap, Icon::OptOverlap, "Друг в друге", "Найти блоки, которые заходят один в другой: обрезать спрятанное, убрать лишнее", true, false),
     t("opt.hidden", Group::Opt, Cmd::OptHidden, Icon::OptHidden, "Грани", "Найти стороны блоков, которых не видно, и закрасить их «пустотой»", true, false),
     t("opt.detail", Group::Opt, Cmd::OptDetail, Icon::OptDetail, "Детали", "Найти мелкие блоки в стенах и сделать их деталью: карта считается проще", true, false),
     t("opt.portal", Group::Opt, Cmd::OptPortal, Icon::OptPortal, "Порталы", "Найти двери, где портал не даст рисовать комнату за закрытой дверью", true, false),
@@ -201,8 +203,44 @@ pub fn def(id: &str) -> Option<&'static ToolDef> {
     TOOLS.iter().find(|d| d.id == id)
 }
 
+/// Rows shown on the strip as one entry: (row, entry). Each keeps its id, command and lit state, so keys,
+/// the command search, lessons and checks that name it go on working; the entry's card picks among them.
+pub static FOLDED: &[(&str, &str)] = &[("build.opening", "tool.cut"), ("tool.hole", "tool.cut"), ("tool.shapecut", "tool.cut")];
+
+/// The entry a row is shown as on the strip: itself unless folded.
+pub fn merged(id: &str) -> &str {
+    FOLDED.iter().find(|f| f.0 == id).map_or(id, |f| f.1)
+}
+
+/// The rows folded into entry `id`.
+pub fn folded_into(id: &str) -> impl Iterator<Item = &'static ToolDef> + '_ {
+    FOLDED.iter().filter(move |f| f.1 == id).filter_map(|f| def(f.0))
+}
+
+/// Tile captions of the folded rows, kept as marks on their entry's tile.
+pub fn alias_marks(id: &str) -> Vec<String> {
+    let mut v: Vec<String> = folded_into(id).map(|d| format!("tool:{}", d.label)).collect();
+    v.dedup();
+    v
+}
+
+/// The strip's rows of a group, folded rows left out.
 pub fn of(group: Group) -> impl Iterator<Item = &'static ToolDef> {
-    TOOLS.iter().filter(move |d| d.group == group)
+    TOOLS.iter().filter(move |d| d.group == group && merged(d.id) == d.id)
+}
+
+/// Every tool of a group one by one, as the guide lists them: the folded rows, not the entry they fold into.
+pub fn each(group: Group) -> impl Iterator<Item = &'static ToolDef> {
+    TOOLS.iter().filter(move |d| d.group == group && !FOLDED.iter().any(|f| f.1 == d.id))
+}
+
+/// Whether the strip's row `d` is lit for the tool in hand: its own row, or one folded into it.
+pub fn lit(d: &ToolDef, tool: &Tool, mode: Option<&str>) -> bool {
+    match holding(tool, mode) {
+        Some(h) => merged(h.id) == d.id,
+        // the frame cut-out and the cut under a model have no rows of their own: variants of «Проём / вырез»
+        None => d.id == "tool.cut" && matches!(tool, Tool::Cutout | Tool::ModelCut),
+    }
 }
 
 /// The tool of a group that has only one.
@@ -215,7 +253,8 @@ pub fn single(group: Group) -> Option<&'static ToolDef> {
 /// Whether «Простой» gives the tool a tile of its own: the first [`SIMPLE_ROW`] simple tools of its group,
 /// as [`row`] lays them out. A tool not on the strip at all counts as shown.
 pub fn in_simple(id: &str) -> bool {
-    let Some(d) = def(id) else { return true };
+    let Some(d) = def(merged(id)) else { return true };
+    let id = d.id;
     of(d.group).filter(|t| t.simple).take(SIMPLE_ROW).any(|t| t.id == id)
 }
 
@@ -336,8 +375,8 @@ const PAD: f32 = 3.0;
 const COL_GAP: f32 = 4.0;
 /// The keys panel folded to its title line, in points.
 const KEYS_TITLE_H: f32 = 36.0;
-/// Set while an open column asks the keys panel to keep to its title line (`keypanel::paint` reads it).
-pub const KEYS_GIVE_WAY: &str = "wf_keys_give_way";
+/// The place an open column claims from the keys panel while the whole group does not fit above it.
+const KEYS_GIVE_WAY: &str = "wf_keys_give_way";
 /// Cards of the view's bottom left corner, with their layers: the keys panel, the lesson cards and the chip of
 /// hidden things. The starter tiles of an empty map give way to an open column instead (`starter::system`).
 const CORNER: [(&str, egui::Order); 5] = [
@@ -363,8 +402,9 @@ impl Item {
 }
 
 /// Line heights tried in turn when the columns that fit across are still too tall: a choice must not need
-/// scrolling while any of them fits.
-const LINE_HS: [f32; 3] = [LINE_H, 24.0, 21.0];
+/// scrolling while any of them fits. The last one keeps «Строить» whole in one column at 1280×800 and 125 % under
+/// the tab strip.
+const LINE_HS: [f32; 4] = [LINE_H, 24.0, 21.0, 20.0];
 /// How far left of the middle of the view the open column ends at most: past that it sets its lines lower, then
 /// scrolls.
 const MID_CLEAR: f32 = 24.0;
@@ -490,7 +530,7 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
                 back.push(*d);
             }
         }
-        if let Some(i) = holding(tool, mode).and_then(|h| back.iter().position(|d| d.id == h.id)) {
+        if let Some(i) = holding(tool, mode).and_then(|h| back.iter().position(|d| d.id == merged(h.id))) {
             g.extra.insert(open, back[i].id);
         }
         if let Some(i) = g.extra.get(&open).and_then(|id| back.iter().position(|d| d.id == *id)) {
@@ -503,7 +543,8 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
     let held_here = holding(tool, mode).filter(|h| h.group == open);
     // a lesson step that names a tool of the group points at its line, or at «Остальные» when it is behind it
     // (opened for it, the long list would scroll the line out of sight under the keys at 1.25)
-    let named = all.iter().find(|d| crate::lessons::points_at(ctx, &format!("tool:{}", d.label))).copied();
+    // a step naming a folded tool by its old line points at the line it went into
+    let named = all.iter().find(|d| crate::lessons::points_at(ctx, &format!("tool:{}", d.label)) || alias_marks(d.id).iter().any(|m| crate::lessons::points_at(ctx, m))).copied();
     let shown: Vec<&ToolDef> = if g.more { front.iter().chain(back.iter()).copied().collect() } else { front.clone() };
     // a tool of the group in hand: the column folds to that tool's line and opens again while the pointer is on
     // it or on the tile, after a press on the tile, or while a lesson step names a tool of the group
@@ -515,8 +556,9 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
     // the pointer on the tile opens it already: a press there has to know it folds when the pointer goes
     g.folded = folds.map(|_| open);
     let folded = folds.filter(|_| !peek);
+    // folded to the line the held tool went into: «Своя форма» shows as «Проём / вырез», lit
     let shown: Vec<&ToolDef> = match folded {
-        Some(h) => vec![h],
+        Some(h) => vec![def(merged(h.id)).unwrap_or(h)],
         None => shown,
     };
     let mut items: Vec<Item> = Vec::new();
@@ -584,7 +626,8 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
     // a large interface keeps the column left of the middle, in one column: when the whole group does not fit
     // above the open keys, the keys keep to their title line while the column is open, rather than it scrolling
     let give_way = folded.is_none() && tallest(&columns(&items, fit, lowest), lowest) > room_at(low_with(false));
-    ctx.data_mut(|d| d.insert_temp(egui::Id::new(KEYS_GIVE_WAY), give_way));
+    let need = egui::Rect::from_min_max(egui::pos2(left, work.top()), egui::pos2(left + col_w, work.bottom()));
+    super::keypanel::claim(ctx, KEYS_GIVE_WAY, give_way.then_some(need));
     let low = low_with(give_way);
     let room_h = room_at(low);
     // a long group in one column runs down the whole left of the view, over the work: while more columns fit left of
@@ -602,7 +645,6 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
     let scroll = body_h > room_h;
     let outer_h = body_h.min(room_h) + 2.0 * PAD;
     let top = tile.top().min(low - 4.0 - outer_h).max(work.top() + 4.0);
-    let held = holding(tool, mode).map(|h| h.id);
     let code = open.code();
     let r = egui::Area::new(egui::Id::new("tool_group_row"))
         .order(egui::Order::Middle)
@@ -622,8 +664,11 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
                                         Item::Tool(d) => {
                                             let tip = cmds::fill(&format!("{}\n{}", cmds::tip(d.cmd, st), d.hint));
                                             let cap = line_cap(d);
-                                            let resp = line(ui, set, d.icon, d.label, &tip, held == Some(d.id), ready || d.always, col_w, lh, cap.as_ref());
+                                            let resp = line(ui, set, d.icon, d.label, &tip, lit(d, tool, mode), ready || d.always, col_w, lh, cap.as_ref());
                                             theme::mark(ui.ctx(), format!("tool:{}", d.label), resp.rect);
+                                            for m in alias_marks(d.id) {
+                                                theme::mark(ui.ctx(), m, resp.rect);
+                                            }
                                             // the line a lesson step points at is brought into sight in a scrolling column
                                             if scroll && named.is_some_and(|n| n.id == d.id) {
                                                 resp.scroll_to_me(Some(egui::Align::Center));

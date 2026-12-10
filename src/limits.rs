@@ -281,8 +281,7 @@ pub fn target_of(world: &World) -> (PathBuf, String) {
         let l = world.get_resource::<crate::app::project::ProjectState>().and_then(|s| s.get());
         if let (Some(l), Some(ed)) = (l, world.get_resource::<Editor>()) {
             let map = &ed.doc.path;
-            let name = map.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "map".into());
-            return (crate::plainbuild::out_dir(&l, map), name);
+            return (crate::plainbuild::out_dir(&l, map), crate::mapname::of(map));
         }
     }
     (out_dir(&world.resource::<crate::AppPaths>().0), TEST_NAME.to_string())

@@ -10,7 +10,7 @@ ux_keybind.py again  — the editor restarted on the settings file `bind` left (
                        the keys are still there and work; «Вернуть все как было» brings every default back, in
                        the file too.
 ux_keybind.py proof  — «Найти команду» moved from Ctrl+K / F3 to F7 by real input: «Клавиши сейчас», the status
-                       line, the hover hint of «Ещё», the last step of the lesson «Осмотреться» (the `ui` report
+                       line, the hover hint of «Ещё», the last step of the first part of «Первые шаги» (the `ui` report
                        and the text on screen) say F7; Ctrl+K and F3 no longer open the search, F7 does.
 ux_keybind.py broken — started on a settings file whose `keys` is damaged (UX_SET=set_badkeys.json): the
                        other settings are kept and every key is the default.
@@ -278,15 +278,15 @@ elif PHASE == 'proof':
     e.check(until(lambda: e.ui().get('palette') is not None, 2), 'F7 opens it')
     e.shot('proof_palette')
     e.inp({'key': 'Escape'}, frames=6)
-    # a lesson step: «Осмотреться» names the key of the search in its last step
+    # a lesson step: the last step of the first part of «Первые шаги» names the key of the search
     e.check(click('top:lessons'), 'the top bar has «Обучение»')
-    if e.check(until(lambda: e.mark('lesson:pick:look'), 10) is not None, 'the lesson list is open'):
-        click('lesson:pick:look')
+    if e.check(until(lambda: e.mark('lesson:pick:basics'), 10) is not None, 'the lesson list is open'):
+        click('lesson:pick:basics')
         lesson = lambda: e.ui().get('lesson') or {}
-        e.check(until(lambda: lesson().get('id') == 'look', 120), f'the lesson «Осмотреться» runs ({lesson()})')
+        e.check(until(lambda: lesson().get('id') == 'basics', 120), f'the lesson «Первые шаги» runs ({lesson()})')
         e.settle(20)
         for _ in range(8):
-            if lesson().get('step') == lesson().get('of', 99) - 1:
+            if lesson().get('step') == 4:
                 break
             n = lesson().get('step')
             click('lesson:skip')

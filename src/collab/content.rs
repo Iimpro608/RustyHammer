@@ -57,6 +57,40 @@ pub fn open_list(world: &mut World) {
     world.resource_mut::<Xfer>().open = true;
 }
 
+/// True when the active room already lists or has offered `rel` with bytes different from `bytes`.
+pub fn path_taken_with_other_bytes(world: &World, rel: &str, bytes: &[u8]) -> bool {
+    let Some(x) = world.get_resource::<Xfer>() else { return false };
+    if !x.live {
+        return false;
+    }
+    let key = crate::vfs::normalize(rel);
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let hash: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    if let Some(e) = x.list.get(&key) {
+        if e.refused.is_none() && e.hash != hash {
+            return true;
+        }
+    }
+    if let Some(h) = x.offered.get(&key) {
+        if !h.is_empty() && *h != hash {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+pub fn insert_test_entry(world: &mut World, path: &str, hash: &str) {
+    let key = crate::vfs::normalize(path);
+    let mut x = world.remove_resource::<Xfer>().unwrap_or_default();
+    x.live = true;
+    x.list.insert(
+        key.clone(),
+        ContentEntry { path: key, hash: hash.into(), bytes: 1, user: "test".into(), at: 0, refused: None, coming: false },
+    );
+    world.insert_resource(x);
+}
+
 pub fn add(app: &mut App) {
     app.init_resource::<Xfer>().add_systems(Update, drive.after(super::client::pump)).add_systems(bevy_egui::EguiPrimaryContextPass, ui);
 }
@@ -441,16 +475,16 @@ fn drive(world: &mut World) {
             let _ = library::set_on(&p.id, false);
         }
     }
-    let (phase, role) = {
+    let (phase, role, away) = {
         let c = world.resource::<Collab>();
-        (c.phase, c.role)
+        (c.phase, c.role, c.away())
     };
-    let live = phase == Phase::Live;
+    let live = phase == Phase::Live && !away;
     if live != world.resource::<Xfer>().live {
         if live {
             connected(world);
         } else {
-            disconnected(world, phase);
+            disconnected(world, phase, away);
         }
     }
     if !live || world.resource::<Xfer>().key.is_none() {
@@ -488,6 +522,7 @@ fn connected(world: &mut World) {
     x.source = source;
     x.out = out.clone();
     // the list came with the welcome, before the map was live: it stands
+    x.redecide = true;
     x.queue.clear();
     x.dl = None;
     x.dl_total = 0;
@@ -514,24 +549,45 @@ fn connected(world: &mut World) {
     }
 }
 
-fn disconnected(world: &mut World, phase: Phase) {
+/// Pauses content transfer immediately when parking the Online tab so server `-alt` packs
+/// do not shadow a local map's own assets.
+pub(crate) fn pause_away(world: &mut World) {
+    if !world.contains_resource::<Xfer>() {
+        return;
+    }
+    let phase = world.resource::<Collab>().phase;
+    disconnected(world, phase, true);
+}
+
+/// Whether the current room/server already registers a shared file at `rel` (case-insensitive game path).
+pub(crate) fn has_shared_path(world: &World, rel: &str) -> bool {
+    let norm = crate::vfs::normalize(rel);
+    world.get_resource::<Xfer>().is_some_and(|x| x.list.contains_key(&norm))
+}
+
+fn disconnected(world: &mut World, phase: Phase, away: bool) {
     let mut x = world.resource_mut::<Xfer>();
     x.live = false;
-    x.listed = false;
+    if !(away && phase == Phase::Live) {
+        x.listed = false;
+    }
     x.up = None;
     x.out = None;
     x.dl = None;
     x.queue.clear();
     x.deciding = None;
     x.scanning = None;
-    // a broken connection comes back on its own: the other files stay on until the session ends
-    if matches!(phase, Phase::Off | Phase::Refused) {
+    // a broken connection comes back on its own: the other files stay on until the session ends;
+    // while away on a local tab the server's `-alt` pack is switched off so it never shadows the local map
+    if away || matches!(phase, Phase::Off | Phase::Refused) {
         if let Some(alt) = x.pack_id(true).filter(|a| library::get(a).is_some_and(|p| p.m.on)) {
             let _ = library::set_on(&alt, false);
         }
+        x.boxed.clear();
+    }
+    if matches!(phase, Phase::Off | Phase::Refused) {
         x.key = None;
         x.list.clear();
-        x.boxed.clear();
     }
 }
 
@@ -756,7 +812,13 @@ fn pump_offers(world: &mut World) {
         let (models, materials, sounds, sky) = {
             let ed = world.resource::<Editor>();
             let r = crate::content::refs(&ed.doc);
-            let materials: Vec<String> = r.materials.keys().filter(|m| !m.is_empty() && !m.starts_with("tools/")).cloned().collect();
+            let mut materials: Vec<String> = r.materials.keys().filter(|m| !m.is_empty() && !m.starts_with("tools/")).cloned().collect();
+            // the ground palette's own tiles: the others need their pictures before anything is painted with them
+            for m in ed.doc.world_key(crate::paint::KEY).unwrap_or_default().split(';').map(|m| m.trim().to_ascii_lowercase()) {
+                if !m.is_empty() && !materials.contains(&m) {
+                    materials.push(m);
+                }
+            }
             (r.models.keys().cloned().collect::<Vec<_>>(), materials, r.sounds.keys().cloned().collect::<Vec<_>>(), ed.doc.world_key("skyname"))
         };
         let mut x = world.resource_mut::<Xfer>();
@@ -835,6 +897,15 @@ fn refresh(world: &mut World) {
     if arrived.iter().any(|f| f.starts_with("materials/skybox/")) {
         crate::env::reload_sky(world);
     }
+    // blends and palette tiles read the files: a material that came may pair a texture now
+    if arrived.iter().any(|f| f.starts_with("materials/")) && world.contains_resource::<crate::paint::Palette>() {
+        crate::paint::invalidate(world);
+    }
+    if arrived.iter().any(|f| f.ends_with(".vtf")) {
+        if let Some(mut lib) = world.get_resource_mut::<Lib>() {
+            lib.invalidate_tex_files(arrived.iter().filter(|f| f.ends_with(".vtf")));
+        }
+    }
     let Some(r) = world.get_resource::<Editor>().map(|e| crate::content::refs(&e.doc)) else { return };
     let pending = pending_paths(world.resource::<Xfer>());
     let touches = |files: &[String]| files.iter().any(|f| arrived.contains(f));
@@ -849,9 +920,8 @@ fn refresh(world: &mut World) {
         if !touches(&files) {
             continue;
         }
-        forget_material(world, m);
         mats_done.push(m.clone());
-        if crate::brushes::ensure_material(world, m) {
+        if crate::brushes::reload_material(world, m) {
             let solids: Vec<u64> = {
                 let ed = world.resource::<Editor>();
                 ids.iter().copied().filter(|id| ed.doc.solid(*id).is_some()).collect()
@@ -887,7 +957,7 @@ fn refresh(world: &mut World) {
         for f in files.iter().filter(|f| f.ends_with(".vmt")) {
             let name = f.trim_start_matches("materials/").trim_end_matches(".vmt");
             if !mats_done.iter().any(|d| d == name) {
-                forget_material(world, name);
+                reload_model_material(world, name);
             }
         }
         world.resource_mut::<Lib>().models.remove(m);
@@ -896,14 +966,20 @@ fn refresh(world: &mut World) {
     }
 }
 
-/// Drops a material from the loaded ones, with the marked copy models use.
-fn forget_material(world: &mut World, m: &str) {
+/// Reloads a cached material in place so existing handles on live models and brushes stay valid.
+fn reload_model_material(world: &mut World, m: &str) {
     crate::brushes::forget_material(world, m);
-    let mut lib = world.resource_mut::<Lib>();
-    let keys: Vec<String> = lib.mats.keys().filter(|k| *k == m || k.strip_prefix(m).is_some_and(|rest| rest.starts_with('\u{1}'))).cloned().collect();
-    for k in keys {
-        lib.mats.remove(&k);
+    if !world.resource::<Lib>().has_material(m) {
+        return;
     }
+    world.resource_scope(|world, mut lib: Mut<Lib>| {
+        world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
+            world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
+                let mut mats = world.resource_mut::<Assets<crate::render::WfMaterial>>();
+                lib.reload_one(m, &mut images, &mut meshes, &mut mats);
+            });
+        });
+    });
 }
 
 fn respawn(world: &mut World, ids: &[u64]) {
@@ -960,6 +1036,7 @@ fn put_box(world: &mut World, vfs: &Vfs, m: &str, ids: &[u64]) {
         ok: false,
         static_prop: true,
         physics_only: false,
+        pose_preview: crate::model::PosePreview::Pending,
         skins: 1,
         min,
         max,
@@ -973,7 +1050,7 @@ fn put_box(world: &mut World, vfs: &Vfs, m: &str, ids: &[u64]) {
     };
     let mut batch = crate::scene::AssetBatch { models: vec![(m.to_string(), crate::scene::ModelEntry { parts: vec![(mesh, vec![LOADING_MAT.to_string()])], info, bvh })], ..Default::default() };
     if !world.resource::<Lib>().mats.contains_key(LOADING_MAT) {
-        batch.materials.push((LOADING_MAT.to_string(), crate::scene::MatCpu { tex1: crate::scene::TexRef::White, tex2: None, tint: [0.45, 0.72, 1.0, 1.0], mode: crate::scene::Mode::Opaque, xf1: crate::scene::IDENT, xf2: crate::scene::IDENT, unlit: false, multiply2: false, nofog: false, bump: None, detail: None, shine: 0.0, glow: false, motion: [0.0; 3], anim: [1.0, 0.0] }));
+        batch.materials.push((LOADING_MAT.to_string(), crate::scene::MatCpu { tex1: crate::scene::TexRef::White, tex2: None, tint: [0.45, 0.72, 1.0, 1.0], mode: crate::scene::Mode::Opaque, xf1: crate::scene::IDENT, xf2: crate::scene::IDENT, unlit: false, multiply2: false, nofog: false, bump: None, envmap_mask: None, detail: None, shine: 0.0, shine_mask: crate::material::ShineMask::None, relief_spec: None, glow: false, motion: [0.0; 3], anim: [1.0, 0.0] }));
     }
     world.resource_scope(|world, mut lib: Mut<Lib>| {
         world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
@@ -1141,6 +1218,7 @@ fn list_window(world: &mut World, ctx: &egui::Context) {
         let c = world.resource::<Collab>();
         c.mode == Mode::Accounts && c.role == proto::Role::Owner
     };
+    let away = world.resource::<Collab>().away();
     let (rows, live): (Vec<ContentEntry>, bool) = {
         let x = world.resource::<Xfer>();
         (x.list.values().cloned().collect(), x.live)
@@ -1156,7 +1234,9 @@ fn list_window(world: &mut World, ctx: &egui::Context) {
     let width = (ctx.content_rect().width() - 60.0).clamp(240.0, 560.0);
     let r = egui::Window::new("Общее содержимое карты").id(egui::Id::new("content_list")).open(&mut open).collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).default_width(width).max_width(width).show(ctx, |ui| {
         ui.set_max_width(width);
-        let head = if !live {
+        let head = if away {
+            "Перейдите на онлайн-вкладку, чтобы увидеть общее содержимое карты.".to_string()
+        } else if !live {
             "Подключитесь к серверу или к комнате в меню «Онлайн», чтобы увидеть содержимое карты.".to_string()
         } else if rows.is_empty() {
             "Пока никто не ставил на карту вещей, которых нет в самой игре.".to_string()

@@ -88,7 +88,7 @@ pub fn strip(ui: &mut egui::Ui, set: &IconSet, mode: Mode, simple: bool, more: &
         return;
     }
     for (i, d) in shown.iter().enumerate() {
-        let on = row == Some(d.id);
+        let on = row.is_some_and(|r| super::toolgroups::merged(r) == d.id);
         let cap = keycap::mode_tool(i);
         let key = if i < 9 { format!(" ({})", i + 1) } else { String::new() };
         let tip = crate::cmds::fill(&format!("{}{key}\n{}", d.label, d.hint));
@@ -100,8 +100,12 @@ pub fn strip(ui: &mut egui::Ui, set: &IconSet, mode: Mode, simple: bool, more: &
         let mark = format!("mode:tool:{}", d.id);
         let rect = egui::Rect::from_min_size(before, egui::vec2(ui.available_width(), h));
         theme::mark(ui.ctx(), mark.clone(), rect);
+        for a in super::toolgroups::alias_marks(d.id) {
+            theme::mark(ui.ctx(), a, rect);
+        }
         // a lesson step pointing at a tile below the column's fold brings it into sight
-        if !ui.clip_rect().contains_rect(rect) && crate::lessons::points_at(ui.ctx(), &format!("tool:{}", d.label)) {
+        let pointed = std::iter::once(format!("tool:{}", d.label)).chain(super::toolgroups::alias_marks(d.id)).any(|m| crate::lessons::points_at(ui.ctx(), &m));
+        if !ui.clip_rect().contains_rect(rect) && pointed {
             ui.scroll_to_rect(rect, None);
         }
         if let Some(k) = cap.as_deref().filter(|_| keycap::drawn(ui.ctx(), &format!("tool:{}", d.label))) {
@@ -220,7 +224,11 @@ pub(crate) fn put_down_edits(world: &mut World) -> bool {
         && world.get_resource::<ButtonInput<MouseButton>>().is_some_and(|b| b.pressed(MouseButton::Left));
     let mut editing = tool_down || u.hd.dragging() || u.grips.drag.is_some() || u.stroke.is_some() || u.block.is_some() || u.extra.ortho.editing();
     if !matches!(u.tool, Tool::Measure | Tool::Figure) {
+        let was_faces = u.tool == Tool::Faces;
         world.resource_mut::<UiState>().tool = Tool::Select;
+        if was_faces {
+            crate::faces::leave(world);
+        }
     }
     if let Some(mut s) = world.get_resource_mut::<crate::shape::ShapeDraw>() {
         editing |= s.armed || s.edit.drag.is_some();
@@ -275,6 +283,7 @@ pub fn switch(world: &mut World, m: Mode, end_tool: bool, trim: bool) {
             }
         }
         let mut u = world.resource_mut::<UiState>();
+        let was_faces = u.tool == Tool::Faces;
         u.overlay.pick = None;
         u.overlay.cycle = None;
         u.tool = Tool::Select;
@@ -294,21 +303,27 @@ pub fn switch(world: &mut World, m: Mode, end_tool: bool, trim: bool) {
         if m != Mode::Opt && u.tab == Tab::Opt {
             u.tab = Tab::Props;
         }
+        drop(u);
+        if was_faces {
+            crate::faces::leave(world);
+        }
     }
     world.resource_mut::<crate::editor::ViewState>().mode = m;
     world.resource_mut::<UiState>().mode_note = None;
     if trim {
-        // a group is one thing: it stays selected while any of its things fits the new mode
+        // a group is one thing: it stays selected while any of its things or blocks fits the new mode
         let sel: Vec<u64> = world.resource::<Selection>().ids.iter().copied().collect();
-        let fits: Vec<u64> = sel.iter().copied().filter(|id| modes::ent_ok(world, *id)).collect();
+        let bsel: Vec<u64> = world.get_resource::<crate::brushes::BrushSel>().map(|s| s.ids.iter().copied().collect()).unwrap_or_default();
+        let mut fits: Vec<u64> = sel.iter().copied().filter(|id| modes::ent_ok(world, *id)).collect();
+        fits.extend(bsel.iter().copied().filter(|id| modes::brush_ok(world, *id)));
         let keep: std::collections::HashSet<u64> = world.get_resource::<crate::tools::Groups>().map_or_else(|| fits.clone(), |g| g.expand(&fits)).into_iter().collect();
         let gone: Vec<u64> = sel.into_iter().filter(|id| !keep.contains(id)).collect();
         if !gone.is_empty() {
             world.resource_mut::<Actions>().push(Action::Select { ids: Some(gone), add: false, remove: true, toggle: false, clear: false, min: None, max: None, exact: true });
         }
-        let bad_brush = world.get_resource::<crate::brushes::BrushSel>().is_some_and(|s| s.ids.iter().any(|id| !modes::brush_ok(world, *id)));
-        if bad_brush {
-            world.resource_mut::<Actions>().push(Action::Brush(crate::brushes::BrushReq { op: "clear".into(), ..Default::default() }));
+        let gone_brushes: Vec<u64> = bsel.into_iter().filter(|id| !keep.contains(id)).collect();
+        if !gone_brushes.is_empty() {
+            world.resource_mut::<Actions>().push(Action::Brush(crate::brushes::BrushReq { op: "select".into(), ids: Some(gone_brushes), remove: true, exact: true, ..Default::default() }));
         }
     }
     let tip = keys_line(m, world.resource::<Settings>().simple).map(|t| crate::mouse::words(&t));
@@ -319,12 +334,14 @@ pub fn switch(world: &mut World, m: Mode, end_tool: bool, trim: bool) {
 /// (a group stays whole while one of its things fits).
 pub fn trim_now(world: &mut World) {
     let sel: Vec<u64> = world.resource::<Selection>().ids.iter().copied().collect();
-    let fits: Vec<u64> = sel.iter().copied().filter(|id| modes::ent_ok(world, *id)).collect();
+    let bsel: Vec<u64> = world.get_resource::<crate::brushes::BrushSel>().map(|s| s.ids.iter().copied().collect()).unwrap_or_default();
+    let mut fits: Vec<u64> = sel.iter().copied().filter(|id| modes::ent_ok(world, *id)).collect();
+    fits.extend(bsel.iter().copied().filter(|id| modes::brush_ok(world, *id)));
     let keep: std::collections::HashSet<u64> = world.get_resource::<crate::tools::Groups>().map_or_else(|| fits.clone(), |g| g.expand(&fits)).into_iter().collect();
     world.resource_mut::<Selection>().ids.retain(|id| keep.contains(id));
-    let bad_brush = world.get_resource::<crate::brushes::BrushSel>().is_some_and(|s| s.ids.iter().any(|id| !modes::brush_ok(world, *id)));
-    if bad_brush {
-        let _ = crate::brushes::op(world, crate::brushes::BrushReq { op: "clear".into(), ..Default::default() });
+    let gone_brushes: Vec<u64> = bsel.into_iter().filter(|id| !keep.contains(id)).collect();
+    if !gone_brushes.is_empty() && world.contains_resource::<crate::brushes::Brushes>() {
+        crate::brushes::deselect(world, &gone_brushes);
     }
 }
 

@@ -31,6 +31,8 @@ pub struct Settings {
     pub background_fps: u32,
     /// Lamp shadows are cut while the map is too heavy for them (status line says so); off — never.
     pub shadow_auto_cut: bool,
+    /// Normal maps and surface shine in the 3D view; off disables both for all materials so nothing extra loads.
+    pub material_relief: bool,
     /// Camera far plane, units.
     pub draw_distance: f32,
     /// Trees and bushes beyond this are not drawn; 0 — all.
@@ -73,6 +75,8 @@ pub struct Settings {
     pub lesson_offers: Option<bool>,
     /// Tool rows whose lesson was offered already.
     pub lessons_offered: Vec<String>,
+    /// A door, a window or any model pushed into a wall gets its opening as it goes in (Shift: not this time).
+    pub cut_for_models: bool,
     /// Each placed copy gets its own turn and size.
     pub place_vary: bool,
     /// Up to this many degrees either way.
@@ -127,9 +131,18 @@ pub struct Settings {
     pub stick: bool,
     /// While a drag or a placement is held the camera still flies, turns and zooms.
     pub move_while_placing: bool,
+    /// «Рельеф»: blocks stop the brush, the ground behind a wall is not changed.
+    pub brush_walls: bool,
     /// The tool column and the side panel go semi-transparent while the pointer is away from them. Unset: on,
     /// except when the editor is driven through the control port, so checks of other things see them opaque.
     pub fade_panels: Option<bool>,
+    /// «Порядок» and «Показывать» of the material window, as `faces::MatOrder::code` and `MatShow::code` give them.
+    pub mat_order: String,
+    pub mat_show: String,
+    /// «Rusty Hammer» and what is being done, in the Discord profile.
+    pub discord: bool,
+    /// The status names the open map by its file name.
+    pub discord_map: bool,
     /// Interface language, "ru" or "en"; unset — see `lang::initial`. Left out of the file while unset.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lang_field")]
     pub lang: Option<String>,
@@ -147,6 +160,7 @@ impl Default for Settings {
             vsync: true,
             background_fps: 15,
             shadow_auto_cut: true,
+            material_relief: true,
             draw_distance: 60000.0,
             foliage_distance: 0.0,
             preset: 0,
@@ -171,6 +185,7 @@ impl Default for Settings {
             lessons: Default::default(),
             lesson_offers: None,
             lessons_offered: Vec::new(),
+            cut_for_models: true,
             place_vary: false,
             vary_yaw: 180.0,
             vary_scale: 0.1,
@@ -200,7 +215,12 @@ impl Default for Settings {
             big_stay_closed: false,
             stick: true,
             move_while_placing: true,
+            brush_walls: true,
             fade_panels: None,
+            mat_order: String::new(),
+            mat_show: String::new(),
+            discord: true,
+            discord_map: true,
             lang: None,
         }
     }
@@ -260,6 +280,7 @@ impl Settings {
     pub fn load() -> Settings {
         let text = std::fs::read_to_string(file()).ok();
         let mut s = text.as_deref().and_then(|t| serde_json::from_str::<Settings>(t).ok()).unwrap_or_default().clamped();
+        set_material_relief(s.material_relief);
         crate::content::library::choose_root(Some(PathBuf::from(s.library_dir.trim())));
         // a file that is there but unreadable is still an existing user's: no first-start language pick
         let (lang, picked) = crate::lang::initial(s.lang.as_deref(), std::fs::metadata(file()).is_ok());
@@ -367,6 +388,9 @@ pub fn apply(
         let l = set.lang.as_deref().and_then(crate::lang::Lang::parse).unwrap_or_else(|| crate::lang::initial(None, true).0);
         crate::lang::set(l);
     }
+    if first || prev.material_relief != set.material_relief {
+        set_material_relief(set.material_relief);
+    }
     if !first && prev.take_along != set.take_along {
         if let Some(b) = brush.as_mut().filter(|b| b.take_along != set.take_along) {
             b.take_along = set.take_along;
@@ -385,6 +409,16 @@ pub fn apply(
 
 /// True while the first-start preset pick counts frames; keeps the editor drawing.
 pub static PICKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+static MATERIAL_RELIEF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn material_relief() -> bool {
+    MATERIAL_RELIEF.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_material_relief(on: bool) {
+    MATERIAL_RELIEF.store(on, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Below this at Средне the first start falls back to Низко; 50 leaves room for 60 Hz vsync.
 const PICK_MIN_FPS: f32 = 50.0;
@@ -500,6 +534,16 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"fps_limit": 60}"#).unwrap();
         assert_eq!(s.fps_limit, 60);
         assert_eq!(s.fov, 62.0);
+        assert!(s.material_relief);
+        assert!(s.discord && s.discord_map, "the Discord status is on until turned off");
+    }
+
+    #[test]
+    fn material_relief_toggles_through_merge() {
+        let mut m = serde_json::Map::new();
+        m.insert("material_relief".into(), false.into());
+        let s = Settings::default().merged(&m).unwrap();
+        assert!(!s.material_relief);
     }
 
     #[test]

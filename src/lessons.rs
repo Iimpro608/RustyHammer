@@ -19,32 +19,22 @@ use crate::app::Session;
 use crate::ui::{UiState, theme};
 
 const BUILT_IN: &[&str] = &[
-    include_str!("../assets/lessons/look.json"),
-    include_str!("../assets/lessons/place.json"),
-    include_str!("../assets/lessons/copy.json"),
-    include_str!("../assets/lessons/drop.json"),
-    include_str!("../assets/lessons/turn.json"),
-    include_str!("../assets/lessons/build.json"),
-    include_str!("../assets/lessons/house2.json"),
-    include_str!("../assets/lessons/new.json"),
-    include_str!("../assets/lessons/blocks.json"),
-    include_str!("../assets/lessons/opening.json"),
-    include_str!("../assets/lessons/shapes.json"),
-    include_str!("../assets/lessons/points.json"),
-    include_str!("../assets/lessons/figures.json"),
-    include_str!("../assets/lessons/faces.json"),
-    include_str!("../assets/lessons/ground.json"),
-    include_str!("../assets/lessons/road.json"),
-    include_str!("../assets/lessons/light.json"),
-    include_str!("../assets/lessons/things.json"),
-    include_str!("../assets/lessons/prefab.json"),
-    include_str!("../assets/lessons/mech.json"),
-    include_str!("../assets/lessons/mech2.json"),
-    include_str!("../assets/lessons/areas.json"),
-    include_str!("../assets/lessons/history.json"),
-    include_str!("../assets/lessons/keys.json"),
+    include_str!("../assets/lessons/basics.json"),
+    include_str!("../assets/lessons/home.json"),
+    include_str!("../assets/lessons/blockwork.json"),
+    include_str!("../assets/lessons/forms.json"),
+    include_str!("../assets/lessons/land.json"),
+    include_str!("../assets/lessons/objects.json"),
+    include_str!("../assets/lessons/mechs.json"),
+    include_str!("../assets/lessons/mapgame.json"),
     include_str!("../assets/lessons/together.json"),
-    include_str!("../assets/lessons/game.json"),
+];
+
+/// The short lessons the course had before the long ones took them in: each one is in exactly one `replaces`.
+#[cfg(test)]
+const OLD_IDS: &[&str] = &[
+    "look", "place", "copy", "drop", "turn", "build", "house2", "new", "blocks", "opening", "shapes", "points", "figures", "faces", "ground", "road", "light", "things",
+    "prefab", "mech", "mech2", "areas", "history", "keys", "game",
 ];
 
 #[derive(Deserialize, Clone, Debug)]
@@ -81,6 +71,9 @@ pub struct Lesson {
     /// Tool rows that offer this lesson the first time they are taken.
     #[serde(default)]
     pub tools: Vec<String>,
+    /// Ids of earlier, shorter lessons this one took in: when all of them were finished, so is this one.
+    #[serde(default)]
+    pub replaces: Vec<String>,
 }
 
 #[derive(Deserialize, Clone, Debug, Default)]
@@ -111,6 +104,13 @@ pub struct Step {
     /// picture is taken from `show`, so what is drawn is what «Показать» would build.
     #[serde(default)]
     pub ghost: Option<Vec<Value>>,
+    /// A long lesson goes in parts: the step that opens one carries its name.
+    #[serde(default)]
+    pub chapter: Option<String>,
+    /// On the step that opens a part: requests run whenever the lesson comes into that part (a view of the
+    /// part's corner of the map), so a lesson picked up again or taken back a part starts out looking there.
+    #[serde(default)]
+    pub begin: Vec<Value>,
 }
 
 impl Step {
@@ -248,6 +248,13 @@ pub struct Done {
     /// A prefab is in hand, ready to be put down.
     #[serde(default)]
     pub prefab_held: bool,
+    /// The ground itself is selected (a click on it with «Выбор»).
+    #[serde(default)]
+    pub ground_picked: bool,
+    /// Only what was done on this step counts for `label`, `model` and `class`: in a long lesson the same kind of
+    /// thing made in an earlier part does not pass the step.
+    #[serde(default)]
+    pub fresh: bool,
     #[serde(default = "one")]
     pub n: usize,
 }
@@ -440,6 +447,131 @@ fn one() -> usize {
     1
 }
 
+/// Keys of lesson requests that hold a map point `[x, y(, z)]`, and those that hold a list of them.
+const POINT_KEYS: &[&str] = &["lo", "hi", "at", "a", "b", "near", "pos", "tap", "rtap", "from", "to"];
+const POINTS_KEYS: &[&str] = &["pts", "drag"];
+
+/// Every map point of a lesson request, by the keys above; a `cam` gives its position, not its angles.
+fn each_point(v: &mut Value, f: &mut impl FnMut(&mut Vec<Value>)) {
+    let point = |p: &mut Value, f: &mut dyn FnMut(&mut Vec<Value>)| {
+        if let Value::Array(a) = p {
+            if a.len() >= 2 && a[..2].iter().all(Value::is_number) {
+                f(a);
+            }
+        }
+    };
+    match v {
+        Value::Object(m) => {
+            for (k, x) in m.iter_mut() {
+                if POINT_KEYS.contains(&k.as_str()) {
+                    point(x, f);
+                } else if POINTS_KEYS.contains(&k.as_str()) {
+                    if let Value::Array(a) = x {
+                        a.iter_mut().for_each(|p| point(p, f));
+                    }
+                } else if k == "cam" {
+                    if let Some(p) = x.get_mut(0) {
+                        point(p, f);
+                    }
+                } else {
+                    each_point(x, f);
+                }
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|x| each_point(x, f)),
+        _ => {}
+    }
+}
+
+/// Every request of a lesson that can hold map points.
+fn requests_mut(x: &mut Lesson) -> impl Iterator<Item = &mut Value> {
+    x.setup.iter_mut().chain(x.steps.iter_mut().flat_map(|s| s.show.iter_mut().chain(s.begin.iter_mut()).chain(s.ghost.iter_mut().flatten())))
+}
+
+/// The lesson moved by `o` on the map: its setup, pictures, «Показать» and views all go along, so a lesson
+/// run after another one on the same map works at a free place of its own.
+pub fn shifted(x: &Lesson, o: [f64; 2]) -> Lesson {
+    let mut y = x.clone();
+    if o == [0.0, 0.0] {
+        return y;
+    }
+    for v in requests_mut(&mut y) {
+        each_point(v, &mut |a: &mut Vec<Value>| {
+            for i in 0..2 {
+                a[i] = serde_json::json!(a[i].as_f64().unwrap_or(0.0) + o[i]);
+            }
+        });
+    }
+    for s in &mut y.steps {
+        if let Some(p) = s.done.area.as_mut() {
+            *p = [p[0] + o[0], p[1] + o[1]];
+        }
+    }
+    y
+}
+
+/// The ground a lesson works on, from above: every map point it uses.
+fn footprint(x: &Lesson) -> Option<([f64; 2], [f64; 2])> {
+    let mut y = x.clone();
+    let mut lo = [f64::MAX; 2];
+    let mut hi = [f64::MIN; 2];
+    for v in requests_mut(&mut y) {
+        // the views look at the work from aside: they are not ground the lesson takes
+        let mut v = v.clone();
+        if let Some(m) = v.as_object_mut() {
+            m.remove("cam");
+        }
+        each_point(&mut v, &mut |a: &mut Vec<Value>| {
+            for i in 0..2 {
+                let c = a[i].as_f64().unwrap_or(0.0);
+                lo[i] = lo[i].min(c);
+                hi[i] = hi[i].max(c);
+            }
+        });
+    }
+    (lo[0] <= hi[0]).then_some((lo, hi))
+}
+
+/// Where a lesson goes on a map that has work of earlier lessons on it: the nearest place to the middle,
+/// on whole 256 units, where all it uses fits on the ground clear of blocks and things already there.
+/// None when the map has no such room.
+fn free_spot(world: &World, x: &Lesson) -> Option<[f64; 2]> {
+    const PAD: f64 = 256.0;
+    // what a new map brings by itself, near its middle, and is no work of anyone's
+    const MAP_OWN: &[&str] = &["info_player_start", "light_environment", "env_sun", "env_fog_controller", "shadow_control"];
+    let (flo, fhi) = footprint(x)?;
+    let ed = world.get_resource::<crate::editor::Editor>()?;
+    let b = world.get_resource::<crate::brushes::Brushes>()?;
+    let mut ground: Option<([f64; 2], [f64; 2])> = None;
+    let mut taken: Vec<([f64; 2], [f64; 2])> = Vec::new();
+    for (id, info) in &b.info {
+        let (lo, hi) = ([info.geo.lo[0], info.geo.lo[1]], [info.geo.hi[0], info.geo.hi[1]]);
+        if ed.doc.solid(*id).is_some_and(crate::brushedit::has_disp) {
+            ground = Some(ground.map_or((lo, hi), |(a, c)| ([a[0].min(lo[0]), a[1].min(lo[1])], [c[0].max(hi[0]), c[1].max(hi[1])])));
+        } else if hi[0] - lo[0] < 3000.0 && hi[1] - lo[1] < 3000.0 {
+            // the sky shell round the map is no work: it stands round everything
+            taken.push((lo, hi));
+        }
+    }
+    for (_, e) in ed.doc.points() {
+        if MAP_OWN.iter().any(|c| e.get("classname").is_some_and(|k| k == *c)) {
+            continue;
+        }
+        if let Some(o) = e.vec3("origin") {
+            let (x, y) = (o[0] as f64, o[1] as f64);
+            taken.push(([x - 64.0, y - 64.0], [x + 64.0, y + 64.0]));
+        }
+    }
+    let (glo, ghi) = ground.unwrap_or(([-2048.0; 2], [2048.0; 2]));
+    let n = ((ghi[0] - glo[0]).max(ghi[1] - glo[1]) / 256.0).ceil() as i32;
+    let mut spots: Vec<[f64; 2]> = (-n..=n).flat_map(|i| (-n..=n).map(move |j| [i as f64 * 256.0, j as f64 * 256.0])).collect();
+    spots.sort_by(|a, c| a[0].hypot(a[1]).total_cmp(&c[0].hypot(c[1])));
+    spots.into_iter().find(|o| {
+        let (lo, hi) = ([flo[0] + o[0] - PAD, flo[1] + o[1] - PAD], [fhi[0] + o[0] + PAD, fhi[1] + o[1] + PAD]);
+        lo[0] >= glo[0] && lo[1] >= glo[1] && hi[0] <= ghi[0] && hi[1] <= ghi[1] && !taken.iter().any(|(a, c)| a[0] < hi[0] && lo[0] < c[0] && a[1] < hi[1] && lo[1] < c[1])
+    })
+}
+
 /// Where each lesson stopped, kept in the settings: the step and the map it runs on.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Progress {
@@ -449,6 +581,9 @@ pub struct Progress {
     /// The lesson's own things are on `map` already.
     #[serde(default)]
     pub ready: bool,
+    /// Where on `map` the lesson works: moved off the middle when earlier lessons' work is there.
+    #[serde(default)]
+    pub at: [f64; 2],
 }
 
 /// What the view and the things were like when the step began: `turn`, `fly` and `moved` count from it.
@@ -548,6 +683,18 @@ pub struct Lessons {
     offer: Option<(usize, String)>,
     /// The map open now: a lesson picked up again on it goes on without opening it anew.
     open_map: Option<PathBuf>,
+    /// The map that was open when a lesson asked for its own: the lesson waits until it is gone, so it never
+    /// starts on that map while the question about saving it is still up. The flag: that question was seen.
+    leave: Option<(Option<PathBuf>, bool)>,
+    /// The step's picture on screen, the free part of the view and the whole window, when the picture does not
+    /// fit the free part: the camera is moved once per step so it does (`fit_picture`).
+    fit_req: Option<(egui::Rect, egui::Rect, egui::Rect)>,
+    /// The step whose picture was fitted or found in view already.
+    fitted: Option<(usize, usize)>,
+    /// The step on the card and since when: its own camera (a part's `begin`) comes in first.
+    shown_since: Option<((usize, usize), std::time::Instant)>,
+    /// The mouse was pressed over the view since the step came up: the person has begun, the view stays put.
+    begun: bool,
     /// Undo depth of the map when each step of the running lesson began: a step whose work was undone is
     /// found by it, and «Назад» and «Начать шаг заново» undo back to it.
     depth: Vec<Option<usize>>,
@@ -555,6 +702,54 @@ pub struct Lessons {
     go: Option<Go>,
     /// The picture of the step in the view, in map points.
     pub ghost: Vec<Ghost>,
+    /// The part of the running lesson whose `begin` ran last: (lesson, the step that opens the part).
+    framed: Option<(usize, usize)>,
+    /// Records of the lessons the course had before were read into the ones that took them in.
+    migrated: bool,
+    /// The map on its way is the lesson's own practice map: its tab closes with the lesson. With the map that was
+    /// open when it was asked for, which is not the one.
+    mark: Option<Option<PathBuf>>,
+    /// The lessons as their files have them; `list` holds the running one moved to its place on the map.
+    base: Vec<Lesson>,
+    /// Where on the map the running lesson works (`Progress::at`).
+    pub origin: [f64; 2],
+    /// The lesson on its way goes on the learning map that is open, at a free place of it.
+    chain: bool,
+    /// «Начать на чистой карте» is ticked in the picker: the next lesson gets a fresh map all the same.
+    clean: bool,
+}
+
+/// The part a step belongs to: (its number from 1, how many parts, its name, the step that opens it). None
+/// for a lesson that is not cut into parts.
+pub fn chapter_of(lesson: &Lesson, si: usize) -> Option<(usize, usize, &str, usize)> {
+    let starts: Vec<usize> = lesson.steps.iter().enumerate().filter(|(_, s)| s.chapter.is_some()).map(|(i, _)| i).collect();
+    let k = starts.iter().rposition(|&i| i <= si)?;
+    let at = starts[k];
+    Some((k + 1, starts.len(), lesson.steps[at].chapter.as_deref().unwrap_or(""), at))
+}
+
+/// Where a step is inside its part: «шаг 2 из 4» of that part, counting only the steps this build has tools for.
+fn place_in_chapter(lesson: &Lesson, si: usize) -> (usize, usize) {
+    let Some((_, _, _, at)) = chapter_of(lesson, si) else { return place_of(lesson, si) };
+    let end = lesson.steps.iter().enumerate().skip(at + 1).find(|(_, s)| s.chapter.is_some()).map_or(lesson.steps.len(), |(i, _)| i);
+    let part = &lesson.steps[at..end];
+    let si = si.min(end.saturating_sub(1));
+    (part.iter().take(si - at).filter(|s| s.available()).count() + 1, part.iter().filter(|s| s.available()).count())
+}
+
+/// A lesson that took in earlier ones counts as finished when every one of them was: someone who went through
+/// the old short lessons is not sent through the same steps again. A lesson with a record of its own keeps it.
+pub fn migrate(list: &[Lesson], s: &mut crate::settings::Settings) -> bool {
+    let done: Vec<String> = list
+        .iter()
+        .filter(|x| !x.replaces.is_empty() && !s.lessons.contains_key(&x.id))
+        .filter(|x| x.replaces.iter().all(|old| s.lessons.get(old).is_some_and(|p| p.finished)))
+        .map(|x| x.id.clone())
+        .collect();
+    for id in &done {
+        s.lessons.insert(id.clone(), Progress { step: 0, map: None, finished: true, ready: false, at: [0.0, 0.0] });
+    }
+    !done.is_empty()
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -591,6 +786,11 @@ impl Lessons {
     /// A lesson is on screen or about to start.
     pub fn active(&self) -> bool {
         self.run.is_some() || self.pending.is_some() || self.picker || self.ended.is_some()
+    }
+
+    /// The marks the running step points at.
+    pub fn pointing(&self) -> &[String] {
+        self.run.as_ref().and_then(|r| self.list.get(r.lesson)?.steps.get(r.step)).map_or(&[], |s| &s.point)
     }
 }
 
@@ -639,7 +839,14 @@ pub fn load() -> Lessons {
             Err(e) => l.errors.push(format!("{from}: {e}")),
         }
     }
+    l.base = l.list.clone();
     l
+}
+
+/// Undo depth the running step began at.
+fn step_began(world: &World) -> usize {
+    let l = world.resource::<Lessons>();
+    l.run.as_ref().and_then(|r| l.depth.get(r.step).copied().flatten()).unwrap_or_else(|| undo_depth(world))
 }
 
 /// Whether the step's condition holds now.
@@ -691,7 +898,8 @@ fn holds(world: &mut World, d: &Done) -> bool {
         }
     }
     if let Some(lab) = &d.label {
-        let c = world.get_resource::<crate::editor::History>().map_or(0, |h| h.undo.iter().filter(|g| label_is(&g.label, lab)).count());
+        let since = if d.fresh { step_began(world) } else { 0 };
+        let c = world.get_resource::<crate::editor::History>().map_or(0, |h| h.undo.iter().skip(since).filter(|g| label_is(&g.label, lab)).count());
         if c < n {
             return false;
         }
@@ -766,6 +974,7 @@ fn holds(world: &mut World, d: &Done) -> bool {
             .filter_map(|(id, e)| e.vec3("origin").map(|o| (id, [o[0] as f64, o[1] as f64, o[2] as f64])))
             .collect::<Vec<_>>()
             .into_iter()
+            .filter(|(id, _)| !d.fresh || world.resource::<Lessons>().snap.as_ref().is_some_and(|s| !s.origins.contains_key(id)))
             .filter(|(id, o)| {
                 // `moved`: only what went at least that far from where the step found it counts
                 d.moved.is_none_or(|far| world.resource::<Lessons>().snap.as_ref().and_then(|s| s.origins.get(id)).is_some_and(|o0| (o[0] - o0[0]).hypot(o[1] - o0[1]).hypot(o[2] - o0[2]) >= far))
@@ -871,6 +1080,9 @@ fn holds(world: &mut World, d: &Done) -> bool {
         return false;
     }
     if d.prefab_held && !matches!(world.resource::<UiState>().tool, crate::ui::Tool::Prefab(_)) {
+        return false;
+    }
+    if d.ground_picked && !world.get_resource::<crate::groundsel::GroundSel>().is_some_and(|g| !g.ids.is_empty()) {
         return false;
     }
     if let Some(id) = &d.bound {
@@ -1043,11 +1255,54 @@ fn drive_stroke(world: &mut World) {
     }
 }
 
-/// Where a map point is in the window (logical pixels), through the view camera.
-fn screen_of(world: &mut World, p: [f64; 3]) -> Option<[f32; 2]> {
+/// Where map points are in the window for «Показать» to click them. A click that lands on a card or panel does
+/// nothing on the map, and on a large interface the light switch, the keys panel or a tool card can sit right
+/// over the point: then the view camera first steps back, aside or up (same angles) until every point is open.
+fn open_screen(world: &mut World, pts: &[[f64; 3]]) -> Option<Vec<[f32; 2]>> {
+    let (zoom, view) = {
+        let u = world.resource::<UiState>();
+        (u.zoom.max(0.1), u.view_rect)
+    };
     let mut q = world.query_filtered::<(&Camera, &GlobalTransform), With<crate::MainCam>>();
-    let (cam, gt) = q.single(world).ok()?;
-    cam.world_to_viewport(gt, Vec3::from_array(crate::scene::to_bevy(p))).ok().map(|s| [s.x, s.y])
+    let (cam, gt) = q.single(world).ok().map(|(c, g)| (c.clone(), *g))?;
+    let mut cq = world.query_filtered::<&mut bevy_egui::EguiContext, With<bevy_egui::PrimaryEguiContext>>();
+    let ctx = cq.iter_mut(world).next().map(|mut c| c.get_mut().clone());
+    let at = |g: &GlobalTransform| -> Option<Vec<[f32; 2]>> {
+        pts.iter().map(|p| cam.world_to_viewport(g, Vec3::from_array(crate::scene::to_bevy(*p))).ok().map(|s| [s.x, s.y])).collect()
+    };
+    let open = |s: &[f32; 2]| {
+        // the click jiggles a point aside, and a ring is wider than its centre
+        [[0.0, 0.0], [14.0, 0.0], [-14.0, 0.0], [0.0, 14.0], [0.0, -14.0]].iter().all(|d: &[f32; 2]| {
+            let p = egui::pos2(s[0] + d[0], s[1] + d[1]);
+            view.is_none_or(|v| v.shrink(4.0).contains(p))
+                && !ctx.as_ref().is_some_and(|c| c.layer_id_at(egui::pos2(p.x / zoom, p.y / zoom)).is_some_and(|l| l.order != egui::Order::Background))
+        })
+    };
+    let here = at(&gt)?;
+    if here.iter().all(open) {
+        return Some(here);
+    }
+    let t = gt.compute_transform();
+    let (fwd, side) = (t.forward().as_vec3(), t.right().as_vec3());
+    let mut tries: Vec<Vec3> = Vec::new();
+    for up in [0.0, 200.0, 450.0] {
+        for back in [0.0, 200.0, 450.0, 800.0] {
+            for aside in [0.0, 150.0, -150.0, 300.0, -300.0, 500.0, -500.0] {
+                tries.push(-fwd * back + side * aside + Vec3::Y * up);
+            }
+        }
+    }
+    tries.sort_by(|a, b| a.length().total_cmp(&b.length()));
+    for d in tries {
+        let g = GlobalTransform::from(t.with_translation(t.translation + d));
+        if let Some(s) = at(&g).filter(|s| s.iter().all(open)) {
+            let pos = crate::scene::to_source(t.translation + d);
+            world.resource_mut::<Actions>().push(Action::Camera { pos: Some(pos), ang: None });
+            return Some(s);
+        }
+    }
+    crate::wlog!("урок: точку показа закрывают панели, показ идёт как есть");
+    Some(here)
 }
 
 /// The top of whatever stands at a map point (a roof, a block), from straight above.
@@ -1177,13 +1432,13 @@ fn drive_hand(world: &mut World) {
             }
         }
     } else if let Some(p) = m.get("tap").or_else(|| m.get("rtap")).and_then(|p| v3(Some(p))) {
-        if let Some(s) = screen_of(world, p) {
+        if let Some(s) = open_screen(world, &[p]).and_then(|s| s.first().copied()) {
             steps = click(s, if m.get("rtap").is_some() { "right" } else { "left" });
         }
         next = 0.8;
     } else if let Some(d) = m.get("drag").and_then(|d| d.as_array()).filter(|d| d.len() == 2) {
         if let (Some(a), Some(b)) = (v3(Some(&d[0])), v3(Some(&d[1]))) {
-            if let (Some(a), Some(b)) = (screen_of(world, a), screen_of(world, b)) {
+            if let Some(&[a, b]) = open_screen(world, &[a, b]).as_deref() {
                 steps = vec![Step::Move(a), Step::Sleep(250), Step::Move([a[0] + 1.0, a[1]]), Step::Sleep(100), Step::Press("left".into()), Step::Sleep(100), Step::Drag { to: b, frames: 0, ms: 600 }, Step::Sleep(250), Step::Release("left".into())];
             }
         }
@@ -1211,9 +1466,22 @@ fn drive_hand(world: &mut World) {
 fn resolve(world: &mut World, mut v: Value) -> Value {
     if v.get("cmd").and_then(|c| c.as_str()) == Some("select") {
         if let Some(m) = v.get("model").and_then(|m| m.as_str()).map(str::to_string) {
-            let ids: Vec<u64> = world.get_resource::<crate::editor::Editor>().map_or_else(Vec::new, |ed| ed.doc.points().filter(|(_, e)| model_has(e, &m)).map(|(id, _)| id).collect());
+            // `near` takes the one closest to that point: a lesson map keeps the same model for later parts too
+            let near = v2(v.get("near"));
+            let found: Vec<(u64, f64)> = world.get_resource::<crate::editor::Editor>().map_or_else(Vec::new, |ed| {
+                ed.doc
+                    .points()
+                    .filter(|(_, e)| model_has(e, &m))
+                    .map(|(id, e)| (id, match (near, e.vec3("origin")) { (Some(n), Some(o)) => (o[0] as f64 - n[0]).hypot(o[1] as f64 - n[1]), _ => 0.0 }))
+                    .collect()
+            });
+            let ids: Vec<u64> = match near {
+                Some(_) => found.iter().min_by(|a, b| a.1.total_cmp(&b.1)).map(|f| f.0).into_iter().collect(),
+                None => found.iter().map(|f| f.0).collect(),
+            };
             if let Some(o) = v.as_object_mut() {
                 o.remove("model");
+                o.remove("near");
                 o.insert("ids".into(), serde_json::json!(ids));
             }
         }
@@ -1235,14 +1503,22 @@ fn resolve(world: &mut World, mut v: Value) -> Value {
         }
         return v;
     }
-    // a block asked for `ground`: its box heights count from the ground under its middle (a hill, a plateau)
+    // a block asked for `ground`: its box heights count from the ground under its middle (a hill, a plateau);
+    // so does the point a block is picked by (`at`) and the line of a cut
     if v.get("cmd").and_then(|c| c.as_str()) == Some("brush") && v.get("ground").and_then(|g| g.as_bool()) == Some(true) {
         let get = |k: &str| v.get(k).and_then(|x| serde_json::from_value::<[f64; 3]>(x.clone()).ok());
-        if let (Some(lo), Some(hi)) = (get("lo"), get("hi")) {
+        let (lo, hi, at) = (get("lo"), get("hi"), get("at"));
+        if let (Some(lo), Some(hi)) = (lo, hi) {
             let z = ground_at(world, (lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0).unwrap_or(0.0).round();
             if let Some(o) = v.as_object_mut() {
                 o.insert("lo".into(), serde_json::json!([lo[0], lo[1], lo[2] + z]));
                 o.insert("hi".into(), serde_json::json!([hi[0], hi[1], hi[2] + z]));
+            }
+        }
+        if let Some(at) = at {
+            let z = ground_at(world, at[0], at[1]).unwrap_or(0.0).round();
+            if let Some(o) = v.as_object_mut() {
+                o.insert("at".into(), serde_json::json!([at[0], at[1], at[2] + z]));
             }
         }
         if let Some(o) = v.as_object_mut() {
@@ -1501,6 +1777,8 @@ fn follow_mode(world: &mut World, at: (usize, usize), d: &Done, point: &[String]
     let row = d.row.as_deref().or_else(|| {
         point.iter().filter_map(|m| m.strip_prefix("tool:")).find_map(|l| crate::ui::toolgroups::TOOLS.iter().find(|t| t.label == l).map(|t| t.id))
     });
+    // a row folded into another entry («Проём» into «Проём / вырез») is on the strip as that entry
+    let row = row.map(crate::ui::toolgroups::merged);
     let fits_row = row.is_none_or(|r| modes::tools(cur, false).iter().any(|t| t.id == r));
     if fits_group && fits_row {
         return;
@@ -1569,6 +1847,60 @@ fn run_requests(world: &mut World, reqs: Vec<Value>) {
     }
 }
 
+/// Moves the camera once per step so the step's picture lies in the free part of the view: back along the look
+/// until it is small enough, then sideways and up or down until its middle is the free part's middle. The
+/// angles stay. A step played by «Показать» or a stroke moves the camera itself and is let be.
+fn fit_picture(world: &mut World) {
+    let Some((g, free, screen)) = world.resource_mut::<Lessons>().fit_req.take() else { return };
+    let (at, pts) = {
+        let l = world.resource::<Lessons>();
+        let Some(at) = l.run.as_ref().map(|r| (r.lesson, r.step)) else { return };
+        (at, l.ghost.iter().filter(|g| g.kind != GhostKind::Swipe).flat_map(|g| g.pts.clone()).collect::<Vec<_>>())
+    };
+    world.resource_mut::<Lessons>().fitted = Some(at);
+    if pts.is_empty() || free.width() < 40.0 || free.height() < 40.0 {
+        return;
+    }
+    let mut q = world.query_filtered::<(&Transform, &Projection), (With<crate::MainCam>, Without<crate::actions::ShotCam>)>();
+    let Some((tf, proj)) = q.iter(world).next().map(|(t, p)| (*t, p.clone())) else { return };
+    let Projection::Perspective(pp) = proj else { return };
+    let Some((pos, ang, fwd)) = view_cam(world) else { return };
+    let map = |v: Vec3| Vec3::new(v.x, -v.z, v.y);
+    let (right, up) = (map(tf.right().as_vec3()), map(tf.up().as_vec3()));
+    let n = pts.len() as f32;
+    let mid = pts.iter().fold(Vec3::ZERO, |a, p| a + Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32)) / n;
+    let rel = mid - pos;
+    let d = rel.dot(fwd);
+    // points per map unit at depth 1: the camera draws over the whole window
+    let f = screen.height() / 2.0 / (pp.fov / 2.0).tan();
+    // a picture beside or behind the camera (the view flown past it) is put at a plain working distance
+    let depth = if d > 50.0 {
+        let s = (g.width() / free.width()).max(g.height() / free.height());
+        if s > 1.0 { d * s * 1.15 } else { d }
+    } else {
+        600.0
+    };
+    // its middle onto the middle of the free part, the angles kept
+    let c = screen.center();
+    let (want_x, want_y) = ((free.center().x - c.x) * depth / f, (c.y - free.center().y) * depth / f);
+    let to = pos - fwd * (depth - d) + right * (rel.dot(right) - want_x) + up * (rel.dot(up) - want_y);
+    // a step aside can put the view behind a block of an earlier part: the picture is then drawn over it but
+    // the click lands on the block. Without the step down, or straight back, the view keeps the sight line the person already had
+    let seen = |world: &World, from: Vec3| {
+        let o = Vec3::from(crate::scene::to_bevy32(from.to_array()));
+        pts.iter().all(|p| {
+            let t = Vec3::from(crate::scene::to_bevy32([p[0] as f32, p[1] as f32, p[2] as f32]));
+            let len = o.distance(t);
+            len < 1.0 || crate::editor::cast(world, o, (t - o) / len, &Default::default(), false).is_none_or(|h| h.t > len - 4.0)
+        })
+    };
+    let back = pos - fwd * (depth - d).max(0.0);
+    let side = back + right * (rel.dot(right) - want_x);
+    let to = [to, side, back].into_iter().find(|&p| seen(world, p)).unwrap_or(to);
+    crate::wlog!("урок: картинка шага не в свободной части вида, вид отодвинут на {:.0}", to.distance(pos));
+    world.resource_mut::<Actions>().push(Action::Camera { pos: Some(to.to_array()), ang: Some(ang) });
+}
+
 /// The step's starting point for `turn`, `fly` and `moved`, taken when it begins; the most turned and flown since.
 fn track(world: &mut World, at: (usize, usize)) {
     let Some((pos, ang, _)) = view_cam(world) else { return };
@@ -1598,10 +1930,32 @@ pub fn check(world: &mut World) {
     }
     drive_stroke(world);
     drive_hand(world);
+    fit_picture(world);
     if let Some(reqs) = world.resource_mut::<Lessons>().show_req.take() {
         run_requests(world, reqs);
     }
     let open = crate::app::has_map(world) && !world.resource::<Session>().start;
+    let pending = world.resource::<Lessons>().pending.clone();
+    // the map open when the lesson was asked for must go first: while the question about saving it is up the
+    // lesson waits, and «Отмена» there leaves that map and drops the lesson
+    if let (Some(_), Some((old, asked))) = (pending.as_ref(), world.resource::<Lessons>().leave.clone()) {
+        let path = world.get_resource::<crate::editor::Editor>().map(|e| e.doc.path.clone());
+        let s = world.resource::<Session>();
+        let (asking, busy) = (s.confirm.is_some(), s.opening.is_some() || s.new_map);
+        if path != old {
+            world.resource_mut::<Lessons>().leave = None;
+        } else if asking {
+            world.resource_mut::<Lessons>().leave = Some((old, true));
+            return;
+        } else if asked && !busy {
+            let mut l = world.resource_mut::<Lessons>();
+            l.leave = None;
+            l.pending = None;
+            return;
+        } else {
+            return;
+        }
+    }
     let pending = world.resource::<Lessons>().pending.clone();
     if let Some(id) = pending {
         let loaded = world.get_resource::<crate::Loaded>().is_some_and(|x| x.done);
@@ -1609,17 +1963,37 @@ pub fn check(world: &mut World) {
         let fresh = left.is_none_or(|old| old.is_none() || world.get_resource::<crate::editor::Editor>().map(|e| e.doc.path.clone()) != old);
         // the setup builds on the ground: a house placed before the ground probe is ready finds no ground
         let ground = world.get_resource::<crate::brushes::Brushes>().is_none_or(|b| b.ground_ready());
-        if open && loaded && fresh && ground && world.get_resource::<crate::editor::Editor>().is_some() {
+        // while the open map's unsaved work is being asked about, the lesson's own map is not there yet
+        let asking = world.resource::<Session>().confirm.is_some();
+        if open && loaded && fresh && ground && !asking && world.get_resource::<crate::editor::Editor>().is_some() {
             let mut l = world.resource_mut::<Lessons>();
             l.pending = None;
             l.ended = None;
             if let Some(i) = l.list.iter().position(|x| x.id == id) {
-                let setup = l.list[i].setup.clone();
+                let chain = std::mem::take(&mut l.chain);
+                let base = l.base.get(i).cloned().unwrap_or_else(|| l.list[i].clone());
                 let map = world.get_resource::<crate::editor::Editor>().map(|e| e.doc.path.clone());
                 let was = world.resource::<crate::settings::Settings>().lessons.get(&id).filter(|p| p.map == map).cloned();
                 let step = was.as_ref().filter(|p| !p.finished).map_or(0, |p| p.step);
-                // the lesson's own things go on its map once; a lesson picked up again finds them there
-                if !was.is_some_and(|p| p.ready) {
+                // the lesson's own things go on its map once; a lesson picked up again finds them there. Gone
+                // on to after another one on the same map, it takes a free place beside the work already done
+                let again = was.as_ref().is_some_and(|p| p.ready && !(chain && p.finished));
+                let at = match &was {
+                    Some(p) if again => p.at,
+                    _ if chain => free_spot(world, &base).unwrap_or_else(|| {
+                        crate::wlog!("урок: на карте нет свободного места под «{}», он встанет посередине", base.title);
+                        [0.0, 0.0]
+                    }),
+                    _ => [0.0, 0.0],
+                };
+                let lesson = shifted(&base, at);
+                let setup = lesson.setup.clone();
+                {
+                    let mut l = world.resource_mut::<Lessons>();
+                    l.list[i] = lesson;
+                    l.origin = at;
+                }
+                if !again {
                     run_requests(world, setup);
                 }
                 let mut l = world.resource_mut::<Lessons>();
@@ -1631,8 +2005,15 @@ pub fn check(world: &mut World) {
                     }
                     None => (step, None),
                 };
+                l.framed = None;
                 l.run = Some(Run { lesson: i, step, held: None, said: None, wrong: None, ack: false, note, stray: None, stay: note.is_some() });
                 save_progress(world);
+                // only a practice map the lesson made: not the map it was asked from, not the person's own
+                if let Some(from) = world.resource_mut::<Lessons>().mark.take() {
+                    if let Some(m) = map.as_ref().filter(|m| from.as_ref() != Some(*m) && is_practice(m)) {
+                        crate::tabs::mark_lesson(m);
+                    }
+                }
             }
         }
         return;
@@ -1683,6 +2064,7 @@ pub fn check(world: &mut World) {
                     let mut l = world.resource_mut::<Lessons>();
                     l.rebuild = Some((to, here));
                     l.pending = Some(l.list[li].id.clone());
+                    l.mark = Some(l.rebuild.as_ref().and_then(|r| r.1.clone()));
                     l.run = None;
                     new_map_req(&l.list[li], true)
                 };
@@ -1714,6 +2096,18 @@ pub fn check(world: &mut World) {
                 return;
             }
             _ => {}
+        }
+    }
+    // a new part: its own view first, then the step is judged from there (a move of the view is not the user's)
+    let part = world.resource::<Lessons>().list.get(li).and_then(|x| chapter_of(x, si).map(|c| (c.3, x.steps[c.3].begin.clone())));
+    if let Some((at, begin)) = part {
+        if world.resource::<Lessons>().framed != Some((li, at)) {
+            let mut l = world.resource_mut::<Lessons>();
+            l.framed = Some((li, at));
+            l.snap = None;
+            drop(l);
+            run_requests(world, begin);
+            return;
         }
     }
     follow_mode(world, (li, si), &step.done, &step.point);
@@ -1757,7 +2151,11 @@ pub fn check(world: &mut World) {
     } else if step.done.painted && holds(world, &Done { painted: false, ..step.done.clone() }) {
         Some("Земля почти не перекрасилась. Водите кистью по одному месту ещё, пока цвет не сменится.")
     } else if (step.done.rise.is_some() || step.done.dig.is_some()) && holds(world, &Done { rise: None, dig: None, ..step.done.clone() }) {
-        Some("Земля почти не изменилась. Водите кистью туда-сюда по одному месту с зажатой кнопкой: на месте она поднимает землю только чуть-чуть.")
+        Some(if step.done.dig.is_some() {
+            "Земля почти не изменилась. Водите кистью туда-сюда по одному месту с зажатой кнопкой: на месте она опускает землю только чуть-чуть."
+        } else {
+            "Земля почти не изменилась. Водите кистью туда-сюда по одному месту с зажатой кнопкой: на месте она поднимает землю только чуть-чуть."
+        })
     } else if step.done.hole && holds(world, &Done { hole: false, ..step.done.clone() }) {
         Some("Дыра есть, но не там, где показано. {key:edit.undo} и нажмите в отмеченном месте.")
     } else if step.done.side_mat.is_some() && holds(world, &Done { side_mat: None, ..step.done.clone() }) {
@@ -1770,6 +2168,7 @@ pub fn check(world: &mut World) {
         None
     };
     let mut l = world.resource_mut::<Lessons>();
+    let opens_part = l.list.get(li).and_then(|x| x.steps.get(si + 1)).is_some_and(|s| s.chapter.is_some());
     let Some(r) = l.run.as_mut() else { return };
     r.wrong = wrong;
     r.stray = stray;
@@ -1788,13 +2187,16 @@ pub fn check(world: &mut World) {
             r.held = None;
             r.said = None;
             r.ack = false;
-            r.note = None;
+            r.note = opens_part.then_some(PART_DONE);
             r.stray = None;
             save_progress(world);
         }
         _ => {}
     }
 }
+
+/// Said on the first step of the next part, so a long lesson has places to stop.
+const PART_DONE: &str = "Часть пройдена. Можно сделать перерыв: «Закончить» запомнит, где вы остановились.";
 
 fn finish(world: &mut World) {
     let id = {
@@ -1803,8 +2205,9 @@ fn finish(world: &mut World) {
     };
     if let Some(id) = id {
         let map = world.get_resource::<crate::editor::Editor>().map(|e| e.doc.path.clone());
+        let at = world.resource::<Lessons>().origin;
         let mut s = world.resource_mut::<crate::settings::Settings>();
-        s.lessons.insert(id, Progress { step: 0, map, finished: true, ready: true });
+        s.lessons.insert(id, Progress { step: 0, map, finished: true, ready: true, at });
         let _ = s.save();
     }
     let mut l = world.resource_mut::<Lessons>();
@@ -1821,8 +2224,9 @@ fn save_progress(world: &mut World) {
     let at = world.resource::<Lessons>().run.as_ref().map(|r| (r.lesson, r.step));
     world.resource_mut::<Lessons>().saved = at;
     let map = world.get_resource::<crate::editor::Editor>().map(|e| e.doc.path.clone());
+    let origin = world.resource::<Lessons>().origin;
     let mut s = world.resource_mut::<crate::settings::Settings>();
-    s.lessons.insert(id, Progress { step, map, finished: false, ready: true });
+    s.lessons.insert(id, Progress { step, map, finished: false, ready: true, at: origin });
     let _ = s.save();
 }
 
@@ -1833,20 +2237,54 @@ pub fn start(l: &mut Lessons, i: usize, settings: &crate::settings::Settings, ac
     l.ended = None;
     l.offer = None;
     l.pending = Some(x.id.clone());
-    // the empty map that is open already is the lesson's map
+    let clean = std::mem::take(&mut l.clean);
+    l.chain = false;
+    // the empty map that is open already is the lesson's map; it is the person's own and stays a tab
     if std::mem::take(&mut l.here) {
         return;
     }
+    l.mark = Some(l.open_map.clone());
     if let Some(p) = settings.lessons.get(&x.id).filter(|p| !p.finished && p.step > 0) {
         if p.map.is_some() && p.map == l.open_map {
             return;
         }
-        if let Some(m) = p.map.as_ref().filter(|m| m.exists()) {
-            actions.push(Action::Open { path: Some(m.clone()), fresh: false, force: false });
-            return;
-        }
     }
-    actions.push(Action::NewMap(new_map_req(x, false)));
+    // lesson after lesson on one learning map: the next one takes a free place on it, nothing new opens and
+    // what was built stays. A map of the person's own is never used for it
+    if on_learning_map(l, settings) && !clean {
+        actions.push(Action::Save { path: None });
+        l.mark = None;
+        l.chain = true;
+        return;
+    }
+    // the map the person works on comes back when the lesson ends
+    crate::tabs::set_back_to(l.open_map.as_deref());
+    // a lesson's own map is saved as it is, without a question: going from lesson to lesson is not leaving work
+    let lesson_map = l.open_map.is_some() && settings.lessons.values().any(|p| p.map == l.open_map);
+    if lesson_map {
+        actions.push(Action::Save { path: None });
+    }
+    l.leave = Some((l.open_map.clone(), false));
+    if let Some(m) = settings.lessons.get(&x.id).filter(|p| !p.finished && p.step > 0).and_then(|p| p.map.clone()).filter(|m| m.exists()) {
+        actions.push(Action::Open { path: Some(m), fresh: false, force: lesson_map });
+        return;
+    }
+    actions.push(Action::NewMap(new_map_req(x, lesson_map)));
+}
+
+/// The open map is a learning map: one a lesson made or ran on, never a map of the person's own.
+fn on_learning_map(l: &Lessons, settings: &crate::settings::Settings) -> bool {
+    l.open_map.as_deref().is_some_and(|m| is_practice(m) || crate::tabs::is_lesson(m) || settings.lessons.values().any(|p| p.map.as_deref() == Some(m)))
+}
+
+/// The person kept the open map instead of the one a starting lesson asked for: the lesson does not start.
+pub fn map_refused(world: &mut World) {
+    let mut l = world.resource_mut::<Lessons>();
+    if l.pending.is_some() && l.mark.is_some() {
+        l.pending = None;
+        l.mark = None;
+        l.rebuild = None;
+    }
 }
 
 /// A fresh map for a lesson, in a folder of its own. `force` leaves the map open now without asking to save
@@ -1855,12 +2293,20 @@ fn new_map_req(x: &Lesson, force: bool) -> crate::app::newmap::NewMapReq {
     let stamp = chrono_free_stamp();
     crate::app::newmap::NewMapReq {
         name: format!("Урок {} {stamp}", x.title.split_whitespace().next().unwrap_or("урок")),
-        size: x.map.size.clone(),
+        // room for the lessons that follow on the same map, each at a place of its own
+        size: Some(x.map.size.clone().filter(|s| s != "small").unwrap_or_else(|| "medium".into())),
         ground: x.map.ground.clone(),
         time: x.map.time.clone(),
         force,
         ..Default::default()
     }
+}
+
+/// A map made for a lesson by [`new_map_req`], by its file name (`urok_…`).
+fn is_practice(map: &std::path::Path) -> bool {
+    let pre = crate::app::newmap::file_stem("Урок x");
+    let pre = pre.trim_end_matches('x');
+    map.file_stem().is_some_and(|s| s.to_string_lossy().starts_with(pre))
 }
 
 /// Day of the month, hours and minutes from the system clock, so each lesson map gets its own folder.
@@ -1873,7 +2319,82 @@ const POINTED: &str = "wf_lesson_point";
 
 /// Whether the step of the running lesson points at this widget (as of the last frame).
 pub fn points_at(ctx: &egui::Context, name: &str) -> bool {
-    ctx.data(|d| d.get_temp::<Vec<String>>(egui::Id::new(POINTED))).is_some_and(|p| p.iter().any(|m| m == name))
+    ctx.data(|d| d.get_temp::<Vec<String>>(egui::Id::new(POINTED))).is_some_and(|p| p.iter().any(|m| names(m, name)))
+}
+
+/// Whether the step points at any widget whose name starts so: a folded card opens for its step.
+pub fn points_into(ctx: &egui::Context, prefix: &str) -> bool {
+    ctx.data(|d| d.get_temp::<Vec<String>>(egui::Id::new(POINTED))).is_some_and(|p| p.iter().any(|m| m.starts_with(prefix)))
+}
+
+const LEAD: &str = "wf_lesson_lead";
+
+/// The control the step's highlight is on (as of the last frame).
+fn lead(ctx: &egui::Context) -> Option<String> {
+    ctx.data(|d| d.get_temp::<Option<String>>(egui::Id::new(LEAD))).flatten()
+}
+
+/// A step's pointer `m` names this mark: exactly, or by a prefix ending in `*` (rows a list numbers itself).
+fn names(m: &str, name: &str) -> bool {
+    m.strip_suffix('*').map_or(m == name, |p| name.starts_with(p))
+}
+
+const SEEN: &str = "wf_lesson_point_seen";
+
+/// A control the step points at, as it is named: when its scrolling card or list has it out of sight, the
+/// list scrolls to it, so the step never asks for a button a newcomer would have to look for below the fold.
+/// Whether it was fully in sight goes into the port report (`lesson.point`) for the checks. Only the control
+/// with the highlight scrolls (see `lead`); once it is in sight, the first other one out of sight scrolls in
+/// as little as it can (a tile the step names under a search field). When that pushes the lead out, the
+/// pair at that distance is given up, and the lead keeps the list.
+pub fn bring_into_view(ctx: &egui::Context, name: &str, r: egui::Rect) {
+    type Seen = std::collections::HashMap<String, (u64, Option<bool>)>;
+    let pass = ctx.cumulative_pass_nr();
+    // the widget just placed with this rect; its interact rect is the part its clip (the scroll area) leaves
+    let hit = ctx.viewport(|v| v.this_pass.widgets.layers().find_map(|(_, ws)| ws.iter().rev().find(|w| w.rect == r).map(|w| (w.id, w.interact_rect))));
+    // a field sized to the panel can run a few points past its side clip; no list scrolls that way
+    let seen = hit.map(|(_, ir)| ir.width() >= r.width() - 8.0 && ir.height() >= r.height() - 1.0);
+    let lead = lead(ctx);
+    let (lead_at, last_extra) = (egui::Id::new("wf_lesson_lead_at"), egui::Id::new("wf_lesson_extra_scroll"));
+    let given_up = egui::Id::new("wf_lesson_extra_given_up");
+    if lead.as_deref() == Some(name) {
+        ctx.data_mut(|d| {
+            d.insert_temp(lead_at, r);
+            // the lead went out of sight right after another control scrolled in: they do not fit together
+            if seen == Some(false) {
+                if let Some((_, key)) = d.get_temp::<(u64, (String, i32))>(last_extra).filter(|(p, _)| pass.saturating_sub(*p) <= 3) {
+                    d.get_temp_mut_or_default::<Vec<(String, i32)>>(given_up).push(key);
+                    d.remove::<(u64, (String, i32))>(last_extra);
+                }
+            }
+        });
+        if let (Some(false), Some((id, _))) = (seen, hit) {
+            if let Some(resp) = ctx.read_response(id) {
+                resp.scroll_to_me(Some(egui::Align::Center));
+            }
+        }
+    } else if seen == Some(false) {
+        let key = ctx.data(|d| d.get_temp::<egui::Rect>(lead_at)).map(|l| (name.to_string(), ((r.center().y - l.center().y) / 8.0).round() as i32));
+        let go = key.as_ref().is_some_and(|key| {
+            ctx.data(|d| {
+                let (Some(m), Some(pointed)) = (d.get_temp::<Seen>(egui::Id::new(SEEN)), d.get_temp::<Vec<String>>(egui::Id::new(POINTED))) else { return false };
+                let fresh = |n: &(u64, Option<bool>)| pass.saturating_sub(n.0) <= 2;
+                let lead_seen = lead.as_deref().and_then(|l| m.get(l)).filter(|e| fresh(e)).and_then(|e| e.1) == Some(true);
+                // the first, in the step's order, of the other controls drawn and cut
+                let first = m.iter().filter(|(n, e)| fresh(e) && e.1 == Some(false) && Some(n.as_str()) != lead.as_deref()).filter_map(|(n, _)| pointed.iter().position(|q| names(q, n)).map(|i| (i, n.clone()))).min();
+                lead_seen && first.is_none_or(|(_, n)| n == name) && !d.get_temp::<Vec<(String, i32)>>(given_up).is_some_and(|g| g.contains(key))
+            })
+        });
+        if let (true, Some(key), Some((id, _))) = (go, key, hit) {
+            if let Some(resp) = ctx.read_response(id) {
+                resp.scroll_to_me(None);
+                ctx.data_mut(|d| d.insert_temp(last_extra, (pass, key)));
+            }
+        }
+    }
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<std::collections::HashMap<String, (u64, Option<bool>)>>(egui::Id::new(SEEN)).insert(name.to_string(), (pass, seen));
+    });
 }
 
 /// The marks the step up names (as of the last frame).
@@ -1887,7 +2408,9 @@ pub fn pointing(ctx: &egui::Context) -> bool {
 }
 
 const LINKS: &str = "wf_lesson_links";
-const ASK: &str = "wf_start_lesson";
+pub const ASK: &str = "wf_start_lesson";
+/// Id, title and what it is about of every lesson, for the command search.
+pub const TITLES: &str = "wf_lesson_titles";
 
 /// The lessons that teach each tool, for its «Справочник» card: (tool id, lesson id, lesson title).
 pub fn links(ctx: &egui::Context) -> Vec<(String, String, String)> {
@@ -1922,6 +2445,12 @@ pub fn system(
     cam: Query<(&Camera, &GlobalTransform), With<crate::MainCam>>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?.clone();
+    if !l.migrated {
+        l.migrated = true;
+        if migrate(&l.list, &mut settings) {
+            let _ = settings.save();
+        }
+    }
     // the key screen covers everything; a lesson card over it would still take clicks
     if !crate::license::ok() {
         return Ok(());
@@ -1938,16 +2467,42 @@ pub fn system(
     }
     let links: Vec<(String, String, String)> = l.list.iter().flat_map(|x| x.guide.iter().map(move |g| (g.clone(), x.id.clone(), x.title.clone()))).collect();
     ctx.data_mut(|d| d.insert_temp(egui::Id::new(LINKS), links));
+    let titles = egui::Id::new(TITLES);
+    if ctx.data(|d| d.get_temp::<std::sync::Arc<Vec<(String, String, String)>>>(titles)).is_none_or(|t| t.len() != l.list.len()) {
+        let t: Vec<(String, String, String)> = l.list.iter().map(|x| (x.id.clone(), x.title.clone(), x.about.clone())).collect();
+        ctx.data_mut(|d| d.insert_temp(titles, std::sync::Arc::new(t)));
+    }
     if l.picker {
         picker(&ctx, &mut l, &settings, &mut actions);
     }
     if actions.ui_report.is_object() {
-        let st = l.run.as_ref().and_then(|r| l.list.get(r.lesson).map(|x| serde_json::json!({"id": x.id, "step": r.step, "of": x.steps.len(), "moved": l.moved, "probes": l.probes, "say": x.steps.get(r.step).map(|s| crate::cmds::fill(&s.say))})));
+        // the controls the step points at that were named in the last two passes: true when fully in sight,
+        // null when no widget carries the name's rect (a whole panel or group)
+        let pass = ctx.cumulative_pass_nr();
+        let seen = ctx.data(|d| d.get_temp::<std::collections::HashMap<String, (u64, Option<bool>)>>(egui::Id::new(SEEN))).unwrap_or_default();
+        let st = l.run.as_ref().and_then(|r| {
+            l.list.get(r.lesson).map(|x| {
+                let ch = chapter_of(x, r.step);
+                // by the step's own pointer; one with `*` is in sight when any of its rows is
+                let pts = x.steps.get(r.step).map_or(&[][..], |s| &s.point[..]);
+                let point: serde_json::Map<String, Value> = pts
+                    .iter()
+                    .filter_map(|m| {
+                        let rows: Vec<Option<bool>> = seen.iter().filter(|(n, (p, _))| p + 2 >= pass && names(m, n)).map(|(_, (_, v))| *v).collect();
+                        (!rows.is_empty()).then(|| (m.clone(), if rows.contains(&Some(true)) { Value::Bool(true) } else if rows.contains(&Some(false)) { Value::Bool(false) } else { Value::Null }))
+                    })
+                    .collect();
+                serde_json::json!({"id": x.id, "step": r.step, "of": x.steps.len(), "moved": l.moved, "probes": l.probes, "ghost": l.ghost.len(), "say": x.steps.get(r.step).map(|s| crate::cmds::fill(&s.say)),
+                    "point": point, "lead": lead(&ctx), "part": ch.map(|c| c.0), "parts": ch.map(|c| c.1), "part_name": ch.map(|c| c.2.to_string()), "part_at": ch.map(|c| c.3), "framed": l.fitted == Some((r.lesson, r.step)), "at": l.origin})
+            })
+        });
         actions.ui_report["lesson"] = st.unwrap_or(Value::Null);
         actions.ui_report["lesson_end"] = l.ended.and_then(|i| l.list.get(i)).map_or(Value::Null, |x| Value::from(x.id.clone()));
         actions.ui_report["lesson_offer"] = l.offer.as_ref().and_then(|(i, _)| l.list.get(*i)).map_or(Value::Null, |x| Value::from(x.id.clone()));
     }
     ctx.data_mut(|d| d.remove_temp::<Vec<String>>(egui::Id::new(POINTED)));
+    theme::set_keep_clear(None);
+    ctx.data_mut(|d| d.remove::<egui::Rect>(egui::Id::new(GHOST_AT)));
     let Some(u) = u else { return Ok(()) };
     if let Some(li) = l.ended {
         end_card(&ctx, &mut l, li, &u, &settings, &mut actions);
@@ -1966,11 +2521,14 @@ pub fn system(
     if !u.simple && step.point.iter().any(|m| m.starts_with("kind:")) {
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("wf_open_filters"), true));
     }
+    // only the first pointer that is drawn is scrolled to: two pointers at the two ends of one long list would
+    // pull it back and forth
+    let lead = step.point.iter().find_map(|m| u.extra.rects.iter().rev().find(|(k, _, _)| names(m, k)).map(|(k, r, _)| (k.clone(), *r)));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(LEAD), lead.as_ref().map(|x| x.0.clone())));
     let last = |name: &str| u.extra.rects.iter().rev().find(|(k, _, _)| k == name).map(|(_, r, _)| *r);
     // a button scrolled out of its card is not ringed, a half-shown one only where it shows
     let target = step.point.iter().filter(|m| last(&format!("hidden:{m}")).is_none()).find_map(|m| last(&format!("seen:{m}")).or_else(|| last(m)));
-    if let Some(t) = target {
-        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, "lesson_ring".into()));
+    if let Some(t) = target {        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, "lesson_ring".into()));
         let k = (ctx.input(|i| i.time) * 3.0).sin() as f32 * 0.5 + 0.5;
         p.rect_stroke(t.expand(3.0 + 3.0 * k), 6.0, egui::Stroke::new(2.5, theme::ACCENT), egui::StrokeKind::Outside);
         ctx.request_repaint();
@@ -1990,7 +2548,11 @@ pub fn system(
                 let m = m.to_lowercase();
                 ["сначала", "нельзя", "не вышл", "нет ", " не ", "не найден", "ошибка", "только"].iter().any(|w| m.contains(w)) || m.starts_with("не ")
             };
-            let refusal = now.filter(|m| Some(m) != base.as_ref() && refuses(m)).map(|m| m.trim_end_matches('.').to_string());
+            let refusal = now.filter(|m| Some(m) != base.as_ref() && refuses(m)).map(|m| {
+                // the card says «Не вышло:» itself; a message that already starts so is not said twice
+                let m = m.trim_end_matches('.');
+                m.strip_prefix("Не вышло:").map_or(m, str::trim_start).to_string()
+            });
             (r.wrong, refusal)
         }
         None => (None, None),
@@ -2001,18 +2563,157 @@ pub fn system(
     let mut stop = false;
     let mut ack = false;
     let mut again = false;
-    let (at, of) = place_of(&lesson, si);
+    let chapter = chapter_of(&lesson, si);
+    let (at, of) = if chapter.is_some() { place_in_chapter(&lesson, si) } else { place_of(&lesson, si) };
+    // the view's corner less the margins: a large interface leaves a narrow view
+    let mut w = (view.width() - 50.0).min(380.0).max(160.0);
+    let mut corner = (egui::Align2::LEFT_BOTTOM, egui::pos2(view.left() + 12.0, view.bottom() - 12.0));
+    // a dialog the card would cover (its buttons sit low, where the card is): the card narrows to the wider
+    // side of it; the frame and margins take 36 of the width
+    // a modal's area is the whole window (its backdrop): the dialog itself is what its widgets cover
+    let screen = ctx.content_rect();
+    let modal = ctx.memory(|m| m.top_modal_layer()).and_then(|l| {
+        ctx.viewport(|v| {
+            v.prev_pass.widgets.get_layer(l).map(|w| w.rect).filter(|r| r.width() < screen.width() * 0.9 || r.height() < screen.height() * 0.9).reduce(|a, b| a.union(b))
+        })
+    }).map(|r| r.expand(12.0));
+    let was = ctx.memory(|m| m.area_rect(egui::Id::new("lesson_card")));
+    // a window that is not modal steps the card aside too when the step points into it: the step is worked in
+    // that window, all of it («Собрать» low in the build window, the tiles under the search of «Материалы»)
+    let home_of = |c: egui::Rect| egui::Rect::from_min_size(egui::pos2(view.left() + 12.0, view.bottom() - 12.0 - c.height()), egui::vec2(w + 36.0, c.height()));
+    let pointed_win = was.and_then(|_| {
+        let hit: Vec<egui::Rect> = u.extra.rects.iter().filter(|(k, _, _)| step.point.iter().any(|m| names(m, k))).map(|(_, r, _)| *r).collect();
+        // the view and the side panels lie under everything: only a window or card over them moves the card
+        ctx.viewport(|v| {
+            v.prev_pass.widgets.layers().find_map(|(l, ws)| {
+                (l.order != egui::Order::Background && l.id != egui::Id::new("lesson_card") && ws.iter().any(|x| hit.contains(&x.rect))).then_some(*l)
+            })
+        })
+    }).and_then(|l| ctx.memory(|m| m.area_rect(l.id))).map(|r| r.expand(12.0));
+    let blocks_panels = modal.is_some();
+    let modal = modal.or(pointed_win);
+    // the step's picture (the frame to draw, the ring to press) under the card in its corner: the card takes the
+    // other bottom corner of the view when the picture is clear of it there
+    if let (Some(g), Some(c)) = (ghost_at(&ctx), was) {
+        let home = home_of(c);
+        let other = egui::Rect::from_min_size(egui::pos2(view.right() - 12.0 - home.width(), home.top()), home.size());
+        if g.intersects(home) && !g.intersects(other) {
+            corner = (egui::Align2::RIGHT_BOTTOM, egui::pos2(view.right() - 12.0, view.bottom() - 12.0));
+        }
+    }
+    // a small interface (1.5 on a 1280×800 window leaves about 850×530): the card keeps one line of the step and
+    // its buttons, and opens in full on request; the first step of a part adds one line of which part it is
+    let small = screen.height() < 600.0;
+    let open_id = egui::Id::new("wf_lesson_card_open");
+    // opened for this step only: the next step is short again
+    let opened = ctx.data(|d| d.get_temp::<(usize, usize)>(open_id)) == Some((li, si));
+    let mut compact = small && !opened;
+    let mut room = view;
+    let mut behind = false;
+    if let (Some(m), Some(c)) = (modal, was) {
+        // where the card stands when nothing is in the way, not where it stood last frame: else it would flicker
+        if m.intersects(home_of(c)) {
+            compact |= small;
+            // the side panels are blocked by a dialog anyway: at a large interface scale the view alone leaves
+            // no room beside it. Beside a window the step works in, the panels stay usable and the card keeps to
+            // the view while it fits there
+            let beside = |room: egui::Rect| (m.left() - room.left() - 12.0 - 36.0 - 8.0, room.right() - m.right() - 12.0 - 36.0 - 8.0);
+            room = if !blocks_panels && { let (l, r) = beside(view); l.max(r) >= 160.0 } { view } else { screen };
+            let (left, right) = beside(room);
+            let (below, above) = (screen.bottom() - m.bottom() - 8.0, m.top() - screen.top() - 8.0);
+            if right > left && right >= 160.0 {
+                w = w.min(right);
+                corner = (egui::Align2::RIGHT_BOTTOM, egui::pos2(room.right() - 12.0, view.bottom() - 12.0));
+            } else if left >= 160.0 {
+                w = w.min(left);
+                corner = (egui::Align2::LEFT_BOTTOM, egui::pos2(room.left() + 12.0, view.bottom() - 12.0));
+            } else if below >= c.height() {
+                corner = (egui::Align2::CENTER_BOTTOM, egui::pos2(m.center().x, screen.bottom() - 4.0));
+            } else if above >= c.height() {
+                corner = (egui::Align2::CENTER_BOTTOM, egui::pos2(m.center().x, m.top() - 4.0));
+            } else {
+                // no free spot at all: the dialog wins, the card waits behind it until it closes
+                room = view;
+                behind = true;
+            }
+        }
+    }
     // over a modal window too: a step can ask to close one, and «Показать» must still be pressable
     let r = egui::Area::new(egui::Id::new("lesson_card"))
-        .order(egui::Order::Tooltip)
-        .pivot(egui::Align2::LEFT_BOTTOM)
-        .fixed_pos(egui::pos2(view.left() + 12.0, view.bottom() - 12.0))
-        .constrain_to(view)
+        .order(if behind { egui::Order::Middle } else { egui::Order::Tooltip })
+        .pivot(corner.0)
+        .fixed_pos(corner.1)
+        .constrain_to(room)
         .show(&ctx, |ui| {
             egui::Frame::new().fill(theme::PANEL).corner_radius(8).inner_margin(12).stroke(egui::Stroke::new(1.0, theme::ACCENT)).show(ui, |ui| {
-                // the view's corner less the margins: a large interface leaves a narrow view
-                ui.set_max_width((view.width() - 50.0).min(380.0).max(160.0));
-                ui.label(theme::faint(format!("{} · шаг {at} из {of}", lesson.title)));
+                ui.set_max_width(w);
+                if compact {
+                    let say = crate::cmds::fill(&step.say);
+                    let main = say.split_once('\n').map_or(say.as_str(), |(m, _)| m);
+                    if let (Some((k, n, name, _)), 1) = (&chapter, at) {
+                        let h = ui.add(egui::Label::new(theme::faint(format!("Часть {k} из {n}: {name}"))).truncate());
+                        theme::mark(ui.ctx(), "lesson:part", h.rect);
+                    }
+                    if let Some(n) = note {
+                        let b = ui.add(egui::Label::new(egui::RichText::new(n).color(theme::ACCENT)).truncate());
+                        theme::mark(ui.ctx(), "lesson:note", b.rect);
+                    }
+                    // the whole instruction shows on hover and under «…»
+                    ui.add(egui::Label::new(egui::RichText::new(main).size(15.5)).truncate());
+                    let why = if let Some(name) = empty_kit.as_ref() {
+                        Some(format!("В наборе «{name}» пусто: найдите дерево в каталоге справа и нажмите на него."))
+                    } else if let Some(w) = wrong {
+                        Some(crate::cmds::fill(w))
+                    } else if let Some(m) = refusal.as_ref() {
+                        Some(format!("Не вышло: {m}."))
+                    } else {
+                        stray.as_ref().map(|m| crate::cmds::fill(&format!("Сделано «{m}» — шаг просит другое. Вернуть: {{key:edit.undo}}.")))
+                    };
+                    if let Some(t) = why {
+                        let b = ui.add(egui::Label::new(egui::RichText::new(t).color(theme::WARN)).truncate());
+                        theme::mark(ui.ctx(), "lesson:why", b.rect);
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if step.done.ack {
+                            let b = ui.add(egui::Button::new(egui::RichText::new("Понятно").color(theme::TEXT)).fill(theme::ACCENT_BG).stroke(egui::Stroke::new(1.0, theme::ACCENT)));
+                            theme::mark(ui.ctx(), "lesson:ack", b.rect);
+                            ack = b.clicked();
+                        }
+                        if !step.show.is_empty() {
+                            let b = ui.button("Показать").on_hover_text(crate::cmds::fill("Сделать этот шаг за вас; {key:edit.undo} отменит"));
+                            theme::mark(ui.ctx(), "lesson:show", b.rect);
+                            show = b.clicked();
+                        }
+                        let b = ui.button("Пропустить");
+                        theme::mark(ui.ctx(), "lesson:skip", b.rect);
+                        skip = b.clicked();
+                        if si > 0 {
+                            let b = ui.button("Назад");
+                            theme::mark(ui.ctx(), "lesson:back", b.rect);
+                            back = b.clicked();
+                        }
+                        let b = ui.button("Закончить");
+                        theme::mark(ui.ctx(), "lesson:stop", b.rect);
+                        stop = b.clicked();
+                        let b = ui.button("…").on_hover_text(format!("Подробнее: {} · шаг {at} из {of}", lesson.title));
+                        theme::mark(ui.ctx(), "lesson:more", b.rect);
+                        if b.clicked() {
+                            ui.ctx().data_mut(|d| d.insert_temp(open_id, (li, si)));
+                        }
+                    });
+                    return;
+                }
+                match chapter {
+                    Some((k, n, name, _)) => {
+                        let h = ui.label(theme::faint(format!("{} · часть {k} из {n}", lesson.title)));
+                        theme::mark(ui.ctx(), "lesson:part", h.rect);
+                        let h = ui.label(egui::RichText::new(format!("{name} · шаг {at} из {of}")).color(theme::ACCENT));
+                        theme::mark(ui.ctx(), "lesson:part_name", h.rect);
+                    }
+                    None => {
+                        ui.label(theme::faint(format!("{} · шаг {at} из {of}", lesson.title)));
+                    }
+                }
                 if let Some(n) = note {
                     let b = ui.colored_label(theme::ACCENT, n);
                     theme::mark(ui.ctx(), "lesson:note", b.rect);
@@ -2040,7 +2741,8 @@ pub fn system(
                     theme::mark(ui.ctx(), "lesson:why", b.rect);
                 }
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
+                // wraps when the card steps aside from a dialog and gets narrow
+                ui.horizontal_wrapped(|ui| {
                     if step.done.ack {
                         let b = ui.add(egui::Button::new(egui::RichText::new("Понятно").color(theme::TEXT)).fill(theme::ACCENT_BG).stroke(egui::Stroke::new(1.0, theme::ACCENT)));
                         theme::mark(ui.ctx(), "lesson:ack", b.rect);
@@ -2063,12 +2765,60 @@ pub fn system(
                     theme::mark(ui.ctx(), "lesson:stop", b.rect);
                     stop = b.clicked();
                 });
-                let b = ui.link(theme::faint("Начать шаг заново")).on_hover_text("Отменить всё, что сделано на этом шаге, и сделать его снова");
-                theme::mark(ui.ctx(), "lesson:again", b.rect);
-                again = b.clicked();
+                ui.horizontal(|ui| {
+                    let b = ui.link(theme::faint("Начать шаг заново")).on_hover_text("Отменить всё, что сделано на этом шаге, и сделать его снова");
+                    theme::mark(ui.ctx(), "lesson:again", b.rect);
+                    again = b.clicked();
+                    if small {
+                        let b = ui.link(theme::faint("Свернуть"));
+                        theme::mark(ui.ctx(), "lesson:less", b.rect);
+                        if b.clicked() {
+                            ui.ctx().data_mut(|d| d.remove_temp::<(usize, usize)>(open_id));
+                        }
+                    }
+                });
             });
         });
     theme::mark(&ctx, "lesson:card", r.response.rect);
+    theme::set_keep_clear(Some(r.response.rect));
+    // the picture of a new step: in the free part of the view (above the card, inside the side panels) or the
+    // camera is moved once to bring it there, whatever the window's size
+    if l.shown_since.is_none_or(|(at, _)| at != (li, si)) {
+        l.shown_since = Some(((li, si), std::time::Instant::now()));
+        l.begun = false;
+    }
+    // moving the view under a drag already started would put the work somewhere else than aimed
+    let (pressed, down, at) = ctx.input(|i| (i.pointer.any_pressed(), i.pointer.any_down(), i.pointer.press_origin()));
+    // a press on a card or window over the view (a tool's card, a row of tools) is not work on the map
+    if pressed && at.is_some_and(|p| view.contains(p) && !r.response.rect.contains(p) && ctx.layer_id_at(p).is_none_or(|l| l.order == egui::Order::Background)) {
+        l.begun = true;
+    }
+    // the step's own camera, a stroke or a hand being played moves the view first
+    let settled = l.shown_since.is_some_and(|(_, t)| t.elapsed().as_secs_f32() > 0.8) && l.hand.is_none() && l.stroke.is_none() && !l.begun && !down;
+    if l.fitted != Some((li, si)) && settled {
+        if let Some(g) = ghost_at(&ctx) {
+            let c = r.response.rect;
+            // the card, the tool cards over the view («Дорога по точкам», «Создать воду»), the keys and the open
+            // tool column (it stays up while the step names one of its tools) are taken out of the view; the
+            // largest part left is where the picture goes. The card's own corner counts as taken too: a card
+            // moved aside for the picture comes back once the picture is clear of its corner, and would then
+            // stand on a picture fitted only around where it was
+            let home = egui::Rect::from_min_size(egui::pos2(view.left() + 12.0, view.bottom() - 12.0 - c.height()), c.size());
+            let over: Vec<egui::Rect> = [c, home]
+                .into_iter()
+                .chain(u.extra.rects.iter().filter(|(k, _, _)| {
+                    let k: &str = k;
+                    k == "shape:card" || k == "water:card" || k == "keys:panel" || k.starts_with("group:row:") || k.starts_with("daylight:")
+                }).map(|(_, r, _)| *r))
+                .collect();
+            let free = free_part(view.shrink(12.0), &over);
+            if free.contains_rect(g) {
+                l.fitted = Some((li, si));
+            } else {
+                l.fit_req = Some((g, free, ctx.content_rect()));
+            }
+        }
+    }
     if show {
         l.show_req = Some(step.show.clone());
     }
@@ -2092,8 +2842,9 @@ pub fn system(
     }
     if stop {
         l.run = None;
-        // the practice map keeps what was done, so the lesson picks up from here
+        // the practice map keeps what was done, so the lesson picks up from here; then it closes
         actions.push(Action::Save { path: None });
+        actions.push(Action::Tabs(crate::tabs::TabsReq::LessonOver));
     }
     Ok(())
 }
@@ -2167,13 +2918,45 @@ fn draw_ghost(ctx: &egui::Context, ghost: &[Ghost], cam: &Camera, gt: &GlobalTra
     }
     if shown > 0 {
         theme::mark(ctx, "lesson:ghost", view);
-        // where the picture lies on screen: the keys stand clear of it, and checks ask for it
+        // where the picture lies on screen: the card and the keys stand clear of it, and checks ask for it
         theme::mark(ctx, "lesson:ghost_at", at);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(GHOST_AT), at));
         crate::ui::keypanel::claim(ctx, "lesson picture", Some(at));
         ctx.request_repaint();
     } else {
+        ctx.data_mut(|d| d.remove::<egui::Rect>(egui::Id::new(GHOST_AT)));
         crate::ui::keypanel::claim(ctx, "lesson picture", None);
     }
+}
+
+const GHOST_AT: &str = "wf_lesson_ghost_at";
+
+/// The largest rectangle of `view` clear of every rect of `over`: each one cuts the free parts it lies on into
+/// the strips above, below, left and right of it.
+fn free_part(view: egui::Rect, over: &[egui::Rect]) -> egui::Rect {
+    let mut parts = vec![view];
+    for o in over.iter().map(|o| o.expand(8.0)) {
+        let mut next = Vec::new();
+        for p in parts {
+            if !p.intersects(o) {
+                next.push(p);
+                continue;
+            }
+            next.extend([
+                egui::Rect::from_min_max(p.min, egui::pos2(p.max.x, o.min.y)),
+                egui::Rect::from_min_max(egui::pos2(p.min.x, o.max.y), p.max),
+                egui::Rect::from_min_max(p.min, egui::pos2(o.min.x, p.max.y)),
+                egui::Rect::from_min_max(egui::pos2(o.max.x, p.min.y), p.max),
+            ].into_iter().filter(|r| r.width() >= 60.0 && r.height() >= 60.0));
+        }
+        parts = next;
+    }
+    parts.into_iter().max_by(|a, b| a.area().total_cmp(&b.area())).unwrap_or(view)
+}
+
+/// Where the step's picture lay on screen last frame, while a lesson draws one.
+pub fn ghost_at(ctx: &egui::Context) -> Option<egui::Rect> {
+    ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(GHOST_AT)))
 }
 
 /// Convex hull of screen points, counter-clockwise.
@@ -2259,7 +3042,8 @@ fn end_card(ctx: &egui::Context, l: &mut Lessons, li: usize, u: &UiState, settin
             });
         }
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
+        // a long next title fills a narrow card: «Закрыть» goes to the next line, not past the card's edge
+        ui.horizontal_wrapped(|ui| {
             if let Some(n) = next.and_then(|n| l.list.get(n)) {
                 let b = strong_button(ui, &format!("Дальше: «{}»", n.title)).on_hover_text(format!("{} — около {} мин", n.about, n.minutes.max(1)));
                 theme::mark(ui.ctx(), "lesson:next", b.rect);
@@ -2281,9 +3065,13 @@ fn end_card(ctx: &egui::Context, l: &mut Lessons, li: usize, u: &UiState, settin
     }
     if close {
         l.ended = None;
+        actions.push(Action::Save { path: None });
+        actions.push(Action::Tabs(crate::tabs::TabsReq::LessonOver));
     }
     if go_next {
         if let Some(n) = next {
+            // saved, the finished map leaves nothing behind when the next lesson's map takes its place
+            actions.push(Action::Save { path: None });
             start(l, n, settings, actions);
         }
     }
@@ -2302,7 +3090,7 @@ fn offer(ctx: &egui::Context, l: &mut Lessons, u: &UiState, s: &mut crate::setti
         if !s.tour_done && on {
             s.tour_done = true;
             let _ = s.save();
-            if !l.list.is_empty() {
+            if l.list.first().is_some_and(|x| !s.lessons.get(&x.id).is_some_and(|p| p.finished)) {
                 l.offer = Some((0, String::new()));
             }
         } else if let Some(r) = row.as_ref().filter(|r| on && !s.lessons_offered.contains(r)) {
@@ -2385,8 +3173,13 @@ fn picker(ctx: &egui::Context, l: &mut Lessons, settings: &crate::settings::Sett
     let mut open = true;
     let mut pick = None;
     let r = egui::Window::new("Обучение").open(&mut open).collapsible(false).resizable(false).default_width(640.0).order(egui::Order::Foreground).constrain_to(ctx.content_rect()).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
-        let on = if l.here { "на этой карте" } else { "на своей учебной карте" };
-        ui.label(theme::dim(format!("Каждый урок — одна вещь, несколько минут, {on}. Шаг засчитывается сам, когда вы его сделали; урок можно оставить и продолжить потом.")));
+        let going_on = !l.here && on_learning_map(l, settings);
+        let on = if l.here { "на этой карте" } else if going_on && !l.clean { "на открытой учебной карте, рядом с тем, что уже построено" } else { "на своей учебной карте" };
+        ui.label(theme::dim(format!("Каждый урок — одна тема по частям, {on}. Шаг засчитывается сам, когда вы его сделали; после любой части урок можно оставить и продолжить потом.")));
+        if going_on {
+            let r = ui.checkbox(&mut l.clean, "Начать на чистой карте");
+            theme::mark(ui.ctx(), "lesson:clean", r.rect);
+        }
         ui.add_space(8.0);
         let room = (ctx.content_rect().height() - 220.0).max(200.0);
         // all the tiles when the screen has room: a window grows to its content only a little each frame
@@ -2410,10 +3203,13 @@ fn picker(ctx: &egui::Context, l: &mut Lessons, settings: &crate::settings::Sett
                 let state = match p {
                     _ if !ready => "готовится".to_string(),
                     Some(p) if p.finished => "пройден".to_string(),
-                    Some(p) if p.step > 0 => {
-                        let (at, of) = place_of(x, p.step);
-                        format!("продолжить: шаг {at} из {of}")
-                    }
+                    Some(p) if p.step > 0 => match chapter_of(x, p.step) {
+                        Some((k, n, _, _)) => format!("продолжить: часть {k} из {n}"),
+                        None => {
+                            let (at, of) = place_of(x, p.step);
+                            format!("продолжить: шаг {at} из {of}")
+                        }
+                    },
                     _ => format!("около {} мин", x.minutes.max(1)),
                 };
                 let (rect, resp) = ui.allocate_exact_size(TILE, if ready { egui::Sense::click() } else { egui::Sense::hover() });
@@ -2464,6 +3260,7 @@ fn picker(ctx: &egui::Context, l: &mut Lessons, settings: &crate::settings::Sett
     if !open {
         l.picker = false;
         l.here = false;
+        l.clean = false;
     }
     if let Some(i) = pick {
         start(l, i, settings, actions);
@@ -2480,6 +3277,73 @@ pub type ProgressMap = BTreeMap<String, Progress>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_picture_goes_to_the_largest_part_left_by_the_cards() {
+        let r = |a: f32, b: f32, c: f32, d: f32| egui::Rect::from_min_max(egui::pos2(a, b), egui::pos2(c, d));
+        let view = r(0.0, 0.0, 600.0, 600.0);
+        // a tool card along the top and the lesson card in the bottom left: the strip right of the lesson card
+        let free = free_part(view, &[r(40.0, 20.0, 560.0, 300.0), r(10.0, 400.0, 380.0, 590.0)]);
+        assert_eq!(free, r(388.0, 308.0, 600.0, 600.0));
+        assert_eq!(free_part(view, &[]), view);
+    }
+
+    #[test]
+    fn the_next_lesson_goes_on_on_the_learning_map_and_never_on_ones_own() {
+        let mut l = load();
+        let settings = |map: &str| {
+            let mut s = crate::settings::Settings::default();
+            s.lessons.insert("basics".into(), Progress { step: 20, map: Some(PathBuf::from(map)), finished: true, ready: true, at: [0.0, 0.0] });
+            s
+        };
+        let next = l.list.iter().position(|x| x.id == "home").expect("home lesson");
+        // from the map of the lesson just finished: saved, and the next lesson goes on there
+        l.open_map = Some(PathBuf::from("lesson_basics.vmf"));
+        let mut a = Actions::new(std::time::Duration::ZERO);
+        start(&mut l, next, &settings("lesson_basics.vmf"), &mut a);
+        let q = a.queued();
+        assert!(matches!(q.as_slice(), [Action::Save { path: None }]), "{q:?}");
+        assert!(l.chain && l.leave.is_none() && l.mark.is_none());
+        assert_eq!(l.pending.as_deref(), Some("home"));
+        // «Начать на чистой карте»: saved first, then the new map without the question
+        l.chain = false;
+        l.clean = true;
+        let mut a = Actions::new(std::time::Duration::ZERO);
+        start(&mut l, next, &settings("lesson_basics.vmf"), &mut a);
+        let q = a.queued();
+        assert!(matches!(q.as_slice(), [Action::Save { path: None }, Action::NewMap(r)] if r.force), "{q:?}");
+        assert!(!l.chain && !l.clean);
+        assert_eq!(l.leave, Some((Some(PathBuf::from("lesson_basics.vmf")), false)));
+        // from a map of one's own: nothing is saved behind the user's back, the usual question may come
+        l.open_map = Some(PathBuf::from("my_map.vmf"));
+        let mut a = Actions::new(std::time::Duration::ZERO);
+        start(&mut l, next, &settings("lesson_basics.vmf"), &mut a);
+        let q = a.queued();
+        assert!(matches!(q.as_slice(), [Action::NewMap(r)] if !r.force), "{q:?}");
+        assert!(!l.chain);
+    }
+
+    #[test]
+    fn a_lesson_moved_on_the_map_takes_all_its_places_along() {
+        let l = load();
+        let home = l.list.iter().find(|x| x.id == "home").expect("home lesson");
+        let moved = shifted(home, [2048.0, -512.0]);
+        let (lo, hi) = footprint(home).expect("home uses the map");
+        let (mlo, mhi) = footprint(&moved).expect("so does the moved one");
+        assert_eq!([mlo[0] - lo[0], mlo[1] - lo[1], mhi[0] - hi[0], mhi[1] - hi[1]], [2048.0, -512.0, 2048.0, -512.0]);
+        assert_eq!(moved.setup[0]["a"], serde_json::json!([2888.0, 60.0]));
+        // a view goes along, its angles do not; heights stay
+        let cam = moved.steps.iter().flat_map(|s| &s.begin).find_map(|r| r.get("cam")).expect("a view");
+        let cam0 = home.steps.iter().flat_map(|s| &s.begin).find_map(|r| r.get("cam")).expect("a view");
+        assert_eq!(cam[0][0].as_f64().unwrap() - cam0[0][0].as_f64().unwrap(), 2048.0);
+        assert_eq!(cam[0][2], cam0[0][2]);
+        assert_eq!(cam[1], cam0[1]);
+        for (s, s0) in moved.steps.iter().zip(&home.steps) {
+            if let (Some(a), Some(a0)) = (s.done.area, s0.done.area) {
+                assert_eq!([a[0] - a0[0], a[1] - a0[1]], [2048.0, -512.0]);
+            }
+        }
+    }
 
     #[test]
     fn built_in_lessons_hold_together() {
@@ -2509,10 +3373,68 @@ mod tests {
                 if let Some(r) = &s.done.row {
                     assert!(tools.contains(&r.as_str()), "{}: no tool row {r}", l.id);
                 }
-                for v in s.show.iter().chain(&l.setup) {
+                for v in s.show.iter().chain(&l.setup).chain(&s.begin) {
                     assert!(v.get("cmd").and_then(|c| c.as_str()).is_some(), "{}: a request without cmd", l.id);
                 }
+                assert!(s.chapter.is_some() || s.begin.is_empty(), "{}: `begin` on a step that opens no part", l.id);
+                // `moved` counts only what the step found there, `fresh` only what it did not: never both
+                assert!(!(s.done.fresh && s.done.moved.is_some()), "{}: `fresh` with `moved` can never hold", l.id);
             }
+            // a long lesson goes in parts that each have something to do, the first one from its first step
+            if l.steps.len() > 8 {
+                assert!(l.steps[0].chapter.is_some(), "{}: long, but the first step opens no part", l.id);
+                let starts: Vec<usize> = l.steps.iter().enumerate().filter(|(_, s)| s.chapter.is_some()).map(|(i, _)| i).collect();
+                assert!(starts.len() >= 2, "{}: one part only", l.id);
+                for w in starts.windows(2) {
+                    assert!(l.steps[w[0]..w[1]].iter().any(|s| s.available()), "{}: an empty part at step {}", l.id, w[0] + 1);
+                }
+            }
+            assert!(l.steps.len() <= 24, "{}: {} steps is too long for one sitting", l.id, l.steps.len());
         }
+        // nothing of the old course is lost: every old lesson lives in exactly one new one
+        for old in OLD_IDS {
+            let n = list.iter().filter(|l| l.replaces.iter().any(|r| r == old)).count();
+            assert_eq!(n, 1, "old lesson {old} is taken in by {n} lessons");
+            assert!(list.iter().all(|l| l.id != *old), "old id {old} reused: its saved step numbers would point into another lesson");
+        }
+        assert!(list.len() <= 9, "{} lessons", list.len());
+    }
+
+    fn lesson(id: &str, steps: &[(Option<&str>, Option<&str>)]) -> Lesson {
+        let steps: Vec<Value> = steps.iter().map(|(c, needs)| serde_json::json!({"say": "x", "done": {"ack": true}, "chapter": c, "needs": needs})).collect();
+        serde_json::from_value(serde_json::json!({"id": id, "title": "t", "steps": steps})).unwrap()
+    }
+
+    #[test]
+    fn parts_count_their_own_steps() {
+        let l = lesson("a", &[(Some("Один"), None), (None, None), (Some("Два"), None), (None, Some("no.such.tool")), (None, None)]);
+        assert_eq!(chapter_of(&l, 0).map(|c| (c.0, c.1, c.2, c.3)), Some((1, 2, "Один", 0)));
+        assert_eq!(chapter_of(&l, 1).map(|c| c.0), Some(1));
+        assert_eq!(chapter_of(&l, 4).map(|c| (c.0, c.3)), Some((2, 2)));
+        assert_eq!(place_in_chapter(&l, 1), (2, 2));
+        // a step this build has no tool for is not counted
+        assert_eq!(place_in_chapter(&l, 4), (2, 2));
+        let flat = lesson("b", &[(None, None), (None, None)]);
+        assert!(chapter_of(&flat, 1).is_none());
+    }
+
+    #[test]
+    fn old_records_finish_a_lesson_only_when_all_were_finished() {
+        let mut list = vec![lesson("big", &[(Some("x"), None)]), lesson("other", &[(Some("x"), None)])];
+        list[0].replaces = vec!["a".into(), "b".into()];
+        list[1].replaces = vec!["c".into()];
+        let mut s = crate::settings::Settings::default();
+        let done = Progress { step: 0, map: None, finished: true, ready: true, at: [0.0, 0.0] };
+        s.lessons.insert("a".into(), done.clone());
+        s.lessons.insert("b".into(), done.clone());
+        s.lessons.insert("c".into(), Progress { step: 2, map: None, finished: false, ready: true, at: [0.0, 0.0] });
+        assert!(migrate(&list, &mut s));
+        assert!(s.lessons.get("big").is_some_and(|p| p.finished && p.step == 0));
+        assert!(!s.lessons.contains_key("other"), "half done is not done");
+        // a record of the new lesson's own is never overwritten
+        s.lessons.insert("other".into(), Progress { step: 3, map: None, finished: false, ready: true, at: [0.0, 0.0] });
+        s.lessons.insert("c".into(), done);
+        assert!(!migrate(&list, &mut s));
+        assert_eq!(s.lessons.get("other").map(|p| p.step), Some(3));
     }
 }

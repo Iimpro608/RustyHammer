@@ -11,8 +11,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::doc::{NetKey, NetState};
 
-/// Bumped whenever a message changes meaning; both sides must have the same.
-pub const PROTO: u32 = 4;
+/// Bumped whenever a message changes meaning; both sides must have the same. 5: ground strokes as the numbers
+/// they changed (`NetKey::Ground`).
+pub const PROTO: u32 = 5;
 /// Port the editor offers unless told another; far from the game's 27015/27016.
 pub const DEFAULT_PORT: u16 = 41414;
 /// Before the room code is checked.
@@ -290,6 +291,18 @@ impl Moving {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Caps {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ground_size: bool,
+}
+
+impl Caps {
+    pub fn is_empty(&self) -> bool {
+        !self.ground_size
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Resume {
     /// The server's history line the editor was on.
@@ -317,11 +330,14 @@ pub enum ToServer {
     },
     /// Changes of this editor; `op` counts up per session.
     /// `base`: the last change from the server this editor had when it made this one.
+    /// `strict_base`: when true, the server requires its current seq to equal `base` before applying.
     Op {
         op: u64,
         items: Vec<Item>,
         #[serde(default)]
         base: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        strict_base: bool,
     },
     /// Everything this editor has selected now.
     Hold { ids: Vec<u64> },
@@ -397,6 +413,9 @@ pub enum ToClient {
         packs: Vec<PackInfo>,
         /// Present when the editor's own copy can catch up; otherwise a map follows.
         caught_up: Option<CatchUp>,
+        /// Optional server capabilities; omitted when empty for v5 backwards compatibility.
+        #[serde(default, skip_serializing_if = "Caps::is_empty")]
+        caps: Caps,
     },
     /// The map as the server has it at `seq`; its text follows as the next frame.
     /// `asides`: texts kept beside the map (the groups file), by name.
@@ -520,6 +539,11 @@ pub fn write_json<T: Serialize>(w: &mut impl Write, msg: &T) -> std::io::Result<
 pub fn encode_json<T: Serialize>(msg: &T) -> Vec<u8> {
     let body = serde_json::to_vec(msg).unwrap_or_default();
     encode(KIND_JSON, &body)
+}
+
+/// Exact frame length (`kind` byte + JSON body bytes) checked against `MAX_FRAME_UP`.
+pub fn json_frame_len<T: Serialize>(msg: &T) -> Option<usize> {
+    serde_json::to_vec(msg).ok().map(|b| b.len() + 1)
 }
 
 pub fn encode(kind: u8, body: &[u8]) -> Vec<u8> {
@@ -681,5 +705,79 @@ mod tests {
         assert_eq!(hash_bytes(&hex), Some(h));
         assert_eq!(hash_bytes(&hex.to_uppercase()), None);
         assert_eq!(hash_bytes("07"), None);
+    }
+
+    #[test]
+    fn v5_welcome_caps_and_strict_op_are_backwards_compatible() {
+        // An older v5 server omits `caps` from Welcome: defaults to all false.
+        let legacy_welcome = br#"{"t":"welcome","you":{"id":1,"name":"A","color":[1,2,3]},"line":"l1","seq":4,"lease":[10,20],"peers":[],"holds":[],"packs":[],"caught_up":null}"#;
+        let Frame::Msg(ToClient::Welcome { caps, seq, .. }) = read_frame::<ToClient>(&mut encode(KIND_JSON, legacy_welcome).as_slice(), MAX_FRAME_DOWN).unwrap() else {
+            panic!("expected Welcome");
+        };
+        assert_eq!(seq, 4);
+        assert_eq!(caps, Caps { ground_size: false });
+        assert!(!caps.ground_size);
+
+        // New Welcome with empty caps omits the `caps` key on the wire.
+        let empty = ToClient::Welcome {
+            you: Peer { id: 1, name: "A".into(), color: [1, 2, 3], user: String::new(), role: Role::Editor },
+            line: "l1".into(),
+            seq: 4,
+            lease: [10, 20],
+            peers: Vec::new(),
+            holds: Vec::new(),
+            packs: Vec::new(),
+            caught_up: None,
+            caps: Caps::default(),
+        };
+        let empty_json = serde_json::to_string(&empty).unwrap();
+        assert!(!empty_json.contains("caps"), "{empty_json}");
+
+        // New Welcome with ground_size capability round-trips and can still be parsed by a legacy v5 reader.
+        let with_caps = ToClient::Welcome {
+            you: Peer { id: 1, name: "A".into(), color: [1, 2, 3], user: String::new(), role: Role::Editor },
+            line: "l1".into(),
+            seq: 5,
+            lease: [10, 20],
+            peers: Vec::new(),
+            holds: Vec::new(),
+            packs: Vec::new(),
+            caught_up: None,
+            caps: Caps { ground_size: true },
+        };
+        let bytes = encode_json(&with_caps);
+        let Frame::Msg(ToClient::Welcome { caps: got, .. }) = read_frame::<ToClient>(&mut bytes.as_slice(), MAX_FRAME_DOWN).unwrap() else {
+            panic!("expected Welcome");
+        };
+        assert_eq!(got, Caps { ground_size: true });
+
+        #[derive(Deserialize)]
+        #[serde(tag = "t", rename_all = "snake_case")]
+        enum LegacyToClient {
+            Welcome { seq: u64 },
+        }
+        let Frame::Msg(LegacyToClient::Welcome { seq }) = read_frame::<LegacyToClient>(&mut bytes.as_slice(), MAX_FRAME_DOWN).unwrap() else {
+            panic!("legacy v5 client must ignore unknown Welcome.caps");
+        };
+        assert_eq!(seq, 5);
+
+        // Legacy v5 Op without `strict_base` parses with `strict_base: false`, and normal Op omits it.
+        let legacy_op = br#"{"t":"op","op":7,"items":[],"base":3}"#;
+        let Frame::Msg(ToServer::Op { op, base, strict_base, .. }) = read_frame::<ToServer>(&mut encode(KIND_JSON, legacy_op).as_slice(), MAX_FRAME_UP).unwrap() else {
+            panic!("expected Op");
+        };
+        assert_eq!((op, base, strict_base), (7, 3, false));
+
+        let normal = ToServer::Op { op: 8, items: Vec::new(), base: 3, strict_base: false };
+        let normal_json = serde_json::to_string(&normal).unwrap();
+        assert!(!normal_json.contains("strict_base"), "{normal_json}");
+
+        let strict = ToServer::Op { op: 9, items: Vec::new(), base: 5, strict_base: true };
+        let strict_bytes = encode_json(&strict);
+        assert_eq!(json_frame_len(&strict), Some(strict_bytes.len() - 4));
+        let Frame::Msg(ToServer::Op { op, base, strict_base, .. }) = read_frame::<ToServer>(&mut strict_bytes.as_slice(), MAX_FRAME_UP).unwrap() else {
+            panic!("expected strict Op");
+        };
+        assert_eq!((op, base, strict_base), (9, 5, true));
     }
 }

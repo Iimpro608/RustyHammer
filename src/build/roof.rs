@@ -1,7 +1,10 @@
-//! Roofs over a rectangular room: gable, hip, single-pitch and flat. Every slope is one convex prism
-//! between its underside plane and that plane lifted by the thickness; slopes meet on vertical planes
-//! over the ridge and the hips, where equal pitches make their surfaces meet exactly. The gables (the
-//! wall between the wall tops and the underside) belong to the roof, as prisms over the walls' ring.
+//! Roofs: gable, hip, single-pitch and flat over a rectangular room, gable and flat over an L or a T,
+//! and gable, hip, single-pitch and flat over any other simple outline (a gable there is a hip whose end
+//! sides stand still, see [`gable_ends`]; with no side fit for an end it stays a hip). Every slope
+//! is one convex prism between its underside plane and that plane lifted by the thickness; slopes meet on
+//! vertical planes over the ridge, the hips and the valleys, where equal pitches make their surfaces meet
+//! exactly. The gables (the wall between the wall tops and the underside) belong to the roof, as prisms
+//! over the walls' ring.
 
 use super::geom::{self, Lab, Piece, SideSpec, V2, ZPlane, add2, dot2, len2, mul2, sub2, unit2};
 use super::roofhole::{self, Place};
@@ -41,6 +44,9 @@ pub struct Roof {
     /// ready glass, and the front as the gables outside.
     pub glass: String,
     pub frame: String,
+    /// Top of the walls under each side when they are not all at `zb` (walls of unequal height put up by
+    /// hand): the wall is carried up to the roof there. Empty: every wall ends at `zb`.
+    pub tops: Vec<f64>,
 }
 
 impl Roof {
@@ -314,7 +320,11 @@ fn ring(p: &[V2], h: f64, start: usize) -> Vec<Vec<(V2, Lab)>> {
         let d = unit2(sub2(p[(i + 1) % n], p[i]));
         [d[1], -d[0]]
     };
-    let off = |i: usize, s: f64| add2(p[i], mul2(add2(out_n((i + n - 1) % n), out_n(i)), s));
+    // the corner moved `s` out from both its sides; at a right angle that is the two normals added
+    let off = |i: usize, s: f64| {
+        let (a, b) = (out_n((i + n - 1) % n), out_n(i));
+        add2(p[i], mul2(add2(a, b), s / (1.0 + dot2(a, b)).max(0.2)))
+    };
     let e = Lab::End { contact: true };
     (0..n)
         .map(|j| {
@@ -342,11 +352,12 @@ fn slopes_of(r: &Roof) -> Result<(Vec<Slope>, usize), String> {
         return Err("уклон крыши — от 0 до 70°".into());
     }
     let tan = r.pitch.to_radians().tan();
-    if r.rect.len() == 6 {
-        return Ok((l_slopes(r, tan)?, 0));
-    }
-    if r.rect.len() == 8 {
-        return Ok((t_slopes(r, tan)?, 0));
+    let ridged = matches!(r.shape.as_str(), "gable" | "flat");
+    match r.rect.len() {
+        4 if square_cornered(&r.rect) => {}
+        6 if ridged && square_cornered(&r.rect) => return Ok((l_slopes(r, tan)?, 0)),
+        8 if ridged && tee(&r.rect).is_some() => return Ok((t_slopes(r, tan)?, 0)),
+        _ => return Ok((any_slopes(r, tan)?, 0)),
     }
     let (c, ex, ey, lx, ly) = frame(r)?;
     // outer faces of the walls, and the eaves
@@ -386,6 +397,165 @@ fn slopes_of(r: &Roof) -> Result<(Vec<Slope>, usize), String> {
         s => return Err(format!("{s}: неизвестная крыша")),
     }
     Ok((slopes, r.side % 4))
+}
+
+/// Every corner a right angle.
+fn square_cornered(p: &[V2]) -> bool {
+    let n = p.len();
+    (0..n).all(|i| {
+        let a = unit2(sub2(p[(i + 1) % n], p[i]));
+        let b = unit2(sub2(p[(i + 2) % n], p[(i + 1) % n]));
+        dot2(a, b).abs() <= 0.01
+    })
+}
+
+/// Whether a roof of some kind can stand on this outline: a simple counter-clockwise polygon.
+pub fn fits_any(p: &[V2]) -> bool {
+    p.len() >= 3 && super::handbuilt::area(p) > 1.0 && super::handbuilt::is_simple(p)
+}
+
+/// A rectangle, an L or a T: the outlines with a gable of their own.
+pub fn ridged_exact(p: &[V2]) -> bool {
+    match p.len() {
+        4 | 6 => square_cornered(p),
+        8 => tee(p).is_some(),
+        _ => false,
+    }
+}
+
+/// Sides of a simple counter-clockwise outline to stand as gable ends: each the end of a wing (both its corners
+/// convex, its neighbours running back roughly opposite ways and it across them), the wing at least half as
+/// deep as the end is wide, and no two ends next to each other, since an end needs a slope on either side.
+/// `turn` 0 takes the shorter ends first, so ridges run along the building; 1 the longer.
+pub fn gable_ends(p: &[V2], turn: usize) -> Vec<usize> {
+    let n = p.len();
+    if n < 4 {
+        return Vec::new();
+    }
+    let dir = |i: usize| unit2(sub2(p[(i + 1) % n], p[i]));
+    let len = |i: usize| len2(sub2(p[(i + 1) % n], p[i]));
+    // how far in from the middle of side `e` the outline goes on
+    let depth = |e: usize| {
+        let o = mul2(add2(p[e], p[(e + 1) % n]), 0.5);
+        let d = geom::left(dir(e));
+        (0..n)
+            .filter(|&k| k != e)
+            .filter_map(|k| {
+                let (a, b) = (p[k], p[(k + 1) % n]);
+                let s = sub2(b, a);
+                let den = geom::cross2(d, s);
+                if den.abs() < 1e-12 {
+                    return None;
+                }
+                let t = geom::cross2(sub2(a, o), s) / den;
+                let u = geom::cross2(sub2(a, o), d) / den;
+                (t > 1e-6 && (-1e-9..=1.0 + 1e-9).contains(&u)).then_some(t)
+            })
+            .fold(f64::MAX, f64::min)
+    };
+    let mut cand: Vec<usize> = (0..n)
+        .filter(|&e| {
+            let (a, d, b) = (dir((e + n - 1) % n), dir(e), dir((e + 1) % n));
+            let convex = geom::cross2(a, d) > 1e-9 && geom::cross2(d, b) > 1e-9;
+            let opposite = dot2(a, b) < -(35f64).to_radians().cos();
+            let across = dot2(unit2(sub2(a, b)), d).abs() < (30f64).to_radians().sin();
+            convex && opposite && across && depth(e) >= len(e) / 2.0 - 1.0
+        })
+        .collect();
+    let sign = if turn % 2 == 0 { 1 } else { -1 };
+    cand.sort_by_key(|&e| (sign * len(e).round() as i64, (e + turn) % 2, e));
+    let mut ends: Vec<usize> = Vec::new();
+    for e in cand {
+        if ends.iter().all(|&f| (e + 1) % n != f && (f + 1) % n != e) {
+            ends.push(e);
+        }
+    }
+    ends.sort();
+    ends
+}
+
+/// The slopes of a gable over any outline: the skeleton with the end sides standing still. None when no side
+/// is fit for an end or the sweep does not close up into convex slopes covering the outline.
+fn gable_faces(rect: &[V2], eave: &[V2], turn: usize) -> Option<Vec<super::skeleton::Face>> {
+    let ends = gable_ends(rect, turn);
+    if ends.is_empty() {
+        return None;
+    }
+    let w: Vec<f64> = (0..eave.len()).map(|i| if ends.contains(&i) { 0.0 } else { 1.0 }).collect();
+    let fs = super::skeleton::faces_weighted(eave, &w).ok()?;
+    let whole = super::handbuilt::area(eave);
+    let sum: f64 = fs.iter().map(|f| super::handbuilt::area(&f.poly)).sum();
+    let ok = (sum - whole).abs() < 1e-6 * whole && fs.iter().all(|f| geom::is_convex_ccw(&f.poly) && !ends.contains(&f.side));
+    ok.then_some(fs)
+}
+
+/// The kind that can stand on this outline nearest the one asked for: a gable needs a rectangle, an L, a T or
+/// at least one side fit for a gable end.
+pub fn kind_for(p: &[V2], shape: &str) -> &'static str {
+    let ridge_ok = ridged_exact(p) || (shape == "gable" && fits_any(p) && (0..2).any(|t| gable_faces(p, p, t).is_some()));
+    match shape {
+        "gable" if ridge_ok => "gable",
+        "gable" | "hip" => "hip",
+        "shed" => "shed",
+        _ => "flat",
+    }
+}
+
+/// Slopes over any simple outline: one plane per side for a hip (where each side has swept in, see
+/// [`super::skeleton`]), one plane from the low side for a single pitch, a flat slab cut into convex pieces.
+fn any_slopes(r: &Roof, tan: f64) -> Result<Vec<Slope>, String> {
+    let p = &r.rect;
+    let n = p.len();
+    if !fits_any(p) {
+        return Err("крыша встаёт на стены, которые обходят комнату без пересечений".into());
+    }
+    let eave = super::handbuilt::grow(p, &vec![r.wt / 2.0 + r.over; n]);
+    if !fits_any(&eave) {
+        return Err("свес крыши заходит сам на себя: уменьшите свес".into());
+    }
+    let on_eave = |a: V2, b: V2| {
+        (0..n).any(|k| {
+            let (u, v) = (eave[k], eave[(k + 1) % n]);
+            let d = unit2(sub2(v, u));
+            geom::cross2(d, sub2(a, u)).abs() < 1e-6 && geom::cross2(d, sub2(b, u)).abs() < 1e-6 && dot2(sub2(b, a), d) > 0.0
+        })
+    };
+    let labelled = |poly: &[V2]| -> Vec<(V2, Lab)> {
+        let k = poly.len();
+        (0..k).map(|i| (poly[i], if on_eave(poly[i], poly[(i + 1) % k]) { Lab::Rim } else { Lab::End { contact: true } })).collect()
+    };
+    let plane = |a: V2, inward: V2, off: f64| ZPlane { c: r.zb + tan * (off - dot2(a, inward)), g: mul2(inward, tan) };
+    let inward = |k: usize| geom::left(unit2(sub2(p[(k + 1) % n], p[k])));
+    match r.shape.as_str() {
+        "flat" => Ok(super::handbuilt::convex_cover(&eave).iter().map(|q| (labelled(q), ZPlane::flat(r.zb))).collect()),
+        "shed" => {
+            // falling toward side `side`, and at `zb` on the outer face of the walls farthest that way: on an
+            // outline with notches that need not be that side's own wall
+            let s = r.side % n;
+            let d = inward(s);
+            let outer = super::handbuilt::grow(p, &vec![r.wt / 2.0; n]);
+            let low = outer.iter().map(|q| dot2(*q, d)).fold(f64::MAX, f64::min);
+            let z = ZPlane { c: r.zb - tan * low, g: mul2(d, tan) };
+            Ok(super::handbuilt::convex_cover(&eave).iter().map(|q| (labelled(q), z)).collect())
+        }
+        "hip" | "gable" => {
+            let gable = (r.shape == "gable").then(|| gable_faces(p, &eave, r.side % 2).or_else(|| gable_faces(p, &eave, r.side % 2 + 1))).flatten();
+            if let Some(fs) = gable {
+                // the edges on a gable end are eaves too: the slab shows its edge over the end wall
+                return Ok(fs.iter().map(|f| (labelled(&f.poly), plane(eave[f.side], inward(f.side), -r.over))).collect());
+            }
+            let fs = super::skeleton::faces(&eave)?;
+            Ok(fs
+                .iter()
+                .map(|f| {
+                    let k = f.poly.len();
+                    let poly = (0..k).map(|i| (f.poly[i], if f.eave[i] { Lab::Rim } else { Lab::End { contact: true } })).collect();
+                    (poly, plane(eave[f.side], inward(f.side), -r.over))
+                })
+                .collect())
+        }
+        s => Err(format!("{s}: неизвестная крыша")),
+    }
 }
 
 /// Edges of the outline the roof stops on, as (a point, the outward normal).
@@ -604,6 +774,23 @@ fn pieces(r: &Roof, slopes: Vec<Slope>, start: usize) -> Result<Vec<Vec<SideSpec
         }
     }
     let stopped = |p: Vec<(V2, Lab)>, lab: Lab| stopped(&stops, p, lab);
+    // a wall lower than the roof's foot is carried up to it
+    if r.tops.len() == r.rect.len() {
+        for (i, q) in ring(&r.rect, r.wt / 2.0, 0).iter().enumerate() {
+            let t = r.tops[i];
+            if t >= r.zb - 0.5 {
+                continue;
+            }
+            let pc = Piece { poly: q.clone(), lo: ZPlane::flat(t), hi: ZPlane::flat(r.zb), lo_mat: geom::NODRAW.into(), hi_mat: geom::NODRAW.into() };
+            let (mo, mi) = (r.out.clone(), inn_mat.clone());
+            let sides = geom::piece_sides(&pc, &move |l| match l {
+                Lab::Outer => mo.clone(),
+                Lab::Inner => mi.clone(),
+                _ => geom::NODRAW.into(),
+            }, &|_, _| None);
+            out.push(prune(sides)?);
+        }
+    }
     if r.fill && !flat {
         let o = Lab::Outer;
         let e = Lab::End { contact: true };
@@ -716,7 +903,7 @@ mod tests {
             out: "O".into(),
             inn: "I".into(),
             attic: String::new(),
-            holes: vec![], glass: String::new(), frame: String::new(),
+            holes: vec![], glass: String::new(), frame: String::new(), tops: vec![],
         }
     }
 
@@ -745,6 +932,154 @@ mod tests {
             let solid = crate::brushedit::parse(&t).expect("parses");
             let (faces, _) = crate::brush::solid_faces(&solid);
             assert_eq!(faces.len(), s.len(), "every side is a face");
+        }
+    }
+
+    /// Outlines a hand-built house may have: slanted, a trapezoid, an L, a U and the pier house's wing.
+    fn any_outlines() -> Vec<(&'static str, Vec<V2>)> {
+        vec![
+            ("trapezoid", vec![[0.0, 0.0], [500.0, 0.0], [420.0, 300.0], [60.0, 300.0]]),
+            ("slanted", vec![[0.0, 0.0], [300.0, 120.0], [200.0, 400.0], [-90.0, 280.0]]),
+            ("l", vec![[0.0, 0.0], [600.0, 0.0], [600.0, 250.0], [250.0, 250.0], [250.0, 500.0], [0.0, 500.0]]),
+            ("u", vec![[0.0, 0.0], [500.0, 0.0], [500.0, 400.0], [380.0, 400.0], [380.0, 120.0], [120.0, 120.0], [120.0, 400.0], [0.0, 400.0]]),
+            ("pier", vec![[-2427.0, -538.0], [-2427.0, -1356.0], [-2530.0, -1459.0], [-2318.0, -1670.0], [-2186.0, -1543.0], [-1927.0, -1543.0], [-1927.0, -538.0]]),
+        ]
+    }
+
+    #[test]
+    fn hip_shed_and_flat_over_any_outline() {
+        for (name, rect) in any_outlines() {
+            for shape in ["hip", "shed", "flat", "gable"] {
+                let mut r = roof(shape);
+                r.rect = rect.clone();
+                r.shape = kind_for(&rect, shape).into();
+                let label = format!("{name} {shape} as {}", r.shape);
+                let b = roof_brushes(&r).unwrap_or_else(|e| panic!("{label}: {e}"));
+                parse_all(&b);
+                let (slopes, _) = slopes_of(&r).unwrap();
+                let eave = super::super::handbuilt::grow(&rect, &vec![r.wt / 2.0 + r.over; rect.len()]);
+                let whole = super::super::handbuilt::area(&eave);
+                let sum: f64 = slopes.iter().map(|(p, _)| area(p)).sum();
+                assert!((sum - whole).abs() < 1e-3 * whole, "{label}: slopes {sum} of {whole}");
+                // every slope convex, and over every point of the outline exactly one slope
+                for (p, _) in &slopes {
+                    let pts: Vec<V2> = p.iter().map(|q| q.0).collect();
+                    assert!(geom::is_convex_ccw(&pts), "{label}: a slope not convex {pts:?}");
+                }
+                let outer = super::super::handbuilt::grow(&rect, &vec![r.wt / 2.0; rect.len()]);
+                let (lo, hi) = eave.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]));
+                let mut y = lo[1] + 0.37;
+                while y < hi[1] {
+                    let mut x = lo[0] + 0.71;
+                    while x < hi[0] {
+                        let q = [x, y];
+                        x += 7.0;
+                        if !super::super::room::inside(&outer, q) {
+                            continue;
+                        }
+                        let over: Vec<f64> = slopes.iter().filter(|(p, _)| inside_convex(p, q).is_some_and(|m| m > 1e-6)).map(|(_, z)| z.at(q)).collect();
+                        let edge = slopes.iter().any(|(p, _)| inside_convex(p, q).is_some_and(|m| m <= 0.6));
+                        if edge {
+                            continue;
+                        }
+                        assert_eq!(over.len(), 1, "{label}: {} slopes over {q:?}", over.len());
+                        // inside the walls' outer faces the underside is nowhere under their tops
+                        assert!(over[0] >= r.zb - 1e-6, "{label}: underside {} under the wall tops at {q:?}", over[0]);
+                    }
+                    y += 7.0;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_gable_wants_a_side_to_end_on() {
+        let o = any_outlines();
+        assert_eq!(kind_for(&o[0].1, "gable"), "gable");
+        assert_eq!(kind_for(&o[2].1, "gable"), "gable");
+        assert_eq!(kind_for(&o[3].1, "gable"), "gable");
+        assert_eq!(kind_for(&o[4].1, "gable"), "gable");
+        assert_eq!(kind_for(&roof("gable").rect, "gable"), "gable");
+        assert_eq!(kind_for(&o[4].1, "shed"), "shed");
+        assert_eq!(kind_for(&o[1].1, "gable"), "gable");
+        // no side with a wing behind it: a hexagon stays a hip
+        let hex: Vec<V2> = (0..6).map(|i| { let a = i as f64 * std::f64::consts::TAU / 6.0; [300.0 * a.cos(), 300.0 * a.sin()] }).collect();
+        assert_eq!(kind_for(&hex, "gable"), "hip");
+        // the pier house: the box's far end and the wing's end
+        assert_eq!(gable_ends(&o[4].1, 0), vec![2, 6]);
+        assert_eq!(gable_ends(&o[0].1, 0), vec![1, 3]);
+        assert_eq!(gable_ends(&o[0].1, 1), vec![0, 2]);
+    }
+
+    /// The distinct planes of a roof's slopes, as their fall in plan.
+    fn falls(r: &Roof) -> Vec<V2> {
+        let (slopes, _) = slopes_of(r).unwrap();
+        let mut out: Vec<V2> = Vec::new();
+        for (_, z) in slopes {
+            if !out.iter().any(|g| len2(sub2(*g, z.g)) < 1e-9) {
+                out.push(z.g);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_gable_over_a_trapezoid_and_a_slanted_wing_has_upright_ends() {
+        for (name, rect, ends) in [("trapezoid", any_outlines()[0].1.clone(), vec![1, 3]), ("pier", any_outlines()[4].1.clone(), vec![2, 6])] {
+            let mut r = roof("gable");
+            r.rect = rect.clone();
+            let n = rect.len();
+            let b = roof_brushes(&r).unwrap();
+            parse_all(&b);
+            let fs = falls(&r);
+            // a slope for every side but the ends, none rising from an end
+            assert_eq!(fs.len(), n - ends.len(), "{name}: {fs:?}");
+            for e in &ends {
+                let d = unit2(sub2(rect[(e + 1) % n], rect[*e]));
+                assert!(!fs.iter().any(|g| dot2(unit2(*g), geom::left(d)) > 0.9999), "{name}: a slope rises from end {e}");
+            }
+            // each end wall is closed up to the slopes over it
+            for e in &ends {
+                let (a, c) = (rect[*e], rect[(e + 1) % n]);
+                let m = mul2(add2(a, c), 0.5);
+                let fill = b.iter().filter(|s| s.iter().any(|x| x.mat == "O")).any(|s| inside_brush(s, [m[0], m[1], r.zb + 2.0], 1e-6));
+                assert!(fill, "{name}: no gable over end {e}");
+            }
+        }
+        // the trapezoid's ridge turned: the long sides are the ends now
+        let mut r = roof("gable");
+        r.rect = any_outlines()[0].1.clone();
+        r.side = 1;
+        assert_eq!(falls(&r).len(), 2);
+        let (slopes, _) = slopes_of(&r).unwrap();
+        assert!(slopes.iter().all(|(_, z)| z.g[0].abs() > 1e-6), "the slopes fall to the slanted sides");
+    }
+
+    #[test]
+    fn lower_walls_are_carried_up_to_the_roof() {
+        for shape in ["hip", "flat"] {
+            let mut r = roof(shape);
+            r.rect = any_outlines().remove(4).1;
+            r.shape = shape.into();
+            r.fill = false;
+            let plain = roof_brushes(&r).unwrap().len();
+            r.tops = vec![r.zb, r.zb, 120.0, r.zb, r.zb, r.zb, 100.0];
+            let b = roof_brushes(&r).unwrap();
+            parse_all(&b);
+            assert_eq!(b.len(), plain + 2, "{shape}: a band on each low wall");
+            // the bands stand on the low walls' tops and end at the roof's foot, wall material outside
+            let bands: Vec<&Vec<SideSpec>> = b.iter().filter(|s| s.iter().any(|x| x.mat == "O")).collect();
+            let zs: Vec<(f64, f64)> = bands
+                .iter()
+                .map(|s| {
+                    let (_, t) = geom::solid_text(s, "
+", &mut || 1);
+                    let solid = crate::brushedit::parse(&t).expect("parses");
+                    let z: Vec<f64> = crate::brush::solid_faces(&solid).0.iter().flat_map(|f| f.verts.iter().map(|v| (v[2] * 100.0).round() / 100.0)).collect();
+                    (z.iter().copied().fold(f64::MAX, f64::min), z.iter().copied().fold(f64::MIN, f64::max))
+                })
+                .collect();
+            assert!(zs.contains(&(120.0, r.zb)) && zs.contains(&(100.0, r.zb)), "{shape}: {zs:?}");
         }
     }
 

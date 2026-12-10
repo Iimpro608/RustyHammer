@@ -20,6 +20,7 @@ const QUIET: Duration = Duration::from_millis(1500);
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Counts {
     pub hidden: usize,
+    pub overlap: usize,
     pub detail: usize,
     pub portals: usize,
     pub fade: usize,
@@ -74,12 +75,15 @@ fn plain_now(world: &World, c: Option<Counts>) -> Plain {
     if chip.level == Some(crate::limits::Level::Close) {
         return Plain { heavy: true, text: format!("Близко к пределу: {}", chip.text.trim_start_matches("Лимиты: ")), more: "«Лимиты карты» — что это за предел и как его не перейти.".into(), built: false, limit: true };
     }
-    let n = c.map_or(0, |c| c.hidden + c.detail + c.portals + c.fade + c.still);
+    let n = c.map_or(0, |c| c.hidden + c.overlap + c.detail + c.portals + c.fade + c.still);
+    let found: Vec<String> = c.map(|c| rows(&c).into_iter().map(|r| r.1).collect()).unwrap_or_default();
     Plain {
         heavy: false,
-        text: "Карта лёгкая".into(),
+        text: if n > 0 { "Карта лёгкая, но есть что убрать".into() } else { "Карта лёгкая".into() },
         more: if n > 0 {
-            "По счёту без сборки. Ниже — что можно облегчить заранее; точно — «Что тяжёлое» соберёт карту и покажет на ней.".into()
+            format!("Без сборки найдено: {}. Кнопки ниже покажут и исправят. Точно, со сборкой, — «Что тяжёлое».", found.join("; "))
+        } else if c.is_some() {
+            "Без сборки ничего лишнего не нашлось. Точно, со сборкой, — «Что тяжёлое».".into()
         } else {
             "По счёту без сборки; точно — «Что тяжёлое» соберёт карту и покажет на ней.".into()
         },
@@ -92,6 +96,7 @@ fn plain_now(world: &World, c: Option<Counts>) -> Plain {
 pub fn go(actions: &mut Actions, key: &'static str) {
     let op = match key {
         "hidden" => Some("hidden_scan"),
+        "overlap" => Some("overlap_scan"),
         "detail" => Some("detail_scan"),
         "portal" => Some("portal_scan"),
         "fade" => Some("fade_small"),
@@ -111,6 +116,7 @@ pub fn count(key: &str) -> Option<usize> {
     with(|s| {
         s.counts.map(|c| match key {
             "hidden" => c.hidden,
+            "overlap" => c.overlap,
             "detail" => c.detail,
             "portal" => c.portals,
             "fade" => c.fade,
@@ -191,7 +197,8 @@ fn start(world: &mut World, rev: (u64, u64)) {
         let look = |m: &str| looks.get(m).copied().unwrap_or(Look::Other);
         let hidden = super::hidden::scan(&super::hidden::brushes_from(&solids), &look, &sides, &decals).found.len();
         let detail = super::detail::candidates_in(&solids, &look).len();
-        *slot.lock().unwrap() = Some((rev, Counts { hidden, detail, portals, fade, still }, t.elapsed().as_millis() as u64));
+        let overlap = super::overlap::scan(&super::overlap::blocks_from(&solids), &look).found.iter().filter(|f| f.fixable()).count();
+        *slot.lock().unwrap() = Some((rev, Counts { hidden, overlap, detail, portals, fade, still }, t.elapsed().as_millis() as u64));
     });
     if spawned.is_err() {
         *job().lock().unwrap() = None;
@@ -245,7 +252,7 @@ pub fn add(app: &mut App) {
 pub fn json_of(s: &Summary) -> Value {
     json!({
         "rev": s.rev.map(|r| r.1), "busy": s.busy, "main_ms": s.main_ms, "worker_ms": s.worker_ms,
-        "counts": s.counts.map(|c| json!({"hidden": c.hidden, "detail": c.detail, "portals": c.portals, "fade": c.fade, "still": c.still})),
+        "counts": s.counts.map(|c| json!({"hidden": c.hidden, "overlap": c.overlap, "detail": c.detail, "portals": c.portals, "fade": c.fade, "still": c.still})),
         "rows": s.counts.map(|c| rows(&c).iter().map(|r| r.0).collect::<Vec<_>>()).unwrap_or_default(),
         "plain": {"heavy": s.plain.heavy, "text": s.plain.text, "more": s.plain.more, "built": s.plain.built},
     })
@@ -266,20 +273,23 @@ pub fn op(world: &mut World, op: &str) -> Result<Value, String> {
 /// (key, line) for every tool with something to do.
 fn rows(c: &Counts) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
+    if c.overlap > 0 {
+        out.push(("overlap", format!("блоки друг в друге — {}", c.overlap)));
+    }
     if c.hidden > 0 {
-        out.push(("hidden", format!("Невидимые грани: {} — закрасить «пустотой»", c.hidden)));
+        out.push(("hidden", format!("невидимые грани — {}", c.hidden)));
     }
     if c.detail > 0 {
-        out.push(("detail", format!("Мелкие блоки в стенах: {} — сделать деталью", c.detail)));
+        out.push(("detail", format!("мелкие блоки в стенах — {}", c.detail)));
     }
     if c.portals > 0 {
-        out.push(("portal", format!("Двери, где можно поставить портал: {}", c.portals)));
+        out.push(("portal", format!("двери для портала — {}", c.portals)));
     }
     if c.fade > 0 {
-        out.push(("fade", format!("Мелкие модели без дальности: {} — поставить дальность", c.fade)));
+        out.push(("fade", format!("мелкие модели без дальности — {}", c.fade)));
     }
     if c.still > 0 {
-        out.push(("still", format!("Неподвижные модели, поставленные подвижными: {}", c.still)));
+        out.push(("still", format!("неподвижные модели, поставленные подвижными, — {}", c.still)));
     }
     out
 }

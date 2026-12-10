@@ -112,6 +112,22 @@ pub enum TexRef {
     Path(String),
 }
 
+/// Relief and shine parameters resolved from a material's `.vmt`, preserved even when built with
+/// relief off so switching relief on later only loads the needed normal/mask textures.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ReliefSpec {
+    pub bump: Option<String>,
+    pub envmap_mask: Option<String>,
+    pub shine: f32,
+    pub shine_mask: material::ShineMask,
+}
+
+impl ReliefSpec {
+    pub fn has_any(&self) -> bool {
+        self.bump.is_some() || self.shine > 0.0
+    }
+}
+
 pub struct MatCpu {
     pub tex1: TexRef,
     pub tex2: Option<String>,
@@ -127,10 +143,16 @@ pub struct MatCpu {
     pub nofog: bool,
     /// Texture key of the relief map (ends in [`LINEAR`]).
     pub bump: Option<String>,
+    /// Texture key of the separate `$envmapmask` (ends in [`LINEAR`]).
+    pub envmap_mask: Option<String>,
     /// Detail texture key (ends in [`LINEAR`]), scale and blend factor.
     pub detail: Option<(String, f32, f32)>,
     /// Reflection strength, 0 = matte.
     pub shine: f32,
+    /// Where per-texel reflection masking is sampled from.
+    pub shine_mask: material::ShineMask,
+    /// Resolved relief/shine spec before the viewport relief toggle is applied.
+    pub relief_spec: Option<ReliefSpec>,
     /// `$selfillum`: lit by itself.
     pub glow: bool,
     /// Picture widths a second along u and v and degrees a second about its middle; zero = still.
@@ -141,17 +163,31 @@ pub struct MatCpu {
 
 /// Marks a texture key whose data is not colour: the same file is uploaded without the sRGB curve.
 pub const LINEAR: &str = "\u{1}lin";
+/// Marks a stock/addon normal-map key uploaded at reduced mip size (`GAME_BUMP_MAX_DIM`).
+pub const SMALL: &str = "\u{1}sm";
 /// Marks a texture key loaded with all its frames stacked (an animated own picture).
 pub const STRIP: &str = "\u{1}strip";
+
+/// Max mip side for stock/addon normal maps so big maps stay fast to load and light in VRAM; own materials keep full size.
+const GAME_BUMP_MAX_DIM: u32 = 256;
 
 /// The texture key of a material's picture: an animated one loads with its frames stacked.
 fn base_key(d: &material::MatDesc) -> Option<String> {
     d.base.as_ref().map(|b| if d.anim_fps.is_some() { format!("{b}{STRIP}") } else { b.clone() })
 }
 
+fn bump_key(path: &str, own: bool) -> String {
+    if own { format!("{path}{LINEAR}") } else { format!("{path}{SMALL}{LINEAR}") }
+}
+
+/// Texture key for linear data maps (normals, MRAO, masks): full resolution for own materials, capped for stock/addon.
+pub(crate) fn data_key(path: &str, own: bool) -> String {
+    bump_key(path, own)
+}
+
 /// The file a texture key reads.
 pub fn tex_file(key: &str) -> &str {
-    key.trim_end_matches(LINEAR).trim_end_matches(STRIP)
+    key.trim_end_matches(LINEAR).trim_end_matches(SMALL).trim_end_matches(STRIP)
 }
 
 pub struct MeshCpu {
@@ -168,6 +204,8 @@ pub struct ModelInfo {
     pub static_prop: bool,
     /// vbsp deletes it as prop_static: it has to be prop_physics.
     pub physics_only: bool,
+    /// Preview state of the cached sequence-0 frame-0 pose when used in stationary override mode.
+    pub pose_preview: model::PosePreview,
     pub skins: usize,
     /// Bevy-space bounds of the rest pose.
     pub min: Vec3,
@@ -193,14 +231,74 @@ pub struct ModelEntry {
     pub bvh: Arc<Bvh>,
 }
 
+/// Bevy-space geometry, bounds and picking BVH for an alternate model pose (sequence 0, frame 0).
+pub struct ModelPoseEntry {
+    pub parts: Vec<MeshCpu>,
+    pub min: Vec3,
+    pub max: Vec3,
+    pub rest_lift: f32,
+    pub bvh: Arc<Bvh>,
+}
+
+pub enum ModelPoseBuild {
+    Identical,
+    Posed(ModelPoseEntry),
+    Fallback,
+}
+
+/// Lazily builds Bevy-space sequence-0 frame-0 meshes, bounds and picking BVH for one model
+/// without reloading materials or textures.
+pub fn build_model_seq0(vfs: &Vfs, path: &str) -> ModelPoseBuild {
+    match model::load_seq0(vfs, path) {
+        model::Seq0Load::Identical => ModelPoseBuild::Identical,
+        model::Seq0Load::Unsupported(_) => ModelPoseBuild::Fallback,
+        model::Seq0Load::Posed(meshes) => {
+            let mut parts = Vec::with_capacity(meshes.len());
+            let mut lo = Vec3::splat(f32::MAX);
+            let mut hi = Vec3::splat(f32::MIN);
+            let mut tris = Vec::new();
+            let mut up_face = f32::MAX;
+            for sm in meshes {
+                let pos: Vec<[f32; 3]> = sm.pos.iter().map(|p| to_bevy32(*p)).collect();
+                let nrm: Vec<[f32; 3]> = sm.nrm.iter().map(|p| to_bevy32(*p)).collect();
+                for v in &pos {
+                    lo = lo.min(Vec3::from_array(*v));
+                    hi = hi.max(Vec3::from_array(*v));
+                }
+                for t in sm.idx.chunks_exact(3) {
+                    let [a, b, c] = [0, 1, 2].map(|k| Vec3::from_array(pos[t[k] as usize]));
+                    let up = (0..3).filter_map(|k| nrm.get(t[k] as usize)).map(|n| n[1]).sum::<f32>() / 3.0;
+                    if up > 0.5 {
+                        up_face = up_face.min(a.y.max(b.y).max(c.y));
+                    }
+                    tris.push([a, b, c]);
+                }
+                parts.push(MeshCpu { pos, nrm, uv: sm.uv, color: None, idx: sm.idx });
+            }
+            if lo.x > hi.x {
+                lo = Vec3::ZERO;
+                hi = Vec3::ZERO;
+            }
+            let rest_lift = crate::ground::rest_lift(up_face - lo.y);
+            ModelPoseBuild::Posed(ModelPoseEntry { parts, min: lo, max: hi, rest_lift, bvh: Arc::new(Bvh::new(tris)) })
+        }
+    }
+}
+
 pub const MISSING_MODEL_MAT: &str = "__missing_model";
 
 #[derive(Default)]
 pub struct AssetBatch {
     pub textures: Vec<(String, TexData)>,
     pub tex_sizes: HashMap<String, (u32, u32)>,
+    /// Active VTF dimensions per material (including VTFs whose pixel format fell back to checker).
+    pub mat_sizes: HashMap<String, (u32, u32)>,
     pub materials: Vec<(String, MatCpu)>,
     pub models: Vec<(String, ModelEntry)>,
+    /// Value of `material_relief` this batch was built with (`None` for synthetic batches).
+    pub built_relief: Option<bool>,
+    /// `Lib::tex_gen()` captured before the worker read files (`None` for fresh/synchronous loads).
+    pub tex_gen: Option<u64>,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -567,6 +665,8 @@ pub struct Scene {
     /// Source-space box of every solid brush except displacements and tool-only ones, for the flat views.
     pub brush_boxes: Vec<([f32; 3], [f32; 3])>,
     pub brushes: BrushSet,
+    /// Value of `settings::material_relief()` used while building this scene's materials.
+    pub relief: bool,
 }
 
 pub struct LoadArgs {
@@ -687,7 +787,8 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
     let mut brush_mats: Vec<String> = brush_mats.into_iter().collect();
     brush_mats.sort();
 
-    let batch = build_assets(&vfs, &model_paths, &brush_mats, &HashSet::new(), &HashSet::new(), p, &mut st);
+    let relief = crate::settings::material_relief();
+    let batch = build_assets(&vfs, &model_paths, &brush_mats, &HashSet::new(), &HashSet::new(), relief, p, &mut st);
     for (path, m) in &batch.models {
         if m.info.ok && !m.info.static_prop && static_users.contains(path) {
             st.models_no_staticprop_as_static.push(path.clone());
@@ -699,12 +800,14 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
     let t = Instant::now();
     let mat_size = |name: &str| -> (u32, u32) {
         batch
-            .materials
-            .iter()
-            .find(|(n, _)| n == name)
-            .and_then(|(_, m)| match &m.tex1 {
-                TexRef::Path(p) => batch.tex_sizes.get(p).copied(),
-                _ => None,
+            .mat_sizes
+            .get(name)
+            .copied()
+            .or_else(|| {
+                batch.materials.iter().find(|(n, _)| n == name).and_then(|(_, m)| match &m.tex1 {
+                    TexRef::Path(p) => batch.tex_sizes.get(p).copied(),
+                    _ => None,
+                })
             })
             .unwrap_or((512, 512))
     };
@@ -810,7 +913,38 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
         .collect();
     let brushes = BrushSet { ctx, pieces, static_tris, geo };
     let terrain = crate::terrain::Terrain::build(&doc);
-    Ok(Scene { doc, terrain, vfs, batch, world, world_bvh, water_bvh, spawn, stats: st, brush_boxes, brushes })
+    Ok(Scene { doc, terrain, vfs, batch, world, world_bvh, water_bvh, spawn, stats: st, brush_boxes, brushes, relief })
+}
+
+/// Loads only linear relief/mask textures (`$bumpmap` and `$envmapmask`) in parallel using the same
+/// size cap as [`build_assets`], stopping before reading or decoding remaining keys once `cancel` is set.
+/// Returns `None` for missing or unreadable textures.
+pub fn load_relief_textures_cancelable(
+    vfs: &Vfs,
+    keys: &[String],
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Vec<(String, Option<TexData>)> {
+    use std::sync::atomic::Ordering;
+    keys.par_iter()
+        .filter_map(|p| {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return None;
+            }
+            let linear = p.ends_with(LINEAR);
+            let small = p.trim_end_matches(LINEAR).ends_with(SMALL);
+            let loaded = vfs.read(tex_file(p)).and_then(|b| {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return None;
+                }
+                let r = if small { texture::load_max(&b, GAME_BUMP_MAX_DIM) } else { texture::load(&b) };
+                r.ok().map(|t| texture::TexData { linear, ..t })
+            });
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return None;
+            }
+            Some((p.clone(), loaded))
+        })
+        .collect()
 }
 
 /// Models, the materials they and `extra_mats` need, and those materials' textures, minus what is
@@ -821,10 +955,11 @@ pub fn build_assets(
     extra_mats: &[String],
     have_mats: &HashSet<String>,
     have_tex: &HashSet<String>,
+    relief: bool,
     prog: Option<&SharedProgress>,
     st: &mut Stats,
 ) -> AssetBatch {
-    let mut out = AssetBatch::default();
+    let mut out = AssetBatch { built_relief: Some(relief), ..Default::default() };
     st.models_unique += model_paths.len();
     set_stage(prog, "Модели", model_paths.len());
     let t = Instant::now();
@@ -863,35 +998,48 @@ pub fn build_assets(
     mat_names.sort();
     set_stage(prog, "Материалы", mat_names.len());
     let t = Instant::now();
-    let descs: Vec<(String, MatDesc)> = mat_names
+    let descs: Vec<(String, MatDesc, Option<ReliefSpec>, bool)> = mat_names
         .par_iter()
         .map(|n| {
+            let own = material::is_own(vfs, n);
             let mut d = material::resolve(vfs, n);
-            // relief, detail and shine only on the person's own materials: on every game material they would
-            // double the textures a big map loads, and the stock look is what the view was tuned to
-            if !material::is_own(vfs, n) {
+            let spec = ReliefSpec {
+                bump: d.bump.as_ref().map(|b| bump_key(b, own)),
+                envmap_mask: d.envmap_mask.as_ref().map(|m| bump_key(m, own)),
+                shine: d.shine,
+                shine_mask: d.shine_mask,
+            };
+            let relief_spec = spec.has_any().then_some(spec);
+            if !relief {
                 d.bump = None;
-                d.detail = None;
+                d.envmap_mask = None;
                 d.shine = 0.0;
+                d.shine_mask = material::ShineMask::None;
+            }
+            if !own {
+                // Keep bump/envmapmask (capped at GAME_BUMP_MAX_DIM) and shine on stock/addon materials when relief is on;
+                // drop detail, selfillum and animated/scrolling proxies so stock materials stay light and static.
+                d.detail = None;
                 d.selfillum = false;
                 // a moving stock material (water, conveyors) would keep the view drawing every frame
                 d.motion = None;
                 d.anim_fps = None;
             }
             tick(prog, 1);
-            (n.clone(), d)
+            (n.clone(), d, relief_spec, own)
         })
         .collect();
     st.materials_s += t.elapsed().as_secs_f32();
     st.materials_unique += descs.len();
 
     let mut tex_paths: HashSet<String> = HashSet::new();
-    for (_, d) in &descs {
-        // the game reads relief and detail without the sRGB curve: both are data, not colour
-        let bump = d.bump.as_ref().map(|b| format!("{b}{LINEAR}"));
+    for (_, d, _, own) in &descs {
+        // the game reads relief, envmap mask and detail without the sRGB curve: all are data, not colour
+        let bump = d.bump.as_ref().map(|b| bump_key(b, *own));
+        let envmap_mask = d.envmap_mask.as_ref().map(|m| bump_key(m, *own));
         let detail = d.detail.as_ref().map(|x| format!("{}{LINEAR}", x.0));
         let base = base_key(d);
-        for b in [base.as_ref(), d.base2.as_ref(), bump.as_ref(), detail.as_ref()].into_iter().flatten() {
+        for b in [base.as_ref(), d.base2.as_ref(), bump.as_ref(), envmap_mask.as_ref(), detail.as_ref()].into_iter().flatten() {
             if !have_tex.contains(b) {
                 tex_paths.insert(b.clone());
             }
@@ -911,17 +1059,21 @@ pub fn build_assets(
         .par_iter()
         .map(|p| {
             let linear = p.ends_with(LINEAR);
+            let small = p.trim_end_matches(LINEAR).ends_with(SMALL);
             let r = match vfs.read(tex_file(p)) {
                 None => TexRes::Missing,
                 Some(b) if p.ends_with(STRIP) && texture::frame_count(&b) > 1 => match texture::load_strip(&b) {
                     Some((t, n)) => TexRes::Ok(t, n),
                     None => TexRes::Bad("кадры анимации не читаются".into()),
                 },
-                Some(b) => match texture::load(&b) {
-                    Ok(t) => TexRes::Ok(texture::TexData { linear, ..t }, 1),
-                    Err(texture::TexError::Unsupported(f)) => TexRes::Bad(format!("{f:?}")),
-                    Err(texture::TexError::Parse(e)) => TexRes::Bad(e),
-                },
+                Some(b) => {
+                    let loaded = if small { texture::load_max(&b, GAME_BUMP_MAX_DIM) } else { texture::load(&b) };
+                    match loaded {
+                        Ok(t) => TexRes::Ok(texture::TexData { linear, ..t }, 1),
+                        Err(texture::TexError::Unsupported(f)) => TexRes::Bad(format!("{f:?}")),
+                        Err(texture::TexError::Parse(e)) => TexRes::Bad(e),
+                    }
+                }
             };
             tick(prog, 1);
             (p.clone(), r)
@@ -960,7 +1112,7 @@ pub fn build_assets(
         log(prog, format!("Текстуры: {} из {} загружены, {:.1} с, {} МБ", st.textures_ok, st.textures_unique, st.textures_s, st.texture_bytes / 1_048_576));
     }
 
-    for (name, d) in &descs {
+    for (name, d, relief_spec, own) in &descs {
         if !d.found {
             st.materials_missing.push(name.clone());
         }
@@ -974,13 +1126,22 @@ pub fn build_assets(
             Mode::Opaque
         };
         let base = base_key(d);
+        if let Some(sz) = base.as_ref().and_then(|b| out.tex_sizes.get(b).or_else(|| out.tex_sizes.get(tex_file(b))).copied()) {
+            out.mat_sizes.insert(name.clone(), sz);
+        }
         let tex1 = match &base {
             Some(b) if tex_ok.contains(b) => TexRef::Path(b.clone()),
             None if d.found => TexRef::White,
             _ => TexRef::Checker,
         };
         let tex2 = d.base2.clone().filter(|b| tex_ok.contains(b));
-        let bump = d.bump.as_ref().map(|b| format!("{b}{LINEAR}")).filter(|b| tex_ok.contains(b));
+        let bump = d.bump.as_ref().map(|b| bump_key(b, *own)).filter(|b| tex_ok.contains(b));
+        let envmap_mask = d.envmap_mask.as_ref().map(|m| bump_key(m, *own)).filter(|m| tex_ok.contains(m));
+        let (shine, shine_mask) = match d.shine_mask {
+            material::ShineMask::BumpAlpha if bump.is_none() => (0.0, material::ShineMask::None),
+            material::ShineMask::EnvmapMask if envmap_mask.is_none() => (0.0, material::ShineMask::None),
+            mask => (d.shine, mask),
+        };
         let detail = d.detail.clone().map(|(p, s, f)| (format!("{p}{LINEAR}"), s, f)).filter(|x| tex_ok.contains(&x.0));
         out.materials.push((
             name.clone(),
@@ -995,8 +1156,11 @@ pub fn build_assets(
                 multiply2: d.multiply2,
                 nofog: d.nofog,
                 bump,
+                envmap_mask,
                 detail,
-                shine: d.shine,
+                shine,
+                shine_mask,
+                relief_spec: relief_spec.clone(),
                 glow: d.selfillum,
                 motion: d.motion.unwrap_or_default(),
                 anim: match (&base, d.anim_fps) {
@@ -1044,7 +1208,7 @@ pub fn build_assets(
                     hi = Vec3::ZERO;
                 }
                 let rest_lift = crate::ground::rest_lift(up_face - lo.y);
-                let info = ModelInfo { ok: true, static_prop: m.static_prop, physics_only: m.physics_only, skins: m.skins, min: lo, max: hi, rest_lift, tris: m.tris, lods: m.lods, card_share: m.card_share, error: None, textures, part_tex };
+                let info = ModelInfo { ok: true, static_prop: m.static_prop, physics_only: m.physics_only, pose_preview: model::PosePreview::Pending, skins: m.skins, min: lo, max: hi, rest_lift, tris: m.tris, lods: m.lods, card_share: m.card_share, error: None, textures, part_tex };
                 (path, ModelEntry { parts, info, bvh: Arc::new(Bvh::new(tris)) }, None)
             }
             Err(e) => {
@@ -1058,6 +1222,7 @@ pub fn build_assets(
                     ok: false,
                     static_prop: true,
                     physics_only: false,
+                    pose_preview: model::PosePreview::Pending,
                     skins: 1,
                     min: Vec3::new(-24.0, 0.0, -24.0),
                     max: Vec3::new(24.0, 48.0, 24.0),
@@ -1216,5 +1381,40 @@ mod tests {
         }
         let b = quat_to_angles(angles_to_quat(0.0, 90.0, 0.0));
         assert!((b[1] - 90.0).abs() < 0.01 && b[0].abs() < 0.01 && b[2].abs() < 0.01, "{b:?}");
+    }
+
+    #[test]
+    fn build_assets_uses_passed_relief_flag_not_global_setting() {
+        let dir = std::env::temp_dir().join(format!("rh_scene_relief_arg_{}", std::process::id()));
+        let mats = dir.join("materials/test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&mats).unwrap();
+        let vtf = crate::content::vtf::encode(&image::RgbaImage::from_pixel(4, 4, image::Rgba([128, 128, 255, 255]))).bytes;
+        std::fs::write(mats.join("w.vtf"), &vtf).unwrap();
+        std::fs::write(mats.join("w_n.vtf"), &vtf).unwrap();
+        std::fs::write(mats.join("w.vmt"), "\"LightmappedGeneric\" { \"$basetexture\" \"test/w\" \"$bumpmap\" \"test/w_n\" \"$envmap\" \"env_cubemap\" }\n").unwrap();
+        let vfs = Vfs::build(&[crate::vfs::Source::Folder(dir.clone())]);
+
+        let prev = crate::settings::material_relief();
+        // Global is true, explicit arg is false: no bump loaded, but relief_spec is recorded.
+        crate::settings::set_material_relief(true);
+        let mut st = Stats::default();
+        let b_off = build_assets(&vfs, &[], &["test/w".into()], &HashSet::new(), &HashSet::new(), false, None, &mut st);
+        assert_eq!(b_off.built_relief, Some(false));
+        assert!(b_off.materials[0].1.bump.is_none());
+        assert_eq!(b_off.materials[0].1.shine, 0.0);
+        assert!(b_off.materials[0].1.relief_spec.as_ref().is_some_and(|s| s.bump.is_some() && s.shine > 0.5));
+        assert!(!b_off.textures.iter().any(|(k, _)| k.ends_with(LINEAR)));
+
+        // Global is false, explicit arg is true: bump is loaded.
+        crate::settings::set_material_relief(false);
+        let mut st2 = Stats::default();
+        let b_on = build_assets(&vfs, &[], &["test/w".into()], &HashSet::new(), &HashSet::new(), true, None, &mut st2);
+        assert_eq!(b_on.built_relief, Some(true));
+        assert!(b_on.materials[0].1.bump.is_some());
+        assert!(b_on.materials[0].1.shine > 0.5);
+
+        crate::settings::set_material_relief(prev);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -655,7 +655,7 @@ pub fn scan(world: &mut World) -> ActionResult {
                 }
             }
             // a door or window leaf stands in its opening under the lintel: the ray from above lands on the wall
-            let leaf = e.get(crate::build::leaf::KEY).is_some();
+            let leaf = e.get(crate::build::leaf::KEY).is_some() || crate::modelcut::opens(e.class(), &m);
             if ents.pick.contains_key(&id) && e.class().to_ascii_lowercase().starts_with("prop_") && !may_float(&m) && !leaf {
                 on_ground.push((id, m));
             }
@@ -847,7 +847,9 @@ pub fn merge_last(world: &mut World, n: usize, label: &str) {
     let mut order: Vec<u64> = Vec::new();
     let mut map: HashMap<u64, editor::Change> = HashMap::new();
     let mut heads: Vec<(u64, crate::doc::Head, crate::doc::Head)> = Vec::new();
+    let mut groups: Vec<Vec<u64>> = Vec::new();
     for g in tail {
+        groups.extend(g.groups);
         for (id, before, after) in g.heads {
             match heads.iter_mut().find(|c| c.0 == id) {
                 Some(c) => c.2 = after,
@@ -865,7 +867,7 @@ pub fn merge_last(world: &mut World, n: usize, label: &str) {
         }
     }
     let changes = order.into_iter().filter_map(|id| map.remove(&id)).collect();
-    h.undo.push(editor::Group { label: label.to_string(), changes, solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new(), heads, cordons: None, shells: Vec::new() });
+    h.undo.push(editor::Group { label: label.to_string(), changes, solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new(), heads, cordons: None, shells: Vec::new(), groups, strict_ground_size: false, strict_id: None });
 }
 
 // ------------------------------------------------------------------------------------------ natural look

@@ -60,6 +60,7 @@ icon_table! {
     ReplaceMat "act_replace_mat" 18 "Заменить материал везде на карте";
     ClipCopy "act_clip_copy" 18 "Копировать в буфер ({key:sel.copy})";
     Paste "act_paste" 18 "Вставить у курсора ({key:edit.paste})";
+    ClipCut "act_clip_cut" 18 "Вырезать в буфер ({key:sel.cut})";
     Delete "act_delete" 18 "Удалить";
     GroundAll "act_ground_all" 18 "Выбрать всю землю";
     GroundMaterial "act_ground_material" 18 "Материал всей земли";
@@ -274,6 +275,8 @@ icon_table! {
     BuildFloor "build_floor" 18 "Пол";
     BuildCeiling "build_ceiling" 18 "Потолок";
     BuildOpening "build_opening" 18 "Проём, дверь, окно";
+    ToolCut "tool_cut" 18 "Проём / вырез: дверь, окно, отверстие или своя форма";
+    ModelCut "act_model_cut" 18 "Проём под модель: дверь или окно, вдвинутые в стену";
     BuildRoof "build_roof" 18 "Крыша";
     BuildStairs "build_stairs" 18 "Лестница";
     BuildFence "build_fence" 18 "Ограда";
@@ -310,6 +313,11 @@ icon_table! {
     FileBackups "file_backups" 18 "Резервные копии и автокопии";
     FileExport "file_export" 18 "Выбранное — в отдельный VMF";
     FileImport "file_import" 18 "Вставить карту VMF группой";
+    TabNew "tab_new" 16 "Открыть ещё одну карту во вкладке";
+    TabClose "tab_close" 14 "Закрыть вкладку";
+    TabUnsaved "tab_unsaved" 10 "Во вкладке есть несохранённые правки";
+    TabNext "tab_next" 18 "Следующая вкладка ({key:file.tab_next})";
+    TabPrev "tab_prev" 18 "Предыдущая вкладка ({key:file.tab_prev})";
     MapSmall "map_small" 40 "Новая карта: малая — деревня или поляна";
     MapMedium "map_medium" 40 "Новая карта: средняя — несколько мест и дороги";
     MapLarge "map_large" 40 "Новая карта: большая — целый край";
@@ -326,6 +334,7 @@ icon_table! {
     Locked "ui_locked" 14 "Нельзя выбрать или изменить";
     // optimisation
     OptHidden "opt_hidden" 24 "Невидимые грани закрасить «пустотой»";
+    OptOverlap "opt_overlap" 24 "Блоки друг в друге: обрезать спрятанное, убрать лишнее";
     OptDetail "opt_detail" 24 "Мелкие блоки в стенах сделать деталью";
     OptPortal "opt_portal" 24 "Портал в двери: за закрытой дверью не рисовать";
     OptFade "opt_fade" 24 "Дальность: мелкие вещи пропадают вдали";
@@ -491,23 +500,26 @@ pub(crate) fn load_png(bytes: &[u8]) -> Result<egui::ColorImage, String> {
 pub fn load(ctx: &egui::Context) -> IconSet {
     let mut set = IconSet { dir: icon_dir(), ppp: ctx.pixels_per_point(), ..Default::default() };
     let side = raster_for(set.ppp);
-    let Some(dir) = set.dir.clone() else { return set };
+    let dir = set.dir.clone();
+    let mut built_in = 0;
     for icon in Icon::ALL {
         let id = icon.id();
-        let svg = dir.join(format!("{id}.svg"));
-        let png = dir.join(format!("{id}.png"));
-        let r = if svg.is_file() {
-            std::fs::read(&svg)
-                .map_err(|e| e.to_string())
-                .and_then(|b| parse_svg(&b))
-                .and_then(|t| {
-                    let img = render_svg(&t, side)?;
-                    set.svg.insert(id, std::sync::Arc::new(t));
-                    Ok(img)
-                })
-                .map_err(|e| format!("{}: {e}", svg.display()))
-        } else if png.is_file() {
+        let svg = dir.as_ref().map(|d| d.join(format!("{id}.svg"))).filter(|p| p.is_file());
+        let png = dir.as_ref().map(|d| d.join(format!("{id}.png"))).filter(|p| p.is_file());
+        let mut from_svg = |b: &[u8]| {
+            parse_svg(b).and_then(|t| {
+                let img = render_svg(&t, side)?;
+                set.svg.insert(id, std::sync::Arc::new(t));
+                Ok(img)
+            })
+        };
+        let r = if let Some(svg) = svg {
+            std::fs::read(&svg).map_err(|e| e.to_string()).and_then(|b| from_svg(&b)).map_err(|e| format!("{}: {e}", svg.display()))
+        } else if let Some(png) = png {
             std::fs::read(&png).map_err(|e| e.to_string()).and_then(|b| load_png(&b)).map_err(|e| format!("{}: {e}", png.display()))
+        } else if let Some((_, b)) = EMBEDDED.iter().find(|(e, _)| *e == id) {
+            built_in += 1;
+            from_svg(b).map_err(|e| format!("{id}.svg (в программе): {e}"))
         } else {
             continue;
         };
@@ -523,9 +535,25 @@ pub fn load(ctx: &egui::Context) -> IconSet {
         }
     }
     if !set.tex.is_empty() {
-        crate::wlog!("значки из {}: {}", dir.display(), set.tex.len());
+        let from = dir.map_or_else(|| "программы".to_string(), |d| d.display().to_string());
+        crate::wlog!("значки из {from}: {}, из них встроенных {built_in}", set.tex.len());
     }
     set
+}
+
+/// The drawings of `assets/icons` built into the program: a copy of the exe without its folder (a test rig, a
+/// shortcut target moved elsewhere) still draws every icon instead of blank buttons. A file in the folder wins.
+static EMBEDDED: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/icons_embedded.rs"));
+
+/// Icons of the tool strip, its groups and the top bar that would be drawn without a picture: blank buttons or
+/// two letters of their meaning. Reported on the control port for the checks.
+pub fn missing_art(set: &IconSet) -> Vec<&'static str> {
+    use crate::ui::toolgroups::{Group, TOOLS};
+    let mut v: Vec<Icon> = TOOLS.iter().map(|t| t.icon).chain(Group::ALL.into_iter().map(|g| g.icon())).collect();
+    v.push(Icon::Snap);
+    v.sort_by_key(|i| i.id());
+    v.dedup();
+    v.into_iter().filter(|i| !has_art(*i, set)).map(|i| i.id()).collect()
 }
 
 /// Draws the icon; false when there is neither a file nor a line drawing for it.
@@ -768,6 +796,14 @@ pub fn paint_vector(p: &egui::Painter, r: egui::Rect, icon: Icon, c: egui::Color
         Icon::Copy => {
             rect((-0.8, -0.8), (0.3, 0.3));
             rect((-0.3, -0.3), (0.8, 0.8));
+        }
+        Icon::ClipCut => {
+            rect((-0.6, -0.6), (0.6, 0.85));
+            rect((-0.25, -0.85), (0.25, -0.5));
+            p.circle_stroke(pt(-0.22, 0.5), u * 0.14, s);
+            p.circle_stroke(pt(0.22, 0.5), u * 0.14, s);
+            p.line_segment([pt(-0.12, 0.38), pt(0.25, -0.15)], s);
+            p.line_segment([pt(0.12, 0.38), pt(-0.25, -0.15)], s);
         }
         Icon::ClipCopy | Icon::Paste => {
             rect((-0.6, -0.6), (0.6, 0.85));
@@ -1473,6 +1509,17 @@ mod tests {
             }
         }
         assert!(same.is_empty(), "icon files that are the same picture: {same:?}");
+    }
+
+    /// The program draws its tool strip without the icon folder beside it: every id has a built-in drawing that renders.
+    #[test]
+    fn every_icon_built_in() {
+        let lacking: Vec<&str> = super::Icon::ALL
+            .iter()
+            .map(|i| i.id())
+            .filter(|id| !super::EMBEDDED.iter().any(|(e, b)| e == id && super::load_svg(b, 24).is_ok()))
+            .collect();
+        assert!(lacking.is_empty(), "icons without a built-in drawing: {lacking:?}");
     }
 
     #[test]

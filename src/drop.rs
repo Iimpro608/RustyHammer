@@ -102,7 +102,12 @@ pub struct Dropping {
     run: Option<Run>,
     pub last: Option<Value>,
     shapes: HashMap<String, Option<Arc<Shape>>>,
+    /// Ctrl+S pressed while things fell: saved as soon as they lie still or are put back.
+    save_after: bool,
 }
+
+/// Said when Ctrl+S comes while things fall.
+pub const SAVE_AFTER: &str = "Сохраню, как только вещи улягутся";
 
 impl Dropping {
     pub fn active(&self) -> bool {
@@ -117,9 +122,19 @@ pub fn refuses(world: &mut World, a: &crate::actions::Action) -> Option<String> 
     if !world.resource::<Dropping>().active() {
         return None;
     }
-    if crate::actions::replaces_map(a) || matches!(a, A::Quit) {
+    if crate::actions::replaces_map(a)
+        || matches!(
+            a,
+            A::Quit | A::Tabs(crate::tabs::TabsReq::Switch { .. } | crate::tabs::TabsReq::Next { .. } | crate::tabs::TabsReq::Close { .. })
+        )
+    {
+        world.resource_mut::<Dropping>().save_after = false;
         cancel(world);
         return None;
+    }
+    if matches!(a, A::Save { path: None }) {
+        world.resource_mut::<Dropping>().save_after = true;
+        return Some(SAVE_AFTER.to_string());
     }
     let free = matches!(
         a,
@@ -152,6 +167,7 @@ pub fn refuses(world: &mut World, a: &crate::actions::Action) -> Option<String> 
 pub fn on_close(world: &mut World, mut seen: Local<bevy::ecs::message::MessageCursor<bevy::window::WindowCloseRequested>>) {
     let asked = world.get_resource::<Messages<bevy::window::WindowCloseRequested>>().is_some_and(|m| seen.read(m).count() > 0);
     if asked && world.get_resource::<Dropping>().is_some_and(|d| d.active()) {
+        world.resource_mut::<Dropping>().save_after = false;
         cancel(world);
     }
 }
@@ -160,6 +176,7 @@ pub fn on_close(world: &mut World, mut seen: Local<bevy::ecs::message::MessageCu
 pub fn on_exit(world: &mut World) {
     let exiting = world.get_resource::<Messages<bevy::app::AppExit>>().is_some_and(|m| !m.is_empty());
     if exiting && world.get_resource::<Dropping>().is_some_and(|d| d.active()) {
+        world.resource_mut::<Dropping>().save_after = false;
         cancel(world);
     }
 }
@@ -167,7 +184,20 @@ pub fn on_exit(world: &mut World) {
 /// The open map is about to be replaced or closed: a fall still running is dropped without writing anything.
 pub fn map_replaced(world: &mut World) {
     MAP.fetch_add(1, Ordering::Relaxed);
+    crate::groundsize::map_replaced(world);
+    crate::build::map_replaced(world);
+    crate::ui::map_replaced(world);
+    crate::erosion::map_replaced(world);
+    crate::sculpt::map_replaced(world);
+    crate::groundsel::map_replaced(world);
+    if let Some(mut a) = world.get_resource_mut::<crate::actions::Actions>() {
+        let n = a.drop_old_map();
+        if n > 0 {
+            crate::wlog!("смена карты: отброшено действий прежней карты: {n}");
+        }
+    }
     if let Some(mut d) = world.get_resource_mut::<Dropping>() {
+        d.save_after = false;
         if d.run.take().is_some() {
             d.last = Some(json!({"cancelled": true, "map_closed": true}));
         }
@@ -598,6 +628,13 @@ fn cancel(world: &mut World) {
     }
     world.resource_mut::<Actions>().last_ui = Some("Падение отменено: всё на прежних местах".into());
     world.resource_mut::<Dropping>().last = Some(json!({"cancelled": true}));
+    save_if_asked(world);
+}
+
+fn save_if_asked(world: &mut World) {
+    if std::mem::take(&mut world.resource_mut::<Dropping>().save_after) {
+        world.resource_mut::<Actions>().push(crate::actions::Action::Save { path: None });
+    }
 }
 
 /// Takes the copies of a cancelled «Набросать» out by its own undo step, wherever that step now is.
@@ -705,6 +742,7 @@ fn finish(world: &mut World, run: Run) {
         "straight": run.straight.iter().map(|s| s.0).collect::<Vec<_>>(), "made": run.made, "error": res.err(),
         "bodies": each, "deepest": deepest, "still": run.still,
     }));
+    save_if_asked(world);
 }
 
 /// How each fallen thing rests: its nearest contact (inches; about 0 when lying on something, negative when

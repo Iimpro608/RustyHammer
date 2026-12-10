@@ -349,6 +349,68 @@ fn sig(e: &Ent) -> String {
     format!("{}|{}", e.class().to_ascii_lowercase(), e.get("model").unwrap_or("").to_ascii_lowercase())
 }
 
+fn solid_sig(doc: &crate::doc::Doc, id: u64) -> Option<String> {
+    let o = doc.solid_owner(id)?;
+    let cls = doc
+        .owner_kv(o)
+        .and_then(|kv| kv.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("classname")).map(|(_, v)| v.to_ascii_lowercase()))
+        .unwrap_or_else(|| "worldspawn".into());
+    Some(format!("solid|{cls}"))
+}
+
+/// Stable member signature for `.wfgroups.json`: point entities keep `class|model`, solids use `solid|owner_class`.
+/// Brush entities themselves are never stored separately from their solids.
+pub fn member_sig(doc: &crate::doc::Doc, id: u64) -> Option<String> {
+    if doc.is_point(id) {
+        doc.get(id).map(sig)
+    } else if doc.solid(id).is_some() {
+        solid_sig(doc, id)
+    } else {
+        None
+    }
+}
+
+/// Splits member ids into point entities and solids, keeping only live members of `doc`.
+pub fn split_members(doc: &crate::doc::Doc, ids: &[u64]) -> (Vec<u64>, Vec<u64>) {
+    let mut points = Vec::new();
+    let mut solids = Vec::new();
+    for &id in ids {
+        if doc.is_point(id) {
+            points.push(id);
+        } else if doc.solid(id).is_some() {
+            solids.push(id);
+        }
+    }
+    (points, solids)
+}
+
+/// Parses `.wfgroups.json` against `doc`, keeping only groups with at least two matching live members.
+pub fn parse_groups(text: &str, doc: &crate::doc::Doc) -> BTreeMap<u32, Vec<u64>> {
+    let mut list = BTreeMap::new();
+    let Ok(v) = serde_json::from_str::<Value>(text) else { return list };
+    let mut n = 1;
+    for grp in v["groups"].as_array().cloned().unwrap_or_default() {
+        let mut ids: Vec<u64> = grp
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|m| {
+                let id = m[0].as_u64()?;
+                let want = member_sig(doc, id)?;
+                (m[1].as_str() == Some(want.as_str())).then_some(id)
+            })
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.len() > 1 {
+            list.insert(n, ids);
+            n += 1;
+        }
+    }
+    list
+}
+
 impl Groups {
     fn reindex(&mut self) {
         self.of.clear();
@@ -357,6 +419,100 @@ impl Groups {
                 self.of.insert(*id, *g);
             }
         }
+    }
+
+    pub fn from_aside(text: Option<&str>, doc: &crate::doc::Doc) -> Self {
+        let mut g = Groups::default();
+        if let Some(t) = text {
+            g.list = parse_groups(t, doc);
+            g.reindex();
+        }
+        g
+    }
+
+    pub fn has_exact(&self, members: &[u64]) -> bool {
+        let mut want = members.to_vec();
+        want.sort_unstable();
+        want.dedup();
+        if want.len() < 2 {
+            return false;
+        }
+        let Some(k) = self.of.get(&want[0]) else { return false };
+        self.list.get(k) == Some(&want)
+    }
+
+    pub fn has_any_member(&self, members: &[u64]) -> bool {
+        members.iter().any(|id| self.of.contains_key(id))
+    }
+
+    /// Adds one or more groups whose members are live in `doc`, detaching those members from any prior
+    /// group while leaving unrelated groups intact. Returns the canonical member lists present afterwards.
+    pub fn add_groups(&mut self, doc: &crate::doc::Doc, groups: &[Vec<u64>]) -> Vec<Vec<u64>> {
+        let mut keys = Vec::new();
+        for ids in groups {
+            let mut uniq: Vec<u64> = ids.iter().copied().filter(|id| member_sig(doc, *id).is_some()).collect();
+            uniq.sort_unstable();
+            uniq.dedup();
+            if uniq.len() < 2 {
+                continue;
+            }
+            for id in &uniq {
+                if let Some(k) = self.of.get(id).copied() {
+                    if let Some(v) = self.list.get_mut(&k) {
+                        v.retain(|x| x != id);
+                        if v.len() < 2 {
+                            self.list.remove(&k);
+                        }
+                    }
+                }
+            }
+            let k = self.list.keys().next_back().copied().unwrap_or(0) + 1;
+            self.list.insert(k, uniq);
+            self.reindex();
+            keys.push(k);
+        }
+        keys.into_iter().filter_map(|k| self.list.get(&k).cloned()).collect()
+    }
+
+    /// Removes groups created by a step while keeping all unrelated groups intact.
+    /// If a group was locally edited afterwards, only its original members are detached.
+    pub fn remove_groups(&mut self, groups: &[Vec<u64>]) -> bool {
+        let mut changed = false;
+        for ids in groups {
+            let mut want = ids.clone();
+            want.sort_unstable();
+            want.dedup();
+            if want.is_empty() {
+                continue;
+            }
+            if want.len() >= 2 {
+                if let Some(k) = self.of.get(&want[0]).copied() {
+                    if self.list.get(&k) == Some(&want) {
+                        self.list.remove(&k);
+                        self.reindex();
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+            let mut touched = false;
+            for id in &want {
+                if let Some(k) = self.of.get(id).copied() {
+                    if let Some(v) = self.list.get_mut(&k) {
+                        v.retain(|x| x != id);
+                        if v.len() < 2 {
+                            self.list.remove(&k);
+                        }
+                        touched = true;
+                    }
+                }
+            }
+            if touched {
+                self.reindex();
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn expand(&self, ids: &[u64]) -> Vec<u64> {
@@ -375,7 +531,7 @@ impl Groups {
         let groups: Vec<Value> = self
             .list
             .values()
-            .map(|ids| json!(ids.iter().filter_map(|id| doc.get(*id).map(|e| json!([id, sig(e)]))).collect::<Vec<_>>()))
+            .map(|ids| json!(ids.iter().filter_map(|id| member_sig(doc, *id).map(|s| json!([id, s]))).collect::<Vec<_>>()))
             .collect();
         serde_json::to_string_pretty(&json!({"groups": groups})).unwrap_or_default()
     }
@@ -390,45 +546,107 @@ pub fn groups_file(doc_path: &std::path::Path) -> PathBuf {
     crate::doc::groups_file(doc_path)
 }
 
+/// Writes `g` to its sidecar file and updates `doc`'s `groups` aside so memory, sidecar, and
+/// shared-editing wire state move together.
+pub fn persist_groups(g: &Groups, doc: &mut crate::doc::Doc) -> Result<(), String> {
+    let key = crate::doc::NetKey::Aside(crate::collab::server::GROUPS.to_string());
+    let revert_to_none = g.list.is_empty() && matches!(doc.net_before_of(&key), Some(crate::doc::NetState::Aside(None)));
+    if revert_to_none {
+        if let Some(f) = &g.file {
+            std::fs::remove_file(f)
+                .or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
+                .map_err(|e| format!("группы не записаны: {e}"))?;
+        }
+        doc.set_aside(crate::collab::server::GROUPS, None);
+    } else {
+        let text = g.text(doc);
+        if let Some(f) = &g.file {
+            crate::settings::write_atomic(f, &text).map_err(|e| format!("группы не записаны: {e}"))?;
+        }
+        doc.set_aside(crate::collab::server::GROUPS, Some(text));
+    }
+    Ok(())
+}
+
+/// Brings in-memory `Groups` and the sidecar file in line with `Editor::doc`'s `groups` aside.
+pub fn sync_groups_from_doc(world: &mut World) -> Result<(), String> {
+    let (file, text, list) = {
+        let ed = world.resource::<Editor>();
+        let file = groups_file(&ed.doc.path);
+        let text = ed.doc.aside(crate::collab::server::GROUPS).map(str::to_string);
+        let list = text.as_deref().map(|t| parse_groups(t, &ed.doc)).unwrap_or_default();
+        (file, text, list)
+    };
+    let mut g = Groups { file: Some(file.clone()), list, ..Default::default() };
+    g.reindex();
+    world.insert_resource(g);
+    match text {
+        Some(t) => crate::settings::write_atomic(&file, &t).map_err(|e| format!("группы не записаны: {e}")),
+        None => std::fs::remove_file(&file)
+            .or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
+            .map_err(|e| format!("группы не записаны: {e}")),
+    }
+}
+
 /// Groups of this file whose members still exist as the same thing.
 pub fn load_groups(world: &mut World) {
-    let path = world.resource::<Editor>().doc.path.clone();
-    let file = groups_file(&path);
-    let mut g = Groups { file: Some(file.clone()), ..Default::default() };
-    if let Ok(t) = std::fs::read_to_string(&file) {
-        if let Ok(v) = serde_json::from_str::<Value>(&t) {
-            let ed = world.resource::<Editor>();
-            let mut n = 1;
-            for grp in v["groups"].as_array().cloned().unwrap_or_default() {
-                let ids: Vec<u64> = grp
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(|m| {
-                        let id = m[0].as_u64()?;
-                        let e = ed.doc.get(id)?;
-                        (m[1].as_str() == Some(sig(e).as_str())).then_some(id)
-                    })
-                    .collect();
-                if ids.len() > 1 {
-                    g.list.insert(n, ids);
-                    n += 1;
-                }
-            }
+    let (file, text, list) = {
+        let ed = world.resource::<Editor>();
+        let file = groups_file(&ed.doc.path);
+        let text = std::fs::read_to_string(&file).ok();
+        let list = text.as_deref().map(|t| parse_groups(t, &ed.doc)).unwrap_or_default();
+        (file, text, list)
+    };
+    if let Some(t) = text {
+        let mut ed = world.resource_mut::<Editor>();
+        if !ed.doc.is_net_tracked() && ed.doc.aside(crate::collab::server::GROUPS).is_none() {
+            let _ = ed.doc.apply_net(
+                &crate::doc::NetKey::Aside(crate::collab::server::GROUPS.into()),
+                &crate::doc::NetState::Aside(Some(t)),
+            );
         }
     }
+    let mut g = Groups { file: Some(file), list, ..Default::default() };
     g.reindex();
     world.insert_resource(g);
 }
 
 pub fn group(world: &mut World, ids: &[u64], ungroup: bool) -> ActionResult {
-    if !ungroup && ids.len() < 2 {
+    let mut uniq: Vec<u64> = {
+        let doc = &world.resource::<Editor>().doc;
+        ids.iter().copied().filter(|id| member_sig(doc, *id).is_some()).collect()
+    };
+    if !ungroup {
+        let doc = &world.resource::<Editor>().doc;
+        for id in uniq.clone() {
+            if let Some((mid, _, sid)) = crate::modeldoor::is_pair_member(doc, id) {
+                uniq.push(mid);
+                uniq.push(sid);
+            }
+        }
+    }
+    uniq.sort_unstable();
+    uniq.dedup();
+    if !ungroup && uniq.len() < 2 {
         return Err("a group needs at least two entities".into());
     }
     let mut g = world.remove_resource::<Groups>().unwrap_or_default();
+    if ungroup {
+        let blocked = {
+            let doc = &world.resource::<Editor>().doc;
+            uniq.iter().any(|id| {
+                g.of.get(id)
+                    .and_then(|k| g.list.get(k))
+                    .is_some_and(|members| crate::modeldoor::is_pair_group(doc, members))
+            })
+        };
+        if blocked {
+            world.insert_resource(g);
+            return Err(crate::modeldoor::UNGROUP_REFUSAL.into());
+        }
+    }
     let before = (g.list.clone(), g.of.clone());
-    for id in ids {
+    for id in &uniq {
         if let Some(k) = g.of.get(id).copied() {
             if let Some(v) = g.list.get_mut(&k) {
                 v.retain(|x| x != id);
@@ -441,111 +659,27 @@ pub fn group(world: &mut World, ids: &[u64], ungroup: bool) -> ActionResult {
     let mut made = None;
     if !ungroup {
         let k = g.list.keys().next_back().copied().unwrap_or(0) + 1;
-        g.list.insert(k, ids.to_vec());
+        g.list.insert(k, uniq);
         made = Some(k);
     }
     g.reindex();
-    if let Err(e) = g.save(&world.resource::<Editor>().doc) {
+    let res = {
+        let mut ed = world.resource_mut::<Editor>();
+        persist_groups(&g, &mut ed.doc)
+    };
+    if let Err(e) = res {
         (g.list, g.of) = before;
         world.insert_resource(g);
-        return Err(format!("группы не записаны: {e}"));
+        return Err(e);
     }
     let n = g.list.len();
-    // kept with the document too: shared editing sends it like any other change
-    let text = g.text(&world.resource::<Editor>().doc);
-    world.resource_mut::<Editor>().doc.set_aside(crate::collab::server::GROUPS, Some(text));
     world.insert_resource(g);
     Ok(json!({"group": made, "groups": n}))
 }
 
 // ------------------------------------------------------------------------------------------ copy / paste
 
-#[derive(Resource, Default)]
-pub struct Clip {
-    pub ents: Vec<Ent>,
-    /// The id each one had where it was copied: ends of ropes on them are remapped on paste.
-    pub src: Vec<u64>,
-    /// What each was copied from, as the history names it.
-    pub from: Vec<String>,
-    /// Bottom centre of what was copied, Source.
-    pub anchor: [f32; 3],
-}
-
-pub fn copy(world: &mut World, ids: &[u64]) -> ActionResult {
-    // a rope goes whole: any node of it, or both its ends on what is copied
-    let ids: Vec<u64> = {
-        let doc = &world.resource::<Editor>().doc;
-        let things: std::collections::HashSet<u64> = ids.iter().copied().filter(|i| !doc.get(*i).is_some_and(crate::rope::is_node)).collect();
-        let mut all = ids.to_vec();
-        for r in crate::rope::ropes(doc) {
-            if r.ids.iter().any(|i| ids.contains(i)) {
-                all.extend(r.ids.iter().copied());
-            }
-        }
-        all.extend(crate::rope::going_with(doc, &things).0);
-        let mut seen = std::collections::HashSet::new();
-        all.retain(|i| seen.insert(*i));
-        all
-    };
-    let ids = ids.as_slice();
-    let ents = world.resource::<Ents>();
-    let mut lo = Vec3::splat(f32::MAX);
-    let mut hi = Vec3::splat(f32::MIN);
-    for id in ids {
-        if let Some(p) = ents.pick.get(id) {
-            lo = lo.min(p.lo);
-            hi = hi.max(p.hi);
-        }
-    }
-    if lo.x > hi.x {
-        return Err("nothing to copy".into());
-    }
-    let anchor = to_source(Vec3::new((lo.x + hi.x) * 0.5, lo.y, (lo.z + hi.z) * 0.5));
-    let list: Vec<Ent> = ids.iter().map(|id| editor::clone_for_copy(&actions::get_ent(world, *id))).collect();
-    let n = list.len();
-    let from = ids.iter().map(|id| crate::objhist::thing_name(&world.resource::<Editor>().doc, crate::objhist::Key::E(*id))).collect();
-    world.insert_resource(Clip { ents: list, src: ids.to_vec(), from, anchor });
-    crate::content::clip::mark_copy();
-    Ok(json!({"copied": n, "anchor": anchor}))
-}
-
-pub fn paste(world: &mut World, at: [f32; 3]) -> ActionResult {
-    let clip = world.get_resource::<Clip>().filter(|c| !c.ents.is_empty()).map(|c| (c.ents.clone(), c.anchor, c.src.clone(), c.from.clone())).ok_or("the clipboard is empty")?;
-    let d = [at[0] - clip.1[0], at[1] - clip.1[1], at[2] - clip.1[2]];
-    let mut states = Vec::new();
-    let mut ids = Vec::new();
-    let mut things = std::collections::HashMap::new();
-    for (k, e) in clip.0.into_iter().enumerate() {
-        let mut e = e;
-        let o = e.vec3("origin").unwrap_or([0.0; 3]);
-        e.set("origin", fmt_vec3([o[0] + d[0], o[1] + d[1], o[2] + d[2]]));
-        let id = world.resource_mut::<Editor>().doc.alloc_id();
-        ids.push(id);
-        if let Some(src) = clip.2.get(k).filter(|_| !crate::rope::is_node(&e)) {
-            let name = e.get("targetname").map(str::to_string);
-            things.insert(*src, crate::rope::Copied { id, was: name.clone(), name });
-        }
-        states.push((id, Some(e)));
-    }
-    // pasted ropes are chains of their own, on the pasted things; a parent that is not on this map is let go
-    crate::rope::copied(&world.resource::<Editor>().doc, &mut states, &things);
-    {
-        let doc = &world.resource::<Editor>().doc;
-        let mut named: std::collections::HashSet<String> = doc.heads().iter().filter_map(|(_, h)| h.get("targetname").map(|n| n.to_ascii_lowercase())).collect();
-        named.extend(states.iter().filter_map(|(_, e)| e.as_ref().and_then(|e| e.get("targetname")).map(|n| n.to_ascii_lowercase())));
-        for (_, e) in states.iter_mut() {
-            if let Some(e) = e.as_mut().filter(|e| crate::rope::is_node(e)) {
-                if e.get("parentname").is_some_and(|p| !named.contains(&p.to_ascii_lowercase())) {
-                    e.remove("parentname");
-                }
-            }
-        }
-    }
-    crate::objhist::copied(ids.iter().zip(&clip.3).map(|(n, f)| (crate::objhist::Key::E(*n), f.clone())).collect::<Vec<_>>());
-    let r = actions::edited(world, "Вставка", states)?;
-    world.resource_mut::<Selection>().ids = ids.iter().copied().collect();
-    Ok(r)
-}
+pub use crate::mapclip::Clip;
 
 // ------------------------------------------------------------------------------------------ measure, figures
 
@@ -580,4 +714,48 @@ pub fn draw_figure(g: &mut Gizmos, feet: Vec3) {
     g.line(feet + Vec3::new(5.0, 0.0, 0.0), hip, c);
     g.line(neck - Vec3::Y * 4.0, neck + Vec3::new(-14.0, -22.0, 0.0), c);
     g.line(neck - Vec3::Y * 4.0, neck + Vec3::new(14.0, -22.0, 0.0), c);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doc::Doc;
+
+    fn sample_doc() -> Doc {
+        let solid = |id: u64, z0: i32, z1: i32| {
+            format!(
+                "\tsolid\n\t{{\n\t\t\"id\" \"{id}\"\n\t\tside\n\t\t{{\n\t\t\t\"id\" \"{}\"\n\t\t\t\"plane\" \"(0 64 {z1}) (64 64 {z1}) (64 0 {z1})\"\n\t\t\t\"material\" \"DEV/A\"\n\t\t\t\"uaxis\" \"[1 0 0 0] 0.25\"\n\t\t\t\"vaxis\" \"[0 -1 0 0] 0.25\"\n\t\t}}\n\t\tside\n\t\t{{\n\t\t\t\"id\" \"{}\"\n\t\t\t\"plane\" \"(0 0 {z0}) (64 0 {z0}) (64 64 {z0})\"\n\t\t\t\"material\" \"DEV/A\"\n\t\t\t\"uaxis\" \"[1 0 0 0] 0.25\"\n\t\t\t\"vaxis\" \"[0 -1 0 0] 0.25\"\n\t\t}}\n\t\tside\n\t\t{{\n\t\t\t\"id\" \"{}\"\n\t\t\t\"plane\" \"(0 64 {z1}) (0 0 {z1}) (0 0 {z0})\"\n\t\t\t\"material\" \"DEV/A\"\n\t\t\t\"uaxis\" \"[0 1 0 0] 0.25\"\n\t\t\t\"vaxis\" \"[0 0 -1 0] 0.25\"\n\t\t}}\n\t\tside\n\t\t{{\n\t\t\t\"id\" \"{}\"\n\t\t\t\"plane\" \"(64 64 {z0}) (64 0 {z0}) (64 0 {z1})\"\n\t\t\t\"material\" \"DEV/A\"\n\t\t\t\"uaxis\" \"[0 1 0 0] 0.25\"\n\t\t\t\"vaxis\" \"[0 0 -1 0] 0.25\"\n\t\t}}\n\t\tside\n\t\t{{\n\t\t\t\"id\" \"{}\"\n\t\t\t\"plane\" \"(64 64 {z1}) (0 64 {z1}) (0 64 {z0})\"\n\t\t\t\"material\" \"DEV/A\"\n\t\t\t\"uaxis\" \"[1 0 0 0] 0.25\"\n\t\t\t\"vaxis\" \"[0 0 -1 0] 0.25\"\n\t\t}}\n\t\tside\n\t\t{{\n\t\t\t\"id\" \"{}\"\n\t\t\t\"plane\" \"(64 0 {z0}) (0 0 {z0}) (0 0 {z1})\"\n\t\t\t\"material\" \"DEV/A\"\n\t\t\t\"uaxis\" \"[1 0 0 0] 0.25\"\n\t\t\t\"vaxis\" \"[0 0 -1 0] 0.25\"\n\t\t}}\n\t}}\n",
+                id + 1, id + 2, id + 3, id + 4, id + 5, id + 6
+            )
+        };
+        let vmf = format!(
+            "versioninfo\n{{\n\t\"editorversion\" \"400\"\n}}\nworld\n{{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n{}}}\nentity\n{{\n\t\"id\" \"20\"\n\t\"classname\" \"func_detail\"\n{}}}\nentity\n{{\n\t\"id\" \"40\"\n\t\"classname\" \"prop_static\"\n\t\"model\" \"models/crate.mdl\"\n\t\"origin\" \"32 32 160\"\n}}\nentity\n{{\n\t\"id\" \"41\"\n\t\"classname\" \"prop_static\"\n\t\"model\" \"models/barrel.mdl\"\n\t\"origin\" \"96 32 160\"\n}}\n",
+            solid(2, -16, 0),
+            solid(21, 0, 64),
+        );
+        Doc::from_text(PathBuf::from("mixed_groups.vmf"), vmf).unwrap()
+    }
+
+    #[test]
+    fn mixed_group_roundtrips_and_never_accepts_brush_entity_id() {
+        let doc = sample_doc();
+        assert_eq!(member_sig(&doc, 40).as_deref(), Some("prop_static|models/crate.mdl"));
+        assert_eq!(member_sig(&doc, 21).as_deref(), Some("solid|func_detail"));
+        assert_eq!(member_sig(&doc, 2).as_deref(), Some("solid|worldspawn"));
+        // brush entity id 20 owns solid 21 and must never be stored alongside its solid
+        assert_eq!(member_sig(&doc, 20), None);
+
+        let mut g = Groups::default();
+        g.list.insert(1, vec![21, 40]);
+        g.list.insert(2, vec![40, 41]);
+        g.reindex();
+        let saved = g.text(&doc);
+        let loaded = parse_groups(&saved, &doc);
+        assert_eq!(loaded.get(&1), Some(&vec![21, 40]));
+        assert_eq!(loaded.get(&2), Some(&vec![40, 41]));
+
+        let (pts, sols) = split_members(&doc, &[20, 21, 40]);
+        assert_eq!(pts, vec![40]);
+        assert_eq!(sols, vec![21]);
+    }
 }

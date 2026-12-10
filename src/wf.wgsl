@@ -15,9 +15,15 @@ struct WfParams {
     flags: vec4<f32>,
     // x: 1 = relief map in t3, y: detail scale (0 = none), z: detail blend factor, w: shine
     extra: vec4<f32>,
-    // x, y: scroll in picture widths a second along u and v, z: turn in degrees a second
+    // x, y: scroll in picture widths a second along u and v, z: turn in degrees a second,
+    // w (DX12 preview): parallax heights, bit 1 = t3.a (layer 1), bit 2 = t7.a (layer 2)
     motion: vec4<f32>,
+    // x: stacked frames (1 = still), y: fps, z: shine mask (0 = none, 1 = t3.a, 2 = t1.a, 3 = 1 - t1.a, 4 = t5),
+    // w: DX12 parallax center in [0, 1] when pbr.w > 0
     anim: vec4<f32>,
+    // DX12 preview: x = active (0/1), y = relief & shine on (0/1), z = layer 2 normal in t7 (0/1),
+    // w = opaque parallax depth in UV space (> 0 enables POM on the heights motion.w names; 0 = flat)
+    pbr: vec4<f32>,
 };
 
 @group(#{MATERIAL_BIND_GROUP}) @binding(0) var<uniform> p: WfParams;
@@ -29,6 +35,11 @@ struct WfParams {
 @group(#{MATERIAL_BIND_GROUP}) @binding(10) var s3: sampler;
 @group(#{MATERIAL_BIND_GROUP}) @binding(11) var t4: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(12) var s4: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(13) var t5: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(14) var s5: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(15) var t6: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(16) var t7: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(17) var t8: texture_2d<f32>;
 // light data shared by every map material, laid out by lit.rs (flat f32 addressing)
 @group(#{MATERIAL_BIND_GROUP}) @binding(5) var<storage, read> L: array<vec4<f32>>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(6) var lm_tex: texture_2d_array<f32>;
@@ -100,7 +111,8 @@ fn cube(o: u32, ns: vec3<f32>) -> vec3<f32> {
 }
 
 // world position covered from the sky (cave, crypt, house): no sky ambient in the fast view;
-// `up` is the normal's up part, the slack under the cell's top as lit.rs `sky_slack`
+// `up` is the normal's up part, the slack under the cell's top as lit.rs `sky_slack`; under a roof its underside
+// decides (lit.rs `SkyGrid::under`, stored after the tops)
 fn sky_open(wp: vec3<f32>, up: f32) -> f32 {
     let off = u32(rd(19u));
     if (off == 0u) {
@@ -115,13 +127,15 @@ fn sky_open(wp: vec3<f32>, up: f32) -> f32 {
         return 1.0;
     }
     let top = rd(off + u32(gz * w + gx));
-    return select(1.0, 0.0, wp.y < top - (4.0 + 20.0 * min(abs(up), 1.0)));
+    let under = rd(off + u32(w * h) + u32(gz * w + gx));
+    return select(1.0, 0.0, wp.y < top - (4.0 + 20.0 * min(abs(up), 1.0)) || wp.y < under);
 }
 
-fn fast_light(wp: vec3<f32>, n: vec3<f32>, ns: vec3<f32>, frag: vec4<f32>, view_z: f32) -> vec3<f32> {
+fn fast_light(wp: vec3<f32>, n: vec3<f32>, n_geo: vec3<f32>, ns: vec3<f32>, frag: vec4<f32>, view_z: f32) -> vec3<f32> {
     var light = vec3<f32>(0.0);
     // a wall under the eaves still faces open sky: look a little way out from the surface
-    let open = sky_open(wp + n * 64.0, n.y);
+    // sideways only (lit.rs `sky_probe`): straight up, a floor under a low roof would look out over it
+    let open = sky_open(wp + vec3<f32>(n_geo.x, 0.0, n_geo.z) * 64.0, n_geo.y);
     // sky ambient: the upper half of the cube sees the sky, sides half of it
     let amb = rd3(20u);
     let up = max(ns.z, 0.0);
@@ -132,7 +146,7 @@ fn fast_light(wp: vec3<f32>, n: vec3<f32>, ns: vec3<f32>, frag: vec4<f32>, view_
         if (ndl > 0.0) {
             var sh = 1.0;
             if (rd(28u) > 0.5 && lights.n_directional_lights > 0u) {
-                sh = shadows::fetch_directional_shadow(0u, vec4<f32>(wp, 1.0), n, view_z, frag.xy);
+                sh = shadows::fetch_directional_shadow(0u, vec4<f32>(wp, 1.0), n_geo, view_z, frag.xy);
             }
             light += rd3(16u) * ndl * sh * open;
         }
@@ -170,9 +184,9 @@ fn fast_light(wp: vec3<f32>, n: vec3<f32>, ns: vec3<f32>, frag: vec4<f32>, view_
         }
         var vis = 1.0;
         if (i < r.first_spot_light_index_offset) {
-            vis = shadows::fetch_point_shadow(id, vec4<f32>(wp, 1.0), n, frag.xy);
+            vis = shadows::fetch_point_shadow(id, vec4<f32>(wp, 1.0), n_geo, frag.xy);
         } else {
-            vis = shadows::fetch_spot_shadow(id, vec4<f32>(wp, 1.0), n, (*cl).shadow_map_near_z, frag.xy);
+            vis = shadows::fetch_spot_shadow(id, vec4<f32>(wp, 1.0), n_geo, (*cl).shadow_map_near_z, frag.xy);
         }
         light -= contrib * (1.0 - vis);
     }
@@ -244,6 +258,147 @@ fn framed(uv1: vec2<f32>, a: vec4<f32>, t: f32) -> vec2<f32> {
     let edge = 0.5 * a.x / f32(textureDimensions(t1).y);
     return vec2<f32>(uv1.x, (clamp(fract(uv1.y), edge, 1.0 - edge) + f) / a.x);
 }
+
+// tangent frame from screen-space position and UV derivatives: red along u, green along v (down the picture).
+fn perturb_normal(n_geo: vec3<f32>, dp1: vec3<f32>, dp2: vec3<f32>, duv1: vec2<f32>, duv2: vec2<f32>, relief: vec3<f32>) -> vec3<f32> {
+    let dp2perp = cross(n_geo, dp2);
+    let dp1perp = cross(dp1, n_geo);
+    let tu = dp2perp * duv1.x + dp1perp * duv2.x;
+    let tv = dp2perp * duv1.y + dp1perp * duv2.y;
+    let inv = inverseSqrt(max(max(dot(tu, tu), dot(tv, tv)), 1e-20));
+    // two-channel maps (ATI2N) store no blue: the height comes back from red and green
+    let rz = select(relief.z, sqrt(max(1.0 - dot(relief.xy, relief.xy), 0.0)), relief.z < -0.9);
+    return normalize(tu * inv * relief.x + tv * inv * relief.y + n_geo * max(rz, 0.05));
+}
+// Bounded parallax occlusion mapping for opaque DX12 PBR materials, one layer or a two-layer blend.
+// Normal map alpha stores height in [0, 1]; `depth` is dimensionless in material UV and `center` sits in [0, 1].
+// Each layer gets its own eye-ray offset from screen-space position and UV derivatives (already V-flip, mirror and
+// transform aware), and heights are read only via explicit `textureSampleGrad` whose footprint floors the pre-parallax
+// surface derivatives at the bounded ray-layer UV step in texels (final albedo/normal/MRAO lookups keep the surface ones).
+
+// UV offset across the full height range for one layer (zero when its frame is degenerate).
+fn parallax_offset(eye: vec3<f32>, ndv: f32, n_geo: vec3<f32>, dp1: vec3<f32>, dp2: vec3<f32>, duv1: vec2<f32>, duv2: vec2<f32>, depth: f32) -> vec2<f32> {
+    let duv_scale = length(duv1) * length(duv2);
+    let uv_det = duv1.x * duv2.y - duv1.y * duv2.x;
+    if (duv_scale <= 1e-12 || abs(uv_det) <= 1e-4 * duv_scale) {
+        return vec2<f32>(0.0);
+    }
+    let dp2perp = cross(n_geo, dp2);
+    let dp1perp = cross(dp1, n_geo);
+    let tu = dp2perp * duv1.x + dp1perp * duv2.x;
+    let tv = dp2perp * duv1.y + dp1perp * duv2.y;
+    let max_t2 = max(dot(tu, tu), dot(tv, tv));
+    if (max_t2 <= 1e-20) {
+        return vec2<f32>(0.0);
+    }
+    let inv_t = inverseSqrt(max_t2);
+    let vt = vec2<f32>(dot(eye, tu * inv_t), dot(eye, tv * inv_t));
+    if (length(vt) <= 1e-5) {
+        return vec2<f32>(0.0);
+    }
+    // Clamp extreme grazing slopes and fade smoothly to zero right at the silhouette edge.
+    let slope_raw = vt / max(ndv, 0.2);
+    let slope_len = length(slope_raw);
+    let max_slope = 2.5;
+    let slope = select(slope_raw, slope_raw * (max_slope / max(slope_len, 1e-5)), slope_len > max_slope);
+    var off = slope * (depth * smoothstep(0.0, 0.15, ndv));
+    let off_len = length(off);
+    let max_off = 0.35;
+    if (off_len > max_off) {
+        off = off * (max_off / off_len);
+    }
+    return off;
+}
+
+// Height-only gradients: the pre-parallax footprint ellipse in texel space with both principal axes floored at the
+// ray-layer UV step (in texels) only where undersampling (> 1 texel), suppressing heights above the step Nyquist.
+fn height_grads(tex_dim_u: vec2<u32>, duv1: vec2<f32>, duv2: vec2<f32>, step_off: vec2<f32>) -> mat2x2<f32> {
+    let tex_dim = max(vec2<f32>(tex_dim_u), vec2<f32>(1.0));
+    let inv_tex_dim = vec2<f32>(1.0) / tex_dim;
+    let g1 = duv1 * tex_dim;
+    let g2 = duv2 * tex_dim;
+    let cxx = g1.x * g1.x + g2.x * g2.x;
+    let cyy = g1.y * g1.y + g2.y * g2.y;
+    let cxy = g1.x * g1.y + g2.x * g2.y;
+    let mid = 0.5 * (cxx + cyy);
+    let half_diff = 0.5 * (cxx - cyy);
+    let disc = sqrt(max(half_diff * half_diff + cxy * cxy, 0.0));
+    let lam_max = mid + disc;
+    let g_det = g1.x * g2.y - g1.y * g2.x;
+    let lam_min = clamp((g_det * g_det) / max(lam_max, 1e-12), 0.0, max(lam_max, 0.0));
+    let step_tex_raw = length(step_off * tex_dim);
+    let max_step_tex = 16.0;
+    let step_foot = select(0.0, min(step_tex_raw, max_step_tex), step_tex_raw > 0.0 && step_tex_raw < 1e12);
+    if (lam_max >= 0.0 && lam_max < 1e16 && step_foot > 1.0) {
+        let foot_max = max(sqrt(lam_max), step_foot);
+        let foot_min = max(sqrt(lam_min), step_foot);
+        let ev = select(vec2<f32>(cxy, disc - half_diff), vec2<f32>(half_diff + disc, cxy), half_diff >= 0.0);
+        let ev_len2 = dot(ev, ev);
+        let e1 = select(vec2<f32>(1.0, 0.0), ev * inverseSqrt(max(ev_len2, 1e-20)), ev_len2 > 1e-20 && disc > 1e-6 * lam_max);
+        let e2 = vec2<f32>(-e1.y, e1.x);
+        return mat2x2<f32>((e1 * foot_max) * inv_tex_dim, (e2 * foot_min) * inv_tex_dim);
+    }
+    return mat2x2<f32>(duv1, duv2);
+}
+
+struct PomLayers {
+    uv1: vec2<f32>,
+    off1: vec2<f32>,
+    g1: mat2x2<f32>,
+    uv2: vec2<f32>,
+    off2: vec2<f32>,
+    g2: mat2x2<f32>,
+    // 0 = layer 1 only; else the vertex blend weight toward layer 2
+    w: f32,
+    use1: bool,
+    use2: bool,
+    center: f32,
+}
+
+// Height at ray layer `t`: each layer read at its own shifted UV; a layer without a height map rests at the center,
+// so the blend flattens toward where that layer shows.
+fn pom_height(l: PomLayers, t: f32) -> f32 {
+    var h1 = l.center;
+    if (l.use1 && l.w < 1.0) {
+        h1 = textureSampleGrad(t3, s3, l.uv1 + (t - l.center) * l.off1, l.g1[0], l.g1[1]).a;
+    }
+    var h2 = l.center;
+    if (l.use2 && l.w > 0.0) {
+        h2 = textureSampleGrad(t7, s3, l.uv2 + (t - l.center) * l.off2, l.g2[0], l.g2[1]).a;
+    }
+    return mix(h1, h2, l.w);
+}
+
+// Searches from height 1 down to 0 along the eye ray through (uv, center) and returns the hit's ray height:
+// a layer's parallaxed UV is `uv + (hit - center) * off` (heights above center shift along the eye's tangent direction).
+fn parallax_hit(l: PomLayers, ndv: f32) -> f32 {
+    // Continuous layer step across view angles avoids rounded layer-count boundary shimmer,
+    // while keeping the hard 16-step budget and guaranteed height-0 traversal.
+    let layers = mix(16.0, 8.0, clamp(ndv, 0.0, 1.0));
+    let step_h = 1.0 / layers;
+    let max_steps = 16u;
+    var layer_h = 1.0;
+    var cur_h = pom_height(l, layer_h);
+    if (cur_h >= layer_h) {
+        return layer_h;
+    }
+    var prev_layer_h = layer_h;
+    var prev_h = cur_h;
+    for (var step = 1u; step <= max_steps; step = step + 1u) {
+        prev_layer_h = layer_h;
+        prev_h = cur_h;
+        layer_h = select(max(1.0 - f32(step) * step_h, 0.0), 0.0, step == max_steps);
+        cur_h = pom_height(l, layer_h);
+        if (cur_h >= layer_h || layer_h <= 0.0) {
+            break;
+        }
+    }
+    let prev_gap = max(prev_layer_h - prev_h, 0.0);
+    let cur_gap = max(cur_h - layer_h, 0.0);
+    let denom = prev_gap + cur_gap;
+    let frac = select(1.0, clamp(prev_gap / max(denom, 1e-5), 0.0, 1.0), denom > 1e-5);
+    return mix(prev_layer_h, layer_h, frac);
+}
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let uv = vec3<f32>(in.uv, 1.0);
@@ -258,28 +413,79 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
         uv1 = vec2<f32>(cs * d.x - sn * d.y, sn * d.x + cs * d.y) + vec2<f32>(0.5) + fract(p.motion.xy * globals.time);
     }
     let uv2 = vec2<f32>(dot(p.xf2a.xyz, uv), dot(p.xf2b.xyz, uv));
-    // the stacked frames sample with the plain picture's slopes: the jump at a frame's edge would pick the smallest mip
-    let n1 = max(p.anim.x, 1.0);
-    var c = textureSampleGrad(t1, s1, framed(uv1, p.anim, globals.time), dpdx(uv1) * vec2<f32>(1.0, 1.0 / n1), dpdy(uv1) * vec2<f32>(1.0, 1.0 / n1));
-    let c2 = textureSample(t2, s2, uv2);
-    // every sample and derivative before the first discard: they need all four pixels of a quad
-    let relief = textureSample(t3, s3, uv1).rgb * 2.0 - vec3<f32>(1.0);
-    let det = textureSample(t4, s4, uv1 * max(p.extra.y, 0.001)).rgb;
+    // every derivative and implicit-gradient sample before the first discard or non-uniform branch:
+    // they need all four pixels of a quad
     let dp1 = dpdx(in.world_position.xyz);
     let dp2 = dpdy(in.world_position.xyz);
     let duv1 = dpdx(uv1);
     let duv2 = dpdy(uv1);
+    let duv2_x = dpdx(uv2);
+    let duv2_y = dpdy(uv2);
+    let det = textureSample(t4, s4, uv1 * max(p.extra.y, 0.001)).rgb;
+
+    let n_geo = select(-normalize(in.world_normal), normalize(in.world_normal), front);
+    let pbr_on = p.pbr.x > 0.5;
+    let pbr_relief = p.pbr.y > 0.5;
+    var blend_w = 0.0;
+#ifdef VERTEX_COLORS
+    if (p.flags.z > 0.5 && p.flags.z < 1.5) {
+        blend_w = clamp(in.color.a, 0.0, 1.0);
+    }
+#endif
+    let pom_mask = u32(max(p.motion.w, 0.0) + 0.5);
+    let pom_use1 = (pom_mask & 1u) != 0u && p.extra.x > 0.5;
+    let pom_use2 = (pom_mask & 2u) != 0u && p.pbr.z > 0.5 && blend_w > 0.0;
+    let pom_on = pbr_on && pbr_relief && p.pbr.w > 0.0 && p.flags.x == 0.0 && p.flags.z < 1.5 && (pom_use1 || pom_use2);
+    var uv1_sample = uv1;
+    var uv2_sample = uv2;
+    if (pom_on && dot(in.world_normal, in.world_normal) > 1e-20) {
+        let to_eye = view.world_position - in.world_position.xyz;
+        let eye_len2 = dot(to_eye, to_eye);
+        let eye = to_eye * inverseSqrt(max(eye_len2, 1e-24));
+        let ndv = dot(n_geo, eye);
+        let g_n = cross(dp2, dp1);
+        let g_len2 = dot(g_n, g_n);
+        if (eye_len2 > 1e-12 && ndv > 1e-4 && g_len2 > 1e-20 && dot(n_geo, g_n) > 1e-4 * sqrt(g_len2)) {
+            // every layer shifts to the ray's hit, also one without a height of its own
+            let off1 = parallax_offset(eye, ndv, n_geo, dp1, dp2, duv1, duv2, p.pbr.w);
+            let off2 = select(vec2<f32>(0.0), parallax_offset(eye, ndv, n_geo, dp1, dp2, duv2_x, duv2_y, p.pbr.w), blend_w > 0.0);
+            if (dot(off1, off1) + dot(off2, off2) > 1e-12) {
+                let step_h = 1.0 / mix(16.0, 8.0, clamp(ndv, 0.0, 1.0));
+                var l: PomLayers;
+                l.uv1 = uv1;
+                l.off1 = off1;
+                l.g1 = height_grads(textureDimensions(t3), duv1, duv2, off1 * step_h);
+                l.uv2 = uv2;
+                l.off2 = off2;
+                l.g2 = height_grads(textureDimensions(t7), duv2_x, duv2_y, off2 * step_h);
+                l.w = blend_w;
+                l.use1 = pom_use1;
+                l.use2 = pom_use2;
+                l.center = clamp(p.anim.w, 0.0, 1.0);
+                let hit = parallax_hit(l, ndv) - l.center;
+                uv1_sample = uv1 + hit * off1;
+                uv2_sample = uv2 + hit * off2;
+            }
+        }
+    }
+    let c2 = textureSampleGrad(t2, s2, uv2_sample, duv2_x, duv2_y);
+
+    // the stacked frames sample with the plain picture's slopes: the jump at a frame's edge would pick the smallest mip
+    let n1 = max(p.anim.x, 1.0);
+    var c = textureSampleGrad(t1, s1, framed(uv1_sample, p.anim, globals.time), duv1 * vec2<f32>(1.0, 1.0 / n1), duv2 * vec2<f32>(1.0, 1.0 / n1));
+    let base_a = select(1.0, c.a, p.flags.y >= 0.5);
+    let relief_s = textureSampleGrad(t3, s3, uv1_sample, duv1, duv2);
+    let relief = relief_s.rgb * 2.0 - vec3<f32>(1.0);
+    let relief_a = relief_s.a;
     if (p.flags.y < 0.5) {
         c = vec4<f32>(1.0, 1.0, 1.0, 1.0);
     }
     if (p.flags.z > 1.5) {
         c = c * c2;
     }
-#ifdef VERTEX_COLORS
-    if (p.flags.z > 0.5 && p.flags.z < 1.5) {
-        c = vec4<f32>(mix(c.rgb, c2.rgb, clamp(in.color.a, 0.0, 1.0)), c.a);
+    if (blend_w > 0.0) {
+        c = vec4<f32>(mix(c.rgb, c2.rgb, blend_w), c.a);
     }
-#endif
     if (p.extra.y > 0.0) {
         // $detailblendmode 0: base × 2 × detail, the detail read as stored (no sRGB curve, as the game samples it)
         c = vec4<f32>(c.rgb * mix(vec3<f32>(1.0), 2.0 * det, p.extra.z), c.a);
@@ -288,20 +494,31 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
     if (p.flags.x > 0.0 && c.a < p.flags.x) {
         discard;
     }
-    let n_geo = select(-normalize(in.world_normal), normalize(in.world_normal), front);
+    var mrao = vec3<f32>(0.0, 0.8, 1.0);
+    if (pbr_on) {
+        mrao = textureSampleGrad(t6, s3, uv1_sample, duv1, duv2).rgb;
+        if (blend_w > 0.0) {
+            let mrao2 = textureSampleGrad(t8, s3, uv2_sample, duv2_x, duv2_y).rgb;
+            mrao = mix(mrao, mrao2, blend_w);
+        }
+        mrao = clamp(mrao, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
     var n = n_geo;
-    if (p.extra.x > 0.5) {
-        // tangent frame from the screen-space change of position and texture coordinates: red along the
-        // texture's u, green along its v (down the picture), as the game's normal maps store them. Screen y grows
-        // down here, so the crosses go the other way round from the usual y-up form, or bumps light as dents.
-        let dp2perp = cross(n_geo, dp2);
-        let dp1perp = cross(dp1, n_geo);
-        let tu = dp2perp * duv1.x + dp1perp * duv2.x;
-        let tv = dp2perp * duv1.y + dp1perp * duv2.y;
-        let inv = inverseSqrt(max(max(dot(tu, tu), dot(tv, tv)), 1e-20));
-        // two-channel maps (ATI2N) store no blue: the height comes back from red and green
-        let rz = select(relief.z, sqrt(max(1.0 - dot(relief.xy, relief.xy), 0.0)), relief.z < -0.9);
-        n = normalize(tu * inv * relief.x + tv * inv * relief.y + n_geo * max(rz, 0.05));
+    if (pbr_on) {
+        if (pbr_relief) {
+            var n1 = n_geo;
+            if (p.extra.x > 0.5) {
+                n1 = perturb_normal(n_geo, dp1, dp2, duv1, duv2, relief);
+            }
+            var n2 = n_geo;
+            if (p.pbr.z > 0.5 && blend_w > 0.0) {
+                let relief2 = textureSampleGrad(t7, s3, uv2_sample, duv2_x, duv2_y).rgb * 2.0 - vec3<f32>(1.0);
+                n2 = perturb_normal(n_geo, dp1, dp2, duv2_x, duv2_y, relief2);
+            }
+            n = select(n1, normalize(mix(n1, n2, blend_w)), blend_w > 0.0);
+        }
+    } else if (p.extra.x > 0.5) {
+        n = perturb_normal(n_geo, dp1, dp2, duv1, duv2, relief);
     }
     let sky = 0.5 + 0.5 * n.y;
     let flag = lights.ambient_color.a;
@@ -318,6 +535,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
         }
     }
     var light = vec3<f32>(0.38 + 0.14 * sky + 0.62 * max(dot(n, normalize(SUN)), 0.0));
+    var pbr_light = light;
+    var spec_dir = normalize(SUN);
+    var spec_col = vec3<f32>(0.62);
     var out = vec4<f32>(c.rgb * light, c.a);
     if (flag < -0.5 && flag > -1.5) {
         // game light (lit.rs): r = mode (baked 1, fast 2), g = light-level overlay,
@@ -328,17 +548,20 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
         let view_z = dot(vec4<f32>(view.view_from_world[0].z, view.view_from_world[1].z, view.view_from_world[2].z, view.view_from_world[3].z), in.world_position);
         let tag = get_tag(in.instance_index);
         var baked = false;
+        // in the build, but the game keeps no lightmap for it (water)
+        var no_lightmap = false;
         light = vec3<f32>(0.0);
         if (p.flags.w > 0.5) {
             light = vec3<f32>(1.0);
             baked = true;
         } else if (mode > 0.5 && mode < 1.5) {
 #ifdef VERTEX_UVS_B
+            no_lightmap = in.uv_b.x < -1.5;
             if (in.uv_b.x >= 0.0) {
                 let layer = floor(in.uv_b.x);
                 light = textureSampleLevel(lm_tex, lm_smp, vec2<f32>(in.uv_b.x - layer, in.uv_b.y), i32(layer), 0.0).rgb;
                 baked = true;
-                if (p.extra.x > 0.5) {
+                if (p.extra.x > 0.5 || (pbr_on && pbr_relief && p.pbr.z > 0.5 && blend_w > 0.0)) {
                     // the lightmap holds no direction: shade the relief against light from above and in front
                     let ld = normalize(n_geo + vec3<f32>(0.0, 1.2, 0.0));
                     let rf = (0.45 + 0.55 * max(dot(n, ld), 0.0)) / (0.45 + 0.55 * max(dot(n_geo, ld), 0.0));
@@ -352,7 +575,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
             }
         }
         if (!baked) {
-            light = fast_light(wp, n, ns, in.position, view_z);
+            light = fast_light(wp, n, n_geo, ns, in.position, view_z);
         }
         // a map without a single world light: the engine sets mat_fullbright 1 (lit.rs header 30). The flag is
         // the editor's map; the baked view shows the last build, which may still have had its lights
@@ -364,20 +587,31 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
         let hatch = eb < 0.0;
         let expo = select(abs(eb), 1.0, abs(eb) < 0.01);
         var rgb = c.rgb * light * expo;
+        pbr_light = light * expo;
         // models are lit per vertex in float, with no lightmap byte and so no sRGB toe: plain product
         if (mode > 0.5 && mode < 1.5 && baked && p.flags.w < 0.5 && tag == 0u && !full) {
-            rgb = c.rgb * ldr_lightmap(light * expo);
+            pbr_light = ldr_lightmap(light * expo);
+            rgb = c.rgb * pbr_light;
         }
         // the fast light on blocks and ground is what their lightmap will hold after a build: the same byte
         // and toe, or a dark night comes out two to three times darker than the game shows it
         if (!baked && p.xf1a.w < 0.5 && !full) {
-            rgb = c.rgb * ldr_lightmap(light * expo);
+            pbr_light = ldr_lightmap(light * expo);
+            rgb = c.rgb * pbr_light;
+        }
+        let open_s = sky_open(wp + vec3<f32>(n_geo.x, 0.0, n_geo.z) * 64.0, n_geo.y);
+        if (rd(15u) > 0.5 && open_s > 0.5) {
+            spec_dir = rd3(12u);
+            spec_col = rd3(16u) * expo;
+        } else {
+            spec_dir = normalize(n_geo + vec3<f32>(0.0, 1.2, 0.0));
+            spec_col = pbr_light * 0.45;
         }
         if (overlay > 0.5) {
             // light level overlay: the light that falls on the surface, albedo left out
             rgb = heat(dot(light, vec3<f32>(0.2126, 0.7152, 0.0722)));
         }
-        if (mode > 0.5 && mode < 1.5 && !baked && hatch) {
+        if (mode > 0.5 && mode < 1.5 && !baked && !no_lightmap && hatch) {
             // not in the last build: faint diagonal hatching in world space
             let s = fract((wp.x + wp.y + wp.z) / 48.0);
             rgb = mix(rgb, vec3<f32>(0.55, 0.25, 0.65) * max(dot(rgb, vec3<f32>(0.33)), 0.04), select(0.0, 0.35, s < 0.5));
@@ -395,23 +629,76 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
         if (p.flags.w > 0.5) {
             light = vec3<f32>(1.0);
         }
+        pbr_light = light;
+        spec_dir = moon.direction_to_light;
+        spec_col = moon.color.rgb;
         out = vec4<f32>(c.rgb * light, c.a);
     }
     // ambient g is the overlay only under the game light; elsewhere it is a plain ambient colour
     let game_overlay = flag < -0.5 && flag > -1.5 && overlay > 0.5;
+    if (pbr_on && !game_overlay) {
+        // Editor DX12 PBR preview approximation: linear MRAO (R = metalness, G = roughness, B = ambient occlusion).
+        // When material_relief is off (pbr_relief == false), keep companion color and AO while skipping bump/shine.
+        let pbr_metal = mrao.r;
+        let pbr_rough = clamp(mrao.g, 0.04, 1.0);
+        let pbr_ao = mrao.b;
+        if (!pbr_relief) {
+            out = vec4<f32>(out.rgb * pbr_ao, out.a);
+        } else {
+            let diffuse = out.rgb * (1.0 - pbr_metal) * pbr_ao;
+            let eye = normalize(view.world_position - in.world_position.xyz);
+            let ndv = max(dot(n, eye), 0.001);
+            let r = reflect(-eye, n);
+            let f0 = mix(vec3<f32>(0.04), c.rgb, pbr_metal);
+            let fres = f0 + (max(vec3<f32>(1.0 - pbr_rough), f0) - f0) * pow(1.0 - ndv, 5.0);
+            let a = pbr_rough * pbr_rough;
+            let a2 = a * a;
+            let h_raw = spec_dir + eye;
+            let h_len = length(h_raw);
+            let h = select(n, h_raw / max(h_len, 1e-4), h_len > 1e-4);
+            let ndh = max(dot(n, h), 0.0);
+            let ndl = max(dot(n, spec_dir), 0.0);
+            let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+            let ndf = a2 / max(3.14159265 * denom * denom, 1e-4);
+            let k = (pbr_rough + 1.0) * (pbr_rough + 1.0) * 0.125;
+            let gv = ndv / (ndv * (1.0 - k) + k);
+            let gl = ndl / (ndl * (1.0 - k) + k);
+            let f_dir = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - max(dot(h, eye), 0.0), 5.0);
+            let direct_spec = min((ndf * gv * gl * f_dir) / max(4.0 * ndv * ndl, 0.001) * ndl * spec_col, vec3<f32>(4.0));
+            let env_sky = vec3<f32>(0.78, 0.85, 0.96);
+            let env_ground = vec3<f32>(0.24, 0.22, 0.20);
+            let env_mid = vec3<f32>(0.48, 0.50, 0.53);
+            let sharp_env = mix(env_ground, env_sky, clamp(0.5 + 0.5 * r.y, 0.0, 1.0));
+            let env_col = mix(sharp_env, env_mid, a);
+            let light_lum = min(dot(pbr_light, vec3<f32>(0.2126, 0.7152, 0.0722)), 2.5);
+            let spec_ao = mix(pbr_ao * pbr_ao, 1.0, 0.25);
+            let indirect_spec = env_col * fres * light_lum * (1.0 - 0.65 * pbr_rough) * spec_ao;
+            out = vec4<f32>(diffuse + direct_spec * pbr_ao + indirect_spec, out.a);
+        }
+    }
     if (p.xf1b.w > 0.0 && !game_overlay) {
         // $selfillum: where the base alpha is opaque the game shows the picture itself in place of its lit colour
         out = vec4<f32>(mix(out.rgb, c.rgb, clamp(c.a, 0.0, 1.0) * p.xf1b.w), out.a);
     }
-    if (p.extra.w > 0.0 && !game_overlay) {
-        // $envmap: the game adds what the nearest reflection point saw; here the sky above and the ground below,
-        // as bright as the light on the surface, stronger at a grazing look
+    if (!pbr_on && p.extra.w > 0.0 && !game_overlay) {
+        // $envmap / model $phong: the game adds what the nearest reflection point saw; here the sky above and
+        // the ground below, as bright as the light on the surface, stronger at a grazing look
+        var smask = vec3<f32>(1.0);
+        if (p.anim.z > 3.5) {
+            smask = textureSampleGrad(t5, s5, uv1, duv1, duv2).rgb;
+        } else if (p.anim.z > 2.5) {
+            smask = vec3<f32>(1.0 - base_a);
+        } else if (p.anim.z > 1.5) {
+            smask = vec3<f32>(base_a);
+        } else if (p.anim.z > 0.5) {
+            smask = vec3<f32>(relief_a);
+        }
         let eye = normalize(view.world_position - in.world_position.xyz);
         let r = reflect(-eye, n);
         let fres = 0.2 + 0.8 * pow(1.0 - max(dot(n, eye), 0.0), 4.0);
         let around = mix(vec3<f32>(0.30, 0.28, 0.25), vec3<f32>(0.75, 0.82, 0.92), clamp(0.5 + 0.5 * r.y, 0.0, 1.0));
         let level = min(dot(light, vec3<f32>(0.3333)), 2.0);
-        out = vec4<f32>(out.rgb + around * level * p.extra.w * fres, out.a);
+        out = vec4<f32>(out.rgb + around * level * p.extra.w * smask * fres, out.a);
     }
     // the fog binding exists only for views with DistanceFog
 #ifdef DISTANCE_FOG
@@ -444,6 +731,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
     if (p.flags.x < -1.5) {
         // additive: the pipeline blends premultiplied, so a zero alpha keeps what is behind
         out = vec4<f32>(out.rgb, 0.0);
+    } else if (p.flags.x == 0.0) {
+        // opaque materials never let base alpha drive framebuffer opacity (e.g. $basealphaenvmapmask)
+        out = vec4<f32>(out.rgb, 1.0);
     }
     return out;
 }

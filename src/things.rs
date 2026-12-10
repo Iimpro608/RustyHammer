@@ -701,6 +701,281 @@ pub fn prop_flags_after(flags: u32, from: &str, to: &str) -> u32 {
     }
 }
 
+/// Editor-only marker on a `prop_dynamic_override` deliberately placed in «Неподвижная» mode when
+/// the model cannot be a native `prop_static`. Stripped from staged VMF before compilers run.
+pub const STILL_KEY: &str = "rh_still";
+
+/// Regular prop classes that «Как ведёт себя в игре» may switch between.
+/// Specialized prop classes (`prop_door_rotating`, `prop_ragdoll`, `prop_vehicle_*`, `prop_detail`,
+/// `prop_dynamic_ornament`, etc.) stay excluded so mode switching never clobbers their behavior.
+pub fn is_regular_prop_class(class: &str) -> bool {
+    matches!(
+        class.to_ascii_lowercase().as_str(),
+        "prop_static"
+            | "prop_dynamic"
+            | "prop_dynamic_override"
+            | "prop_physics"
+            | "prop_physics_multiplayer"
+            | "prop_physics_override"
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StillConflict {
+    Specialized,
+    Animated,
+    Named,
+    Parented,
+    Connected,
+    Scripted,
+}
+
+impl StillConflict {
+    pub fn reason(self) -> &'static str {
+        match self {
+            StillConflict::Specialized => "Особый тип объекта: режим неподвижной вещи ему не подходит",
+            StillConflict::Animated => "У вещи задана анимация: уберите её, чтобы не потерять настройку",
+            StillConflict::Named => "У вещи задано имя: на неё могут ссылаться события на карте",
+            StillConflict::Parented => "Вещь привязана к родителю и должна двигаться вместе с ним",
+            StillConflict::Connected => "У вещи есть связи с другими объектами на карте",
+            StillConflict::Scripted => "К вещи подключён скрипт: режим неподвижной вещи может ему помешать",
+        }
+    }
+}
+
+fn kv_non_empty(e: &Ent, key: &str) -> bool {
+    e.get(key).is_some_and(|v| !v.trim().is_empty())
+}
+
+fn kv_flag_on(e: &Ent, key: &str) -> bool {
+    e.get(key).is_some_and(|v| {
+        let t = v.trim();
+        !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
+    })
+}
+
+/// Reason why `e` must not be silently turned into a stationary prop, protecting existing
+/// animation, I/O, hierarchy, scripts, and specialized prop classes.
+pub fn still_conflict(e: &Ent) -> Option<StillConflict> {
+    if !is_regular_prop_class(e.class()) {
+        return Some(StillConflict::Specialized);
+    }
+    if kv_non_empty(e, "DefaultAnim")
+        || kv_flag_on(e, "RandomAnimation")
+        || kv_flag_on(e, "HoldAnimation")
+        || kv_flag_on(e, "AnimateEveryFrame")
+    {
+        return Some(StillConflict::Animated);
+    }
+    if kv_non_empty(e, "targetname") {
+        return Some(StillConflict::Named);
+    }
+    if kv_non_empty(e, "parentname") {
+        return Some(StillConflict::Parented);
+    }
+    let conn = e.conn();
+    if !crate::outputs::rows(&conn).is_empty() || conn.lines().map(str::trim).any(|l| l.starts_with('"')) {
+        return Some(StillConflict::Connected);
+    }
+    if kv_non_empty(e, "vscripts") || kv_non_empty(e, "EntityScripts") || kv_non_empty(e, "thinkfunction") {
+        return Some(StillConflict::Scripted);
+    }
+    None
+}
+
+/// True when `e` is a `prop_dynamic_override` deliberately marked as stationary by the editor
+/// and free of conflicting animation, I/O, hierarchy, or script state.
+pub fn is_still_override(e: &Ent) -> bool {
+    e.class().eq_ignore_ascii_case("prop_dynamic_override")
+        && e.get(STILL_KEY).is_some_and(|v| v.trim() == "1")
+        && still_conflict(e).is_none()
+}
+
+/// True when `e` is in «Неподвижная» mode (either native `prop_static` or stationary `prop_dynamic_override`).
+pub fn is_still_prop(e: &Ent) -> bool {
+    e.class().eq_ignore_ascii_case("prop_static") || is_still_override(e)
+}
+
+fn kv_nonzero_int(e: &Ent, key: &str) -> bool {
+    e.get(key)
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .is_some_and(|n| n != 0)
+}
+
+/// True when `e` carries a non-default per-instance bodygroup (`body` or `SetBodyGroup`).
+pub fn has_nondefault_bodygroup(e: &Ent) -> bool {
+    kv_nonzero_int(e, "body") || kv_nonzero_int(e, "SetBodyGroup")
+}
+
+/// True when `e` has a per-instance override absent from `prop_static` / BSP `sprp`
+/// (non-default `body`/`SetBodyGroup`, non-normal `rendermode`/`renderfx`/`renderamt`,
+/// `StartDisabled=1`, dynamic-only `solid` value, or `prop_dynamic*` collision-off spawnflag 256).
+/// Scaled props, `skin`, `rendercolor`, standard `solid` (`0`/`2`/`6`), and material-slot swaps
+/// stay native `prop_static` eligible.
+pub fn needs_still_override_for_instance(e: &Ent) -> bool {
+    if has_nondefault_bodygroup(e) {
+        return true;
+    }
+    if kv_nonzero_int(e, "rendermode") || kv_nonzero_int(e, "renderfx") {
+        return true;
+    }
+    if e.get("renderamt")
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .is_some_and(|n| n != 255)
+    {
+        return true;
+    }
+    if kv_flag_on(e, "StartDisabled") {
+        return true;
+    }
+    if let Some(solid) = e.get("solid").and_then(|v| v.trim().parse::<i64>().ok()) {
+        if !matches!(solid, 0 | 2 | 6) {
+            return true;
+        }
+    }
+    if e.class().to_ascii_lowercase().starts_with("prop_dynamic") && (flags(e) & 256) != 0 {
+        return true;
+    }
+    false
+}
+
+/// Whether the model alone can use native `prop_static` in «Неподвижная» mode.
+pub fn can_native_static(info: &crate::scene::ModelInfo) -> bool {
+    info.ok && info.static_prop && !info.physics_only
+}
+
+/// Whether `e` with `info` can use native `prop_static` in «Неподвижная» mode without losing
+/// model or per-instance state.
+pub fn can_native_static_ent(e: &Ent, info: &crate::scene::ModelInfo) -> bool {
+    can_native_static(info) && !needs_still_override_for_instance(e)
+}
+
+/// Whether «Неподвижная» mode for `e` with `info` uses the stationary `prop_dynamic_override` fallback.
+pub fn uses_still_override_ent(e: &Ent, info: &crate::scene::ModelInfo) -> bool {
+    info.ok && (!can_native_static(info) || needs_still_override_for_instance(e))
+}
+
+/// Active mode index for «Как ведёт себя в игре»: 0 = Неподвижная, 1 = Можно толкать, 2 = Подвижная.
+pub fn model_kind_now(e: &Ent) -> usize {
+    let class = e.class().to_ascii_lowercase();
+    if class == "prop_static" || is_still_override(e) {
+        0
+    } else if class.starts_with("prop_physics") {
+        1
+    } else {
+        2
+    }
+}
+
+/// Keeps `rh_still` coherent after keyvalue or class edits: only valid on an unconflicted
+/// `prop_dynamic_override`.
+pub fn sanitize_still_marker(e: &mut Ent) {
+    if !e.class().eq_ignore_ascii_case("prop_dynamic_override") || still_conflict(e).is_some() {
+        e.remove(STILL_KEY);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PropModePlan {
+    pub class: String,
+    pub kv: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+/// Computes the class and keyvalue patch for switching `e` to mode `target`
+/// (`0` = Неподвижная, `1` = Можно толкать, `2` = Подвижная) without clobbering protected state.
+pub fn model_kind_plan(
+    e: &Ent,
+    info: &crate::scene::ModelInfo,
+    phy: Option<bool>,
+    target: usize,
+) -> Result<PropModePlan, &'static str> {
+    if !is_regular_prop_class(e.class()) {
+        return Err(StillConflict::Specialized.reason());
+    }
+    let from = e.class();
+    let f = flags(e);
+    let mut kv = serde_json::Map::new();
+    let cls: &str = match target {
+        0 => {
+            if !info.ok {
+                return Err("Модель не загрузилась: неподвижный режим недоступен");
+            }
+            if let Some(c) = still_conflict(e) {
+                return Err(c.reason());
+            }
+            if can_native_static_ent(e, info) {
+                if e.get(STILL_KEY).is_some() {
+                    kv.insert(STILL_KEY.into(), serde_json::Value::Null);
+                }
+                "prop_static"
+            } else {
+                kv.insert(STILL_KEY.into(), serde_json::Value::String("1".into()));
+                if e.get("DefaultAnim").is_some() {
+                    kv.insert("DefaultAnim".into(), serde_json::Value::Null);
+                }
+                kv.insert("RandomAnimation".into(), serde_json::Value::String("0".into()));
+                "prop_dynamic_override"
+            }
+        }
+        1 => {
+            if phy == Some(false) {
+                return Err("У модели нет формы для столкновений: в игре её не сдвинуть");
+            }
+            if e.get(STILL_KEY).is_some() {
+                kv.insert(STILL_KEY.into(), serde_json::Value::Null);
+            }
+            "prop_physics"
+        }
+        2 => {
+            if e.get(STILL_KEY).is_some() {
+                kv.insert(STILL_KEY.into(), serde_json::Value::Null);
+            }
+            if info.ok && info.physics_only {
+                "prop_dynamic_override"
+            } else {
+                "prop_dynamic"
+            }
+        }
+        _ => return Err("Неизвестный режим модели"),
+    };
+    let nf = prop_flags_after(f, from, cls);
+    if nf != f {
+        kv.insert("spawnflags".into(), serde_json::Value::String(nf.to_string()));
+    }
+    Ok(PropModePlan { class: cls.to_string(), kv: (!kv.is_empty()).then_some(kv) })
+}
+
+/// [`still_conflict`] for a thing whose name only rope ends use (`rope_name`, see
+/// [`crate::rope::rope_only_name`]): that name is not a reason to refuse «Неподвижная», an end on a thing
+/// that stands still needs no parent.
+pub fn still_conflict_for(e: &Ent, rope_name: bool) -> Option<StillConflict> {
+    if !rope_name {
+        return still_conflict(e);
+    }
+    let mut bare = e.clone();
+    bare.remove("targetname");
+    still_conflict(&bare)
+}
+
+/// [`model_kind_plan`] for a thing whose name only rope ends use: «Неподвижная» drops that name too, and the
+/// ends let go of it as a parent in the same step ([`crate::rope::follow`]); the ropes stay where they hang.
+pub fn model_kind_plan_for(
+    e: &Ent,
+    rope_name: bool,
+    info: &crate::scene::ModelInfo,
+    phy: Option<bool>,
+    target: usize,
+) -> Result<PropModePlan, &'static str> {
+    if !rope_name || target != 0 {
+        return model_kind_plan(e, info, phy, target);
+    }
+    let mut bare = e.clone();
+    bare.remove("targetname");
+    let mut plan = model_kind_plan(&bare, info, phy, 0)?;
+    plan.kv.get_or_insert_with(serde_json::Map::new).insert("targetname".into(), serde_json::Value::Null);
+    Ok(plan)
+}
+
 /// What is wrong with a spawn at `origin` (Source units, the feet), if anything.
 pub fn spawn_trouble(world: &World, origin: [f32; 3]) -> Option<SpawnTrouble> {
     let brushes = world.get_resource::<crate::brushes::Brushes>();
@@ -916,6 +1191,316 @@ mod tests {
         assert_eq!(prop_flags_after(256 | 16, "prop_dynamic", "prop_physics_multiplayer"), 16);
         assert_eq!(prop_flags_after(8 | 256, "prop_physics", "prop_static"), 8 | 256);
         assert_eq!(prop_flags_after(8, "prop_static", "prop_physics"), 8);
+    }
+
+    fn model_info(ok: bool, static_prop: bool, physics_only: bool) -> crate::scene::ModelInfo {
+        crate::scene::ModelInfo {
+            ok,
+            static_prop,
+            physics_only,
+            pose_preview: crate::model::PosePreview::Pending,
+            skins: 2,
+            min: Vec3::ZERO,
+            max: Vec3::ONE,
+            rest_lift: 0.0,
+            tris: 12,
+            lods: 1,
+            card_share: 0.0,
+            error: None,
+            textures: vec![],
+            part_tex: vec![],
+        }
+    }
+
+    fn apply_plan(e: &mut Ent, plan: &PropModePlan) {
+        e.set("classname", plan.class.clone());
+        crate::editor::fix_scale_key(e);
+        if let Some(kv) = &plan.kv {
+            for (k, v) in kv {
+                if v.is_null() {
+                    e.remove(k);
+                } else if let Some(s) = v.as_str() {
+                    e.set(k, s.to_string());
+                } else {
+                    e.set(k, v.to_string());
+                }
+            }
+        }
+        sanitize_still_marker(e);
+    }
+
+    #[test]
+    fn still_mode_uses_native_static_or_stationary_dynamic_override_and_preserves_state() {
+        let static_safe = model_info(true, true, false);
+        let non_static = model_info(true, false, false);
+        let phys_only = model_info(true, true, true);
+        let broken = model_info(false, false, false);
+
+        // Static-safe model with scale, skin, material swap, rendercolor and default fields uses native prop_static
+        let mut e_safe = Ent {
+            kv: vec![
+                ("id".into(), "10".into()),
+                ("classname".into(), "prop_dynamic".into()),
+                ("model".into(), "models/props/rock.mdl".into()),
+                ("origin".into(), "10 20 30".into()),
+                ("angles".into(), "5 90 -10".into()),
+                ("modelscale".into(), "1.5".into()),
+                ("skin".into(), "1".into()),
+                ("body".into(), "0".into()),
+                ("SetBodyGroup".into(), "0".into()),
+                ("rendermode".into(), "0".into()),
+                ("renderfx".into(), "0".into()),
+                ("renderamt".into(), "255".into()),
+                ("rendercolor".into(), "200 180 160".into()),
+                ("StartDisabled".into(), "0".into()),
+                ("solid".into(), "6".into()),
+                ("rh_mat0".into(), "models/props/rock>mypack/moss".into()),
+            ],
+            subs: String::new(),
+        };
+        assert!(can_native_static_ent(&e_safe, &static_safe));
+        assert!(!uses_still_override_ent(&e_safe, &static_safe));
+        let p = model_kind_plan(&e_safe, &static_safe, Some(true), 0).unwrap();
+        assert_eq!(p.class, "prop_static");
+        apply_plan(&mut e_safe, &p);
+        assert_eq!(e_safe.class(), "prop_static");
+        assert_eq!(e_safe.get(STILL_KEY), None);
+        assert_eq!(e_safe.get("uniformscale"), Some("1.5"));
+        assert_eq!(e_safe.get("modelscale"), None);
+        assert_eq!(e_safe.get("rh_mat0"), Some("models/props/rock>mypack/moss"));
+        assert_eq!(model_kind_now(&e_safe), 0);
+
+        // Non-static model switches from prop_physics to stationary prop_dynamic_override,
+        // omitting DefaultAnim when none was authored, preserving transform/skin/body/solid/slot swaps,
+        // and dropping incompatible physics flags (64 | 256)
+        let mut e_anim = Ent {
+            kv: vec![
+                ("id".into(), "11".into()),
+                ("classname".into(), "prop_physics".into()),
+                ("model".into(), "models/props/flag.mdl".into()),
+                ("origin".into(), "100 -50 24".into()),
+                ("angles".into(), "0 135 15".into()),
+                ("modelscale".into(), "1.25".into()),
+                ("skin".into(), "1".into()),
+                ("body".into(), "2".into()),
+                ("solid".into(), "6".into()),
+                ("spawnflags".into(), (16 | 64 | 256).to_string()),
+                ("rh_mat0".into(), "models/props/flag>mypack/cloth".into()),
+            ],
+            subs: String::new(),
+        };
+        let p = model_kind_plan(&e_anim, &non_static, Some(false), 0).unwrap();
+        assert!(!p.kv.as_ref().unwrap().contains_key("DefaultAnim"));
+        apply_plan(&mut e_anim, &p);
+        assert_eq!(e_anim.class(), "prop_dynamic_override");
+        assert_eq!(e_anim.get(STILL_KEY), Some("1"));
+        assert_eq!(e_anim.get("DefaultAnim"), None);
+        assert_eq!(e_anim.get("RandomAnimation"), Some("0"));
+        assert_eq!(e_anim.get("origin"), Some("100 -50 24"));
+        assert_eq!(e_anim.get("angles"), Some("0 135 15"));
+        assert_eq!(e_anim.get("modelscale"), Some("1.25"));
+        assert_eq!(e_anim.get("skin"), Some("1"));
+        assert_eq!(e_anim.get("body"), Some("2"));
+        assert_eq!(e_anim.get("solid"), Some("6"));
+        assert_eq!(e_anim.get("spawnflags"), Some("16"));
+        assert_eq!(e_anim.get("rh_mat0"), Some("models/props/flag>mypack/cloth"));
+        assert!(is_still_override(&e_anim));
+        assert_eq!(model_kind_now(&e_anim), 0);
+
+        // Authored empty or whitespace-only DefaultAnim is explicitly removed via Null on transition
+        for raw in ["", "   \t "] {
+            let mut e_blank = Ent {
+                kv: vec![
+                    ("classname".into(), "prop_dynamic".into()),
+                    ("model".into(), "models/props/flag.mdl".into()),
+                    ("DefaultAnim".into(), raw.into()),
+                ],
+                subs: String::new(),
+            };
+            let p_blank = model_kind_plan(&e_blank, &non_static, Some(false), 0).unwrap();
+            assert_eq!(p_blank.kv.as_ref().and_then(|m| m.get("DefaultAnim")), Some(&serde_json::Value::Null));
+            apply_plan(&mut e_blank, &p_blank);
+            assert_eq!(e_blank.get("DefaultAnim"), None);
+            assert!(is_still_override(&e_blank));
+        }
+
+        // Save/reopen round-trip restores stationary mode cleanly
+        let vmf = format!(
+            "world\n{{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n}}\nentity\n{{\n{}}}\n",
+            e_anim.kv.iter().map(|(k, v)| format!("\t\"{k}\" \"{v}\"\n")).collect::<String>()
+        );
+        let doc = crate::doc::Doc::from_text(std::path::PathBuf::from("still.vmf"), vmf).unwrap();
+        let reopened = crate::doc::Doc::from_text(std::path::PathBuf::from("still.vmf"), doc.render()).unwrap();
+        let got = reopened.get(11).unwrap();
+        assert!(is_still_override(got));
+        assert_eq!(model_kind_now(got), 0);
+
+        // Switching non-static model back to «Подвижная» clears marker
+        let p_dyn = model_kind_plan(&e_anim, &non_static, Some(false), 2).unwrap();
+        apply_plan(&mut e_anim, &p_dyn);
+        assert_eq!(e_anim.class(), "prop_dynamic");
+        assert_eq!(e_anim.get(STILL_KEY), None);
+        assert_eq!(model_kind_now(&e_anim), 2);
+        // Without .phy, pushable mode is refused
+        assert!(model_kind_plan(&e_anim, &non_static, Some(false), 1).is_err());
+
+        // Physics-only model switches between stationary and ordinary dynamic override coherently
+        let mut e_phys = Ent {
+            kv: vec![
+                ("id".into(), "12".into()),
+                ("classname".into(), "prop_physics".into()),
+                ("model".into(), "models/props/barrel.mdl".into()),
+            ],
+            subs: String::new(),
+        };
+        let p_still = model_kind_plan(&e_phys, &phys_only, Some(true), 0).unwrap();
+        apply_plan(&mut e_phys, &p_still);
+        assert_eq!(e_phys.class(), "prop_dynamic_override");
+        assert_eq!(e_phys.get(STILL_KEY), Some("1"));
+        assert_eq!(e_phys.get("DefaultAnim"), None);
+        assert_eq!(model_kind_now(&e_phys), 0);
+
+        let p_mov = model_kind_plan(&e_phys, &phys_only, Some(true), 2).unwrap();
+        apply_plan(&mut e_phys, &p_mov);
+        assert_eq!(e_phys.class(), "prop_dynamic_override");
+        assert_eq!(e_phys.get(STILL_KEY), None);
+        assert!(!is_still_override(&e_phys));
+        assert_eq!(model_kind_now(&e_phys), 2);
+
+        // Broken model refuses stationary mode
+        assert!(model_kind_plan(&e_phys, &broken, Some(true), 0).is_err());
+    }
+
+    #[test]
+    fn still_mode_instance_exceptions_use_dynamic_override_while_static_compatible_fields_stay_native() {
+        let static_safe = model_info(true, true, false);
+        let mk = |class: &str, extra: &[(&str, &str)]| Ent {
+            kv: std::iter::once(("classname", class))
+                .chain(std::iter::once(("model", "models/props/rock.mdl")))
+                .chain(extra.iter().copied())
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+            subs: String::new(),
+        };
+
+        // Positive cases: per-instance overrides absent from prop_static keep prop_dynamic_override
+        for (class, extra) in [
+            ("prop_dynamic", &[("body", "2")][..]),
+            ("prop_dynamic", &[("SetBodyGroup", "1")][..]),
+            ("prop_physics", &[("body", "3")][..]),
+            ("prop_dynamic", &[("rendermode", "1"), ("renderamt", "128")][..]),
+            ("prop_dynamic", &[("rendermode", "10")][..]),
+            ("prop_dynamic", &[("renderfx", "4")][..]),
+            ("prop_dynamic", &[("renderamt", "128")][..]),
+            ("prop_dynamic", &[("StartDisabled", "1")][..]),
+            ("prop_dynamic", &[("solid", "3")][..]),
+            ("prop_dynamic", &[("spawnflags", "256")][..]),
+        ] {
+            let mut e = mk(class, extra);
+            assert!(!can_native_static_ent(&e, &static_safe), "{class} {extra:?}");
+            assert!(uses_still_override_ent(&e, &static_safe), "{class} {extra:?}");
+            let p = model_kind_plan(&e, &static_safe, Some(true), 0).unwrap();
+            assert_eq!(p.class, "prop_dynamic_override", "{class} {extra:?}");
+            apply_plan(&mut e, &p);
+            assert!(is_still_override(&e), "{class} {extra:?}");
+            for (k, v) in extra {
+                assert_eq!(e.get(k), Some(*v), "must preserve {k}");
+            }
+        }
+
+        // Negative cases: compatible defaults, scale, skin, slot swaps, standard solid, and physics +USE flag stay prop_static
+        for (class, extra) in [
+            ("prop_dynamic", &[("modelscale", "1.75"), ("skin", "1"), ("rh_mat0", "a>b")][..]),
+            ("prop_dynamic", &[("body", "0"), ("SetBodyGroup", "0"), ("solid", "0")][..]),
+            ("prop_dynamic", &[("solid", "2"), ("rendercolor", "180 200 220")][..]),
+            ("prop_dynamic", &[("rendermode", "0"), ("renderfx", "0"), ("renderamt", "255"), ("StartDisabled", "0")][..]),
+            ("prop_physics", &[("spawnflags", "256")][..]),
+        ] {
+            let mut e = mk(class, extra);
+            assert!(can_native_static_ent(&e, &static_safe), "{class} {extra:?}");
+            assert!(!uses_still_override_ent(&e, &static_safe), "{class} {extra:?}");
+            let p = model_kind_plan(&e, &static_safe, Some(true), 0).unwrap();
+            assert_eq!(p.class, "prop_static", "{class} {extra:?}");
+            apply_plan(&mut e, &p);
+            assert_eq!(e.class(), "prop_static");
+            assert_eq!(e.get(STILL_KEY), None);
+        }
+    }
+
+    #[test]
+    fn still_mode_protects_animated_named_parented_connected_scripted_and_specialized_props() {
+        let non_static = model_info(true, false, false);
+        let base = |extra: &[(&str, &str)], subs: &str| Ent {
+            kv: std::iter::once(("classname", "prop_dynamic"))
+                .chain(std::iter::once(("model", "models/props/x.mdl")))
+                .chain(extra.iter().copied())
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+            subs: subs.into(),
+        };
+
+        assert_eq!(still_conflict(&base(&[("DefaultAnim", "idle")], "")), Some(StillConflict::Animated));
+        assert_eq!(still_conflict(&base(&[("RandomAnimation", "1")], "")), Some(StillConflict::Animated));
+        assert_eq!(still_conflict(&base(&[("HoldAnimation", "1")], "")), Some(StillConflict::Animated));
+        assert_eq!(still_conflict(&base(&[("AnimateEveryFrame", "1")], "")), Some(StillConflict::Animated));
+        assert_eq!(still_conflict(&base(&[("AnimateEveryFrame", "0")], "")), None);
+        assert_eq!(still_conflict(&base(&[("targetname", "my_prop")], "")), Some(StillConflict::Named));
+        assert_eq!(still_conflict(&base(&[("parentname", "train")], "")), Some(StillConflict::Parented));
+        assert_eq!(
+            still_conflict(&base(&[], "\tconnections\n\t{\n\t\t\"OnBreak\" \"relay,Trigger,,0,-1\"\n\t}\n")),
+            Some(StillConflict::Connected)
+        );
+        assert_eq!(still_conflict(&base(&[("vscripts", "ai.nut")], "")), Some(StillConflict::Scripted));
+        assert_eq!(still_conflict(&base(&[("EntityScripts", "ai.nut")], "")), Some(StillConflict::Scripted));
+        assert_eq!(still_conflict(&base(&[("thinkfunction", "Think")], "")), Some(StillConflict::Scripted));
+
+        for e in [
+            base(&[("DefaultAnim", "walk")], ""),
+            base(&[("AnimateEveryFrame", "1")], ""),
+            base(&[("targetname", "gate")], ""),
+            base(&[("parentname", "lift")], ""),
+            base(&[], "\tconnections\n\t{\n\t\t\"OnUser1\" \"x,Kill,,0,-1\"\n\t}\n"),
+            base(&[("vscripts", "s.nut")], ""),
+        ] {
+            assert!(model_kind_plan(&e, &non_static, Some(true), 0).is_err());
+        }
+
+        for special in ["prop_door_rotating", "prop_ragdoll", "prop_vehicle_jeep", "prop_detail", "prop_dynamic_ornament"] {
+            assert!(!is_regular_prop_class(special), "{special}");
+            let e = Ent { kv: vec![("classname".into(), special.into()), ("model".into(), "models/x.mdl".into())], subs: String::new() };
+            assert_eq!(still_conflict(&e), Some(StillConflict::Specialized));
+            assert!(model_kind_plan(&e, &non_static, Some(true), 0).is_err());
+        }
+
+        // Adding a conflicting key or changing class clears stale rh_still
+        let mut frozen = Ent {
+            kv: vec![
+                ("classname".into(), "prop_dynamic_override".into()),
+                ("model".into(), "models/props/x.mdl".into()),
+                (STILL_KEY.into(), "1".into()),
+                ("RandomAnimation".into(), "0".into()),
+            ],
+            subs: String::new(),
+        };
+        assert!(is_still_override(&frozen));
+        frozen.set("DefaultAnim", "spin");
+        sanitize_still_marker(&mut frozen);
+        assert_eq!(frozen.get(STILL_KEY), None);
+        assert_eq!(frozen.get("DefaultAnim"), Some("spin"));
+
+        let mut frozen2 = Ent {
+            kv: vec![
+                ("classname".into(), "prop_dynamic_override".into()),
+                ("model".into(), "models/props/x.mdl".into()),
+                (STILL_KEY.into(), "1".into()),
+                ("RandomAnimation".into(), "0".into()),
+            ],
+            subs: String::new(),
+        };
+        frozen2.set("AnimateEveryFrame", "1");
+        sanitize_still_marker(&mut frozen2);
+        assert_eq!(frozen2.get(STILL_KEY), None);
+        assert_eq!(frozen2.get("AnimateEveryFrame"), Some("1"));
     }
 
     #[test]

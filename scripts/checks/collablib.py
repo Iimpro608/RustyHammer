@@ -104,6 +104,7 @@ def env(who):
         'WF_EDIT_BASE': base + '/base', 'WF_AUTOSAVE_DIR': base + '/autosave', 'WF_EDIT_DIR': base + '/edit', 'WF_OUT_DIR': base + '/out',
         'WF_OWNER_EDITS': base + '/owner_edits.json', 'WF_SETTINGS': base + '/settings.json', 'WF_PREFS': base + '/prefs.json',
         'LOCALAPPDATA': base + '/lad', 'WF_DATA_DIR': base + '/data', 'WF_MAPS_DIR': W + '/maps', 'WF_BACKUP_DIR': base + '/backups',
+        'WF_CLIPBOARD_TEXT_FILE': W + '/clipboard.txt', 'WF_CLIPBOARD_FILE': W + '/no_picture.png',
         'PYTHONIOENCODING': 'utf-8',
         # a room started from an editor listens on this machine only, on a port of the checks' own
         'WF_COLLAB_BIND': '127.0.0.1', 'WF_COLLAB_PORT': str(SERVE.start + 10),
@@ -153,7 +154,8 @@ class Ed:
         self.who = who
         e = env(who)
         e['WF_SCALE'] = str(scale)
-        json.dump({'ui_scale': scale, 'tour_done': True, 'simple': os.environ.get('RH_LAYOUT', '').lower() != 'full'}, open(e['WF_SETTINGS'], 'w', encoding='utf-8'))
+        # the scale comes from WF_SCALE alone: ui_scale on top of it multiplies (1.25 twice is 156 %)
+        json.dump({'ui_scale': 1.0, 'tour_done': True, 'simple': os.environ.get('RH_LAYOUT', '').lower() != 'full'}, open(e['WF_SETTINGS'], 'w', encoding='utf-8'))
         err = f'{W}/{who}_{int(time.time() * 1000)}.err'
 
         def spawn(port):

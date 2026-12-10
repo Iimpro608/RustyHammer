@@ -1,0 +1,17 @@
+[package]
+name = "qa-prop-variant"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Shared static prop scaling core and optional QA helper to reconstruct SMD/QC for a narrow rigid static prop at a uniform scale"
+
+[lib]
+name = "qa_prop_variant"
+path = "src/lib.rs"
+
+[[bin]]
+name = "qa-prop-variant"
+path = "src/main.rs"
+
+[dependencies]
+source-mdl = "0.6.1"

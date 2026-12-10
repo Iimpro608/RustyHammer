@@ -173,7 +173,7 @@ pub fn trim(text: &str, cutter: &str, fresh: &mut dyn FnMut() -> u64) -> Result<
 
 /// Pieces of one brush joined back where two together make one convex block, then those thinner than
 /// [`THIN`] dropped: the pieces kept, how many were dropped and their volume.
-fn tidy(mut ps: Vec<String>, fresh: &mut dyn FnMut() -> u64) -> (Vec<String>, usize, f64) {
+pub(crate) fn tidy(mut ps: Vec<String>, fresh: &mut dyn FnMut() -> u64) -> (Vec<String>, usize, f64) {
     loop {
         let bx: Vec<Option<(V3, V3)>> = ps.iter().map(|t| bounds(t)).collect();
         let mut joined = None;
@@ -540,7 +540,7 @@ pub fn plan(world: &mut World, r: &BrushReq) -> Result<Plan, String> {
 }
 
 /// The brush's own id kept, and every side id that is a stand-in from the cutting replaced by a real one.
-fn keep_ids(text: &str, fresh: &mut dyn FnMut() -> u64) -> String {
+pub(crate) fn keep_ids(text: &str, fresh: &mut dyn FnMut() -> u64) -> String {
     let mut depth = 0i32;
     let mut out = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {

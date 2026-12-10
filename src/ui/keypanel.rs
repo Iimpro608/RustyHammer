@@ -46,9 +46,9 @@ const CLIP: &[(&str, &str)] = &[("{mouse:left} по грани", "начало �
 const CLIP_LINE: &[(&str, &str)] = &[("{mouse:left}", "конец линии"), ("Ctrl", "без сетки"), ("{mouse:right} или Esc", "начать заново")];
 const CLIP_READY: &[(&str, &str)] = &[("Enter", "разрезать, оставить обе части"), ("{mouse:left} по части", "убрать её"), ("мышь вверх-вниз", "наклонить разрез"), ("Ctrl", "наклон без шага"), ("{mouse:right} или Esc", "начать заново")];
 const BEVEL: &[(&str, &str)] = &[("{mouse:drag} от ребра", "на сколько срезать"), ("Ctrl", "без сетки"), ("{mouse:right}", "отменить"), ("Esc", "хватит")];
-const HOLE: &[(&str, &str)] = &[("{mouse:drag} от середины", "размер отверстия"), ("Ctrl", "без сетки"), ("{mouse:right} или Esc", "сбросить"), ("Esc ещё раз", "хватит")];
-const SHAPE: &[(&str, &str)] = &[("{mouse:drag} от середины", "размер формы"), ("{mouse:left} по углам", "форма «По точкам»"), ("Enter", "замкнуть точки"), ("Backspace", "убрать последнюю точку"), ("{mouse:right} или Esc", "сбросить")];
-const CUTOUT: &[(&str, &str)] = &[("{mouse:drag} по стене", "проём"), ("Ctrl", "без сетки"), ("{mouse:right}", "отменить проём"), ("Esc", "хватит")];
+const HOLE: &[(&str, &str)] = &[("{mouse:drag} от середины", "размер отверстия"), ("{mouse:drag} внутри или за край", "двигать или менять размер"), ("Enter", "вырезать"), ("{mouse:right} или Esc", "убрать отверстие")];
+const SHAPE: &[(&str, &str)] = &[("{mouse:drag} от середины", "размер формы"), ("{mouse:left} по углам", "форма «По точкам»"), ("{mouse:drag} внутри или за край", "поправить набросок"), ("Delete", "убрать точку под мышью"), ("Enter", "замкнуть или вырезать"), ("{mouse:right} или Esc", "убрать набросок")];
+const CUTOUT: &[(&str, &str)] = &[("{mouse:drag} по стене", "проём"), ("{mouse:drag} внутри или за край", "поправить проём"), ("Enter", "вырезать"), ("Ctrl", "без сетки"), ("{mouse:right} или Esc", "убрать проём")];
 const BUILD: &[(&str, &str)] = &[("{mouse:left} … {mouse:left}", "стена от точки до точки"), ("{mouse:rdrag} + W A S D", "оглядеться и лететь, начатое останется"), ("{mouse:right}", "шаг назад, ещё раз — хватит"), ("R", "повернуть"), ("Ctrl", "без привязки"), ("Esc", "хватит")];
 const BUILD_WALL: &[(&str, &str)] = &[("{mouse:drag} по земле", "стена"), ("{mouse:left} … {mouse:left}", "стена от точки до точки"), ("{mouse:rdrag} + W A S D", "оглядеться и лететь, начатое останется"), ("{mouse:right}", "шаг назад, ещё раз — хватит"), ("Alt + мышь вверх-вниз", "высота стены"), ("Ctrl", "без привязки"), ("Esc", "хватит")];
 const BUILD_ROOM: &[(&str, &str)] = &[("{mouse:drag} по земле", "комната"), ("{mouse:rdrag} + W A S D", "оглядеться и лететь, начатое останется"), ("{mouse:right}", "шаг назад, ещё раз — хватит"), ("Alt + мышь вверх-вниз", "высота стен"), ("Esc", "хватит")];
@@ -255,9 +255,9 @@ pub fn json(t: &Table, open: bool) -> serde_json::Value {
 /// Rows shown at most: the panel stays small, the rest is in «Шпаргалка клавиш».
 const MAX_ROWS: usize = 8;
 
-/// Places that need the panel's corner, such as the picture of a lesson step. A claim holds for the frame it was
-/// made in and the next one, since the claimants draw before or after the panel, and lapses by itself once they
-/// are gone.
+/// Places that need the panel's corner: an open tool column taller than the room above the keys, the picture of a
+/// lesson step. A claim holds for the frame it was made in and the next one, since the claimants draw before or
+/// after the panel, and lapses by itself once they are gone.
 const CLAIMS: &str = "wf_keys_claims";
 
 /// Claim (`Some`) or let go (`None`) a place of the view the open keys panel must not cover.
@@ -319,12 +319,8 @@ pub fn paint(ctx: &egui::Context, u: &UiState, s: &mut Settings, view: egui::Rec
     if bottom - 26.0 < view.top() + 4.0 {
         return;
     }
-    // an open tool column that needs the corner to show its whole group
-    // (the flag is left as it was when the column closed: the column itself must still be up)
-    let column = ctx.memory(|m| m.areas().visible_last_frame(&egui::LayerId::new(egui::Order::Middle, egui::Id::new("tool_group_row"))));
-    let give_way = column && ctx.data(|d| d.get_temp::<bool>(egui::Id::new(super::toolgroups::KEYS_GIVE_WAY))).unwrap_or(false);
     let full = egui::Rect::from_min_size(egui::pos2(view.left() + 10.0, bottom - full_h), egui::vec2(w, full_h));
-    let open = s.keys_panel && !crowded && !give_way && !claimed(ctx, full);
+    let open = s.keys_panel && !crowded && !claimed(ctx, full);
     let r = egui::Area::new(id).order(egui::Order::Middle).pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(egui::pos2(view.left() + 10.0, bottom)).constrain_to(view).show(ctx, |ui| {
         theme::over_view_frame().inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
             ui.set_max_width(300.0);

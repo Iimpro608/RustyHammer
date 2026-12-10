@@ -5161,6 +5161,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
+name = "qa-prop-variant"
+version = "0.1.0"
+dependencies = [
+ "source-mdl",
+]
+
+[[package]]
 name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5455,7 +5462,7 @@ dependencies = [
 
 [[package]]
 name = "rh-server"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "argon2",
  "ctrlc",
@@ -5626,7 +5633,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rusty-hammer"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "arboard",
@@ -5637,6 +5644,7 @@ dependencies = [
  "flate2",
  "image",
  "lzma-rs",
+ "qa-prop-variant",
  "rapier3d",
  "raw-window-handle",
  "rayon",

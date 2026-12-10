@@ -54,6 +54,8 @@ const ITEMS: &[Item] = &[
     it("general", "layers_pinned", "Слои всегда на экране", "Переключатели слоёв остаются маленьким окном над картой", "слои окно"),
     it("general", "collab_name", "Онлайн · имя в комнате", "Это имя видят участники комнаты", "онлайн править вместе общая правка имя сеть"),
     it("general", "collab_addr", "Онлайн · адрес комнаты", "Этот адрес подставляется при входе в комнату друга", "онлайн править вместе общая правка адрес сервер сеть"),
+    it("general", "discord", "Показывать статус в Discord", "Друзья в Discord видят, что вы в Rusty Hammer и чем заняты. Discord должен быть открыт на этом компьютере", "discord дискорд статус профиль друзья"),
+    it("general", "discord_map", "Показывать имя карты", "В статусе Discord видно имя открытой карты", "discord дискорд статус карта имя название"),
     it("picture", "preset", "Качество картинки", "Сразу задаёт дальность и тени ламп; ниже можно поправить по отдельности", "пресет низко средне высоко графика"),
     it("picture", "draw_distance", "Дальность прорисовки", "", "далеко видно горизонт"),
     it("picture", "foliage_distance", "Деревья и кусты до", "0 — рисовать все", "растения лес трава"),
@@ -61,6 +63,7 @@ const ITEMS: &[Item] = &[
     it("picture", "vsync", "Без разрывов картинки", "Вертикальная синхронизация: кадров не больше частоты монитора", "vsync разрывы монитор"),
     it("picture", "background_fps", "Когда окно в фоне", "Свёрнутый редактор и редактор за другими окнами меньше грузит видеокарту", "фон свернуть кадры видеокарта"),
     it("picture", "shadow_auto_cut", "Убавлять тени, если тяжело", "В «Как в игре (быстро)» на тяжёлой карте часть ламп теряет тени, пока кадр не станет быстрее", "тени лампы скорость"),
+    it("picture", "material_relief", "Показывать рельеф и блеск материалов", "Неровности и блеск поверхностей видны как в игре. Выключите, если редактор работает медленно", "рельеф блеск неровности отражения материалы скорость"),
     it("picture", "daylight", "Править при ровном свете", "Ночная карта открывается светлой; в саму карту это не пишется", "свет день ночь темно освещение"),
     it("camera", "mouse_sens", "Чувствительность мыши", "", "мышь скорость поворота"),
     it("camera", "invert_y", "Обратный взгляд мышью", "Мышь вверх — взгляд вниз, как в самолёте", "инвертировать вертикаль"),
@@ -80,6 +83,7 @@ const ITEMS: &[Item] = &[
     it("camera", "move_while_placing", "Двигаться, пока ставишь", "Пока тянете или ставите, {mouse:rdrag} с W A S D поворачивает и ведёт взгляд, {mouse:wheel} — ближе или дальше; {mouse:right} без движения — отмена", "камера полёт перетаскивание ближе"),
     it("work", "block_turn", "Шаг поворота блоков", "Ctrl при повороте — без шага", "угол градусы стены"),
     it("work", "big_stay_closed", "Большой каталог возвращается", "Вещь из большого каталога поставлена — каталог открывается снова", "каталог большой вернуть закрыть"),
+    it("work", "cut_for_models", "Прорезать стену под дверь и окно", "Дверь, окно или другая модель, вдвинутая в стену, получает проём под себя. Shift при установке — в этот раз без проёма", "проём дверь окно модель стена прорезать вырез"),
     it("work", "place_vary", "Разброс при расстановке", "Каждая новая вещь — с небольшим случайным поворотом и размером", "случайно поставить"),
     it("work", "vary_yaw", "Поворот до", "", "разброс случайно угол"),
     it("work", "vary_scale", "Размер ±", "", "разброс случайно размер"),
@@ -99,6 +103,35 @@ const LIST_W: f32 = 200.0;
 const PAGE_W: f32 = 520.0;
 /// The name column of the settings rows: their names are longer than the tool panels'.
 const NAME_W: f32 = 180.0;
+
+/// A setting row as the command search lists it.
+pub struct Row {
+    pub sec: &'static str,
+    pub sec_name: &'static str,
+    pub field: &'static str,
+    pub label: &'static str,
+    pub note: &'static str,
+    pub words: &'static str,
+}
+
+/// The sections: code and name.
+pub fn sections() -> impl Iterator<Item = (&'static str, &'static str)> {
+    SECS.iter().map(|s| (s.0, s.1))
+}
+
+/// Every row of the window, in its order.
+pub fn rows() -> impl Iterator<Item = Row> {
+    ITEMS.iter().map(|i| Row { sec: i.sec, sec_name: SECS.iter().find(|s| s.0 == i.sec).map_or("", |s| s.1), field: i.field, label: i.label, note: i.note, words: i.words })
+}
+
+/// The window opens next on this section, without the search left from before.
+pub fn open_at(ctx: &egui::Context, sec: &str) {
+    let i = SECS.iter().position(|s| s.0 == sec).unwrap_or(0);
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::new("settings_sec"), i);
+        d.insert_temp(egui::Id::new("settings_find"), String::new());
+    });
+}
 
 fn find_words(find: &str) -> Vec<String> {
     find.split_whitespace().map(str::to_lowercase).collect()
@@ -206,6 +239,9 @@ fn control(ui: &mut egui::Ui, field: &str, s: &mut Settings, zoom: &mut f32, bin
         "shadow_auto_cut" => {
             prop::switch(ui, "settings:shadow_keep", &mut s.shadow_auto_cut, "");
         }
+        "material_relief" => {
+            prop::switch(ui, &mark, &mut s.material_relief, "");
+        }
         "daylight" => {
             prop::switch(ui, &mark, &mut s.daylight, "");
         }
@@ -280,6 +316,9 @@ fn control(ui: &mut egui::Ui, field: &str, s: &mut Settings, zoom: &mut f32, bin
         "place_vary" => {
             prop::switch(ui, &mark, &mut s.place_vary, "");
         }
+        "cut_for_models" => {
+            prop::switch(ui, &mark, &mut s.cut_for_models, "");
+        }
         "vary_yaw" => {
             let r = ui.add(egui::Slider::new(&mut s.vary_yaw, 0.0..=180.0).suffix("°").max_decimals(0));
             theme::mark(ui.ctx(), mark, r.rect);
@@ -335,6 +374,12 @@ fn control(ui: &mut egui::Ui, field: &str, s: &mut Settings, zoom: &mut f32, bin
             let shown = if s.library_dir.trim().is_empty() { "Документы\\RustyHammer\\packs".to_string() } else { s.library_dir.clone() };
             let r = ui.add(egui::Label::new(shown).truncate());
             theme::mark(ui.ctx(), mark, r.rect);
+        }
+        "discord" => {
+            prop::switch(ui, &mark, &mut s.discord, "");
+        }
+        "discord_map" => {
+            ui.add_enabled_ui(s.discord, |ui| prop::switch(ui, &mark, &mut s.discord_map, ""));
         }
         "collab_name" | "collab_addr" => {
             let v = if field == "collab_name" { &mut s.collab_name } else { &mut s.collab_addr };

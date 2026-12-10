@@ -1,6 +1,6 @@
 //! «С чего начать»: five big tiles over a map that has nothing but what «Новая карта» put in it. Each opens
-//! the tool for that first step; they step aside while a tool is at work or any window or modal card is open, and are
-//! gone once the map has anything of its own.
+//! the tool for that first step; they step aside while a tool is at work or a modal card is open, move beside a
+//! window that reaches down to them, and are gone once the map has anything of its own.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -47,15 +47,52 @@ fn is_empty(doc: &Doc) -> bool {
     true
 }
 
-/// A window or a modal card is on screen, wherever it stands. egui keeps a fold state under `<id>/collapsing`
-/// for every window it has drawn and for nothing else, which tells windows from the floating bars and chips;
-/// a modal is a plain area and has none, so it is asked for by itself (as of the last frame).
-fn window_shown(ctx: &egui::Context) -> bool {
-    if ctx.memory(|m| m.top_modal_layer()).is_some() {
-        return true;
-    }
+/// The windows on screen that reach into `band`, as of the last frame. egui keeps a fold state under
+/// `<id>/collapsing` for every window it has drawn and for nothing else, which tells windows from the floating
+/// bars and chips.
+fn windows_in(ctx: &egui::Context, band: egui::Rect) -> Vec<(egui::Id, egui::Rect)> {
     let shown = ctx.memory(|m| m.areas().visible_layer_ids());
-    shown.into_iter().any(|l| matches!(l.order, egui::Order::Middle | egui::Order::Foreground) && egui::collapsing_header::CollapsingState::load(ctx, l.id.with("collapsing")).is_some())
+    shown
+        .into_iter()
+        .filter(|l| matches!(l.order, egui::Order::Middle | egui::Order::Foreground) && egui::collapsing_header::CollapsingState::load(ctx, l.id.with("collapsing")).is_some())
+        .filter_map(|l| ctx.memory(|m| m.area_rect(l.id)).map(|r| (l.id, r)))
+        .filter(|(_, r)| r.intersects(band))
+        .collect()
+}
+
+/// Reference windows kept open between sessions: when the view has no room beside them, the tiles go over them.
+const DOCKED: [&str; 1] = ["legend"];
+
+/// Where the tiles go at the bottom of the view, and whether they go over a docked window. Windows that reach down
+/// there (such as «Значки на карте», as tall as the view on a small window) push them to the wider side; when
+/// that leaves too little for two tiles, the docked ones are let be and the tiles lie over them. None when
+/// another window takes the room.
+fn room(ctx: &egui::Context, view: egui::Rect) -> Option<(egui::Rect, bool)> {
+    let band = egui::Rect::from_min_max(egui::pos2(view.left(), view.bottom() - 280.0), view.max);
+    let all = windows_in(ctx, band);
+    if let Some(r) = beside(view, band, all.iter().map(|w| w.1)) {
+        return Some((r, false));
+    }
+    let docked = |id: egui::Id| DOCKED.iter().any(|d| egui::Id::new(*d) == id);
+    beside(view, band, all.iter().filter(|w| !docked(w.0)).map(|w| w.1)).map(|r| (r, true))
+}
+
+/// The wider free side of `band` left by these windows, at least two tiles wide.
+fn beside(view: egui::Rect, band: egui::Rect, wins: impl Iterator<Item = egui::Rect>) -> Option<egui::Rect> {
+    let (mut lo, mut hi) = (band.left(), band.right());
+    for w in wins {
+        if w.right() <= lo || w.left() >= hi {
+            continue;
+        }
+        // what is left of the window and what is right of it, 8 points clear
+        let (l, r) = ((w.left() - 8.0 - lo).max(0.0), (hi - w.right() - 8.0).max(0.0));
+        if l >= r {
+            hi = lo + l;
+        } else {
+            lo = hi - r;
+        }
+    }
+    (hi - lo >= 280.0).then(|| egui::Rect::from_min_max(egui::pos2(lo, view.top()), egui::pos2(hi, view.bottom())))
 }
 
 struct TileDef {
@@ -114,9 +151,11 @@ pub fn system(
     }
     let Some(view) = u.extra.marks.get("view").copied() else { return Ok(()) };
     let ctx = contexts.ctx_mut()?.clone();
-    if window_shown(&ctx) {
+    // a modal card is asked for by itself: it is a plain area, not a window (as of the last frame)
+    if ctx.memory(|m| m.top_modal_layer()).is_some() {
         return Ok(());
     }
+    let Some((view, over)) = room(&ctx, view) else { return Ok(()) };
     let gap = 10.0;
     // a narrow view (a large interface on a small screen) takes the tiles in two or three rows
     let fit = |n: f32| (view.width() - 72.0 - gap * (n - 1.0)) / n;
@@ -124,6 +163,10 @@ pub fn system(
     let tw = fit(cols as f32).clamp(96.0, 156.0);
     // the tallest title decides the tiles' height; on narrow tiles the second line stays out
     let with_sub = tw >= 130.0;
+    // a short view (a large interface under the tab strip) gets lower tiles: the keys panel and the light switch
+    // stand above them in the same corner
+    let short = view.height() < 500.0;
+    let (icon_y, icon_s, title_y) = if short { (22.0, 24.0, 40.0) } else { (30.0, 30.0, 54.0) };
     let text_h = |ui: &egui::Ui, t: &TileDef| centred(ui, t.title, 15.0, TEXT, tw - 12.0).size().y + if with_sub { centred(ui, t.sub, 12.0, TEXT_DIM, tw - 12.0).size().y + 2.0 } else { 0.0 };
     let mut pick: Option<&'static str> = None;
     let mut close = false;
@@ -146,7 +189,7 @@ pub fn system(
             egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(12).inner_margin(14).show(ui, |ui| {
                 let row_w = tw * cols as f32 + gap * (cols - 1) as f32;
                 ui.set_max_width(row_w);
-                let th = 62.0 + TILES.iter().map(|t| text_h(ui, t)).fold(0f32, f32::max);
+                let th = title_y + 8.0 + TILES.iter().map(|t| text_h(ui, t)).fold(0f32, f32::max);
                 let buttons = |ui: &mut egui::Ui, close: &mut bool, learn: &mut bool| {
                     let r = ui.add(egui::Button::new(egui::RichText::new("Убрать").size(13.0)).frame(false)).on_hover_text("Подсказки вернутся, когда карта откроется снова пустой");
                     theme::mark(ui.ctx(), "starter:close", r.rect);
@@ -186,9 +229,9 @@ pub fn system(
                             egui::Stroke::new(1.0, if hov { ACCENT } else { theme::LINE }),
                             egui::StrokeKind::Inside,
                         );
-                        icons::paint(p, egui::Rect::from_center_size(egui::pos2(rect.center().x, rect.top() + 30.0), egui::vec2(30.0, 30.0)), t.icon, if hov { ACCENT } else { TEXT }, &u.icons);
+                        icons::paint(p, egui::Rect::from_center_size(egui::pos2(rect.center().x, rect.top() + icon_y), egui::vec2(icon_s, icon_s)), t.icon, if hov { ACCENT } else { TEXT }, &u.icons);
                         let title = centred(ui, t.title, 15.0, TEXT, tw - 12.0);
-                        let ty = rect.top() + 54.0;
+                        let ty = rect.top() + title_y;
                         let below = ty + title.size().y + 2.0;
                         p.galley(egui::pos2(rect.center().x, ty), title, TEXT);
                         if with_sub {
@@ -202,6 +245,10 @@ pub fn system(
             });
         });
     theme::mark(&ctx, "starter:panel", shown.response.rect);
+    // over a docked window: above it, in the same layer the panels beside the tiles look for them in
+    if over {
+        ctx.move_to_top(shown.response.layer_id);
+    }
     // not from the first frame an area shows: egui lays it out once unseen, at no width
     if seen_before {
         ctx.data_mut(|d| d.insert_temp(tall, (cols, shown.response.rect.height())));

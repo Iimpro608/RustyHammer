@@ -482,6 +482,12 @@ impl Vfs {
         self.project.read().unwrap().files.contains_key(&key) || self.lib_file(&key).is_some() || self.map.contains_key(&key)
     }
 
+    /// Like [`Vfs::exists`], skipping the project's own folder (reads library packs and game content only).
+    pub fn exists_without_project(&self, rel: &str) -> bool {
+        let key = normalize(rel);
+        self.lib_file(&key).is_some() || self.map.contains_key(&key)
+    }
+
     pub fn read(&self, rel: &str) -> Option<Vec<u8>> {
         let key = normalize(rel);
         if let Some(p) = self.project.read().unwrap().files.get(&key) {
@@ -489,14 +495,23 @@ impl Vfs {
                 return Some(b);
             }
         }
-        if let Some(p) = self.lib_file(&key) {
+        self.read_non_project(&key)
+    }
+
+    /// Like [`Vfs::read`], skipping the project's own folder (reads library packs and game content only).
+    pub fn read_without_project(&self, rel: &str) -> Option<Vec<u8>> {
+        self.read_non_project(&normalize(rel))
+    }
+
+    fn read_non_project(&self, key: &str) -> Option<Vec<u8>> {
+        if let Some(p) = self.lib_file(key) {
             if let Ok(b) = std::fs::read(p) {
                 return Some(b);
             }
         }
-        match self.map.get(&key)? {
+        match self.map.get(key)? {
             Src::Loose(p) => std::fs::read(p).ok(),
-            Src::Vpk(i) => self.vpks[*i as usize].read(&key).ok(),
+            Src::Vpk(i) => self.vpks[*i as usize].read(key).ok(),
             Src::Gma(i, at, len) => {
                 use std::io::{Read, Seek, SeekFrom};
                 let mut f = std::fs::File::open(&self.gma_paths[*i as usize]).ok()?;

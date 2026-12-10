@@ -22,10 +22,10 @@ use crate::icons::{self, Icon};
 
 /// Gold-edged tag on a tile of the project's own resource.
 pub fn own_badge(p: &egui::Painter, r: Rect) {
-    let g = p.layout_no_wrap("свой".into(), egui::FontId::proportional(10.5), Color32::BLACK);
-    let rr = Rect::from_min_size(r.left_top() + vec2(3.0, 3.0), g.size() + vec2(8.0, 2.0));
-    p.rect_filled(rr, 3.0, ACCENT);
-    p.galley(rr.min + vec2(4.0, 1.0), g, Color32::BLACK);
+    let g = p.layout_no_wrap("свой".into(), egui::FontId::proportional(9.0), Color32::BLACK);
+    let rr = Rect::from_min_size(r.left_top() + vec2(4.0, 4.0), g.size() + vec2(6.0, 0.0));
+    p.rect_filled(rr, 2.0, ACCENT);
+    p.galley(rr.min + vec2(3.0, 0.0), g, Color32::BLACK);
 }
 
 // ------------------------------------------------------------------------------------------ pictures
@@ -563,28 +563,32 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
                 tone_choice(ui, &mut edit.tone, card.note.as_deref());
                 return;
             }
-            // what a made texture is for stays as it was: another use is another texture
-            if card.editing.is_none() {
-                ui.label("Для чего");
-                ui.horizontal_wrapped(|ui| {
-                    for (u, code, label, tip) in [
-                        (Use::Wall, "wall", "Стены и пол", "Для построек, полов, крыш: нажмите {mouse:left} по грани и выберите текстуру"),
-                        (Use::Sticker, "sticker", "Наклейка или окно", "Картинка поверх стены, стену резать не нужно: окно, вывеска, пятно. Ставится инструментом «Наклейка»"),
-                        (Use::Ground, "ground", "Земля (смешивание)", "Две текстуры, которые плавно переходят друг в друга — для «Красить» на земле"),
-                        (Use::Sky, "sky", "Небо", "Небо вокруг всей карты: снимок «360°» вдвое шире своей высоты или шесть картинок сторон, перетащенных разом"),
-                    ] {
-                        let on = edit.usage == u;
-                        let b = ui.add(egui::Button::new(egui::RichText::new(label).size(15.0).color(if on { Color32::BLACK } else { theme::TEXT })).fill(if on { ACCENT } else { theme::SURFACE }).min_size(vec2(140.0, 36.0)));
-                        theme::mark(ui.ctx(), format!("card:use:{code}"), b.rect);
-                        if b.on_hover_text(crate::cmds::fill(tip)).clicked() {
-                            edit.usage = u;
-                            if u == Use::Ground && edit.surface == "rock" {
-                                edit.surface = "dirt".into();
-                            }
+            ui.label("Для чего");
+            ui.horizontal_wrapped(|ui| {
+                for (u, code, label, tip) in [
+                    (Use::Wall, "wall", "Стены и пол", "Для построек, полов, крыш: нажмите {mouse:left} по грани и выберите текстуру"),
+                    (Use::Sticker, "sticker", "Наклейка или окно", "Картинка поверх стены, стену резать не нужно: окно, вывеска, пятно. Ставится инструментом «Наклейка»"),
+                    (Use::Ground, "ground", "Земля", "Текстура для земли: красьте ею кистью «Краска»"),
+                    (Use::Sky, "sky", "Небо", "Небо вокруг всей карты: снимок «360°» вдвое шире своей высоты или шесть картинок сторон, перетащенных разом"),
+                ] {
+                    let on = edit.usage == u;
+                    // a made wall and ground swap in place; a sticker or a sky is another texture
+                    let free = card.editing.is_none() || content::use_switchable(card.usage, u);
+                    let b = ui.add_enabled(free, egui::Button::new(egui::RichText::new(label).size(15.0).color(if on { Color32::BLACK } else { theme::TEXT })).fill(if on { ACCENT } else { theme::SURFACE }).min_size(vec2(140.0, 36.0)));
+                    theme::mark(ui.ctx(), format!("card:use:{code}"), b.rect);
+                    let b = if free {
+                        b.on_hover_text(crate::cmds::fill(tip))
+                    } else {
+                        b.on_disabled_hover_text(format!("Это будет уже другая текстура: перетащите эту же картинку в окно ещё раз и выберите «{label}»"))
+                    };
+                    if b.clicked() {
+                        edit.usage = u;
+                        if u == Use::Ground && edit.surface == "rock" {
+                            edit.surface = "dirt".into();
                         }
                     }
-                });
-            }
+                }
+            });
             if edit.usage == Use::Wall {
                 ui.add_space(6.0);
                 ui.label("Как ляжет на грань");
@@ -635,29 +639,67 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
                     anim_choice(ui, &mut edit);
                 }
             }
-            if edit.usage == Use::Wall {
+            if edit.usage == Use::Ground && edit.second.is_some() {
+                ui.add_space(6.0);
+                let r = ui.add(egui::Label::new(theme::faint("У земли, смешанной со второй картинкой, нет карт поверхности, объёма и блеска. Чтобы они были, нажмите «Не смешивать» ниже.")).wrap());
+                theme::mark(ui.ctx(), "card:set:blend_note", r.rect);
+            }
+            if content::takes_set(edit.usage, &edit.second) {
+                set_choice(ui, card.id, &mut edit.set, card.set_size_note, card.set_locked);
                 ui.add_space(4.0);
-                let r = ui.checkbox(&mut edit.relief, "Объёмная поверхность").on_hover_text("Светлые места картинки выступают, тёмные — швы, щели, трещины — уходят вглубь. Особенно видно сбоку и при свете фонарика");
-                theme::mark(ui.ctx(), "card:relief", r.rect);
-                if edit.relief {
-                    ui.horizontal(|ui| {
-                        ui.add_space(24.0);
-                        ui.label(theme::faint("мелко"));
-                        let s = ui.add(egui::Slider::new(&mut edit.depth, crate::content::vtf::RELIEF_RANGE).show_value(false));
-                        theme::mark(ui.ctx(), "card:depth", s.rect);
-                        ui.label(theme::faint("глубоко"));
-                    });
+                if card.set_locked {
+                    let note = "Карты поверхности нельзя изменить: их исходных картинок нет на этом компьютере";
+                    let mut off = false;
+                    let r = ui.add_enabled(false, egui::Checkbox::new(&mut off, "Объёмная поверхность")).on_disabled_hover_text(note);
+                    theme::mark(ui.ctx(), "card:relief", r.rect);
+                    let mut shiny = edit.shiny;
+                    let r = ui.add_enabled(false, egui::Checkbox::new(&mut shiny, "Блестит")).on_disabled_hover_text(note);
+                    theme::mark(ui.ctx(), "card:shiny", r.rect);
+                } else {
+                    if set_locks_relief(edit.set.as_ref()) {
+                        let note = if edit.set.as_ref().is_some_and(|s| s.normal.is_some()) {
+                            "Используется карта неровностей из набора"
+                        } else {
+                            "Используется карта высоты из набора"
+                        };
+                        let mut off = false;
+                        let r = ui.add_enabled(false, egui::Checkbox::new(&mut off, "Объёмная поверхность")).on_disabled_hover_text(note);
+                        theme::mark(ui.ctx(), "card:relief", r.rect);
+                        ui.label(theme::faint(note));
+                    } else {
+                        let r = ui.checkbox(&mut edit.relief, "Объёмная поверхность").on_hover_text("Светлые места картинки выступают, тёмные — швы, щели, трещины — уходят вглубь. Особенно видно сбоку и при свете фонарика");
+                        theme::mark(ui.ctx(), "card:relief", r.rect);
+                        if edit.relief {
+                            ui.horizontal(|ui| {
+                                ui.add_space(24.0);
+                                ui.label(theme::faint("мелко"));
+                                let s = ui.add(egui::Slider::new(&mut edit.depth, crate::content::vtf::RELIEF_RANGE).show_value(false));
+                                theme::mark(ui.ctx(), "card:depth", s.rect);
+                                ui.label(theme::faint("глубоко"));
+                            });
+                        }
+                    }
+                    if set_locks_shine(edit.set.as_ref()) {
+                        let note = "Блеск берётся из карт поверхности";
+                        let mut on = true;
+                        let r = ui.add_enabled(false, egui::Checkbox::new(&mut on, "Блестит")).on_disabled_hover_text(note);
+                        theme::mark(ui.ctx(), "card:shiny", r.rect);
+                        ui.label(theme::faint(note));
+                    } else {
+                        let r = ui.checkbox(&mut edit.shiny, "Блестит").on_hover_text("Отражает то, что вокруг: плитка, мрамор, мокрый камень, металл. Отражение берётся из ближайшей точки отражений");
+                        theme::mark(ui.ctx(), "card:shiny", r.rect);
+                    }
                 }
-                let r = ui.checkbox(&mut edit.shiny, "Блестит").on_hover_text("Отражает то, что вокруг: плитка, мрамор, мокрый камень, металл. Отражение берётся из ближайшей точки отражений");
-                theme::mark(ui.ctx(), "card:shiny", r.rect);
             }
             if matches!(edit.usage, Use::Wall | Use::Ground) {
                 let r = ui.checkbox(&mut edit.grain, "Зернистость вблизи").on_hover_text("Вплотную картинка не расплывается в гладкое пятно: поверх неё видна мелкая зернистость, как у настоящего камня или земли");
                 theme::mark(ui.ctx(), "card:grain", r.rect);
             }
             if edit.usage == Use::Ground {
-                ui.add_space(8.0);
-                ui.label("С чем смешивать");
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(theme::faint("Этой текстурой можно красить землю кистью «Краска». Вторая картинка не обязательна: редактор сам смешает её с той, что уже на земле.")).wrap());
+                ui.add_space(6.0);
+                ui.label("Сразу смешать с… (не обязательно)");
                 ui.horizontal(|ui| {
                     let t = match &edit.second {
                         Some(Second::Image(p)) => {
@@ -676,10 +718,17 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
                                 ui.label(format!("с карты: {}", crate::paint::name_of(tx)));
                             }
                             None => {
-                                ui.label(egui::RichText::new("Перетащите сюда вторую картинку").color(ACCENT));
+                                ui.label(theme::faint("Можно перетащить сюда вторую картинку"));
                             }
                         }
-                        let swatches: Vec<(String, String)> = palette.as_deref().map(|p| p.swatches.iter().map(|s| (s.tex.clone(), s.name.clone())).collect()).unwrap_or_default();
+                        if edit.second.is_some() {
+                            let b = ui.small_button("Не смешивать");
+                            theme::mark(ui.ctx(), "card:second_clear", b.rect);
+                            if b.clicked() {
+                                edit.second = None;
+                            }
+                        }
+                        let swatches: Vec<(String, String)> = palette.as_deref().map(|p| p.paired().map(|s| (s.tex.clone(), s.name.clone())).collect()).unwrap_or_default();
                         if !swatches.is_empty() {
                             let cur = match &edit.second {
                                 Some(Second::Texture(t)) => swatches.iter().find(|s| &s.0 == t).map(|s| s.1.clone()).unwrap_or_default(),
@@ -742,8 +791,56 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
             ui.colored_label(theme::ERROR, e);
         }
         ui.add_space(10.0);
+        let ask_id = egui::Id::new(("card_archive_ask", card.id));
+        let own = card.editing.as_deref().map(|m| (m, content::mine_state(m))).filter(|(_, (authored, _))| *authored);
+        let asking = own.is_some_and(|(_, (_, archived))| !archived) && ui.ctx().data(|d| d.get_temp::<bool>(ask_id).unwrap_or(false));
+        if let (true, Some((m, _))) = (asking, own) {
+            ui.label(egui::RichText::new(format!("Убрать «{}» из каталога?", edit.title.trim())).strong());
+            ui.add(egui::Label::new(theme::dim("Она пропадёт из каталога текстур на всех картах. Там, где она уже лежит, ничего не изменится. Файлы не удаляются: вернуть можно в окне текстур через «Показать убранные».")).wrap());
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let b = ui.add(egui::Button::new(egui::RichText::new("Убрать из каталога").size(15.0)).min_size(vec2(140.0, 36.0)));
+                theme::mark(ui.ctx(), "card:archive:yes", b.rect);
+                if b.clicked() {
+                    push(&mut actions, json!({"cmd": "assets", "op": "archive_mine", "material": m, "archived": true}));
+                    cancel = true;
+                }
+                let b = ui.add(egui::Button::new(egui::RichText::new("Не убирать").size(15.0)).min_size(vec2(100.0, 36.0)));
+                theme::mark(ui.ctx(), "card:archive:no", b.rect);
+                if b.clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    ui.ctx().data_mut(|d| d.remove::<bool>(ask_id));
+                }
+            });
+            return;
+        }
+        let delete_id = egui::Id::new(("card_delete_ask", card.id));
+        let together = crate::collab::client::shared();
+        let deleting = !together && own.is_some() && ui.ctx().data(|d| d.get_temp::<bool>(delete_id).unwrap_or(false));
+        if let (true, Some((m, _))) = (deleting, own) {
+            ui.label(egui::RichText::new(format!("Удалить «{}» совсем?", edit.title.trim())).strong());
+            ui.add(egui::Label::new(theme::dim(content::DELETE_MINE_WARNING)).wrap());
+            if let Some(n) = content::things_with(m).filter(|n| *n > 0) {
+                let w = ui.label(egui::RichText::new(format!("Она лежит на открытой карте — мест: {}. Они сразу станут шахматкой.", n)).color(theme::WARN));
+                theme::mark(ui.ctx(), "card:delete:used", w.rect);
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let b = ui.add(egui::Button::new(egui::RichText::new("Удалить совсем").size(15.0).color(theme::ERROR)).min_size(vec2(140.0, 36.0)));
+                theme::mark(ui.ctx(), "card:delete:yes", b.rect);
+                if b.clicked() {
+                    push(&mut actions, json!({"cmd": "assets", "op": "delete_mine", "material": m}));
+                    ui.ctx().data_mut(|d| d.remove::<bool>(delete_id));
+                }
+                let b = ui.add(egui::Button::new(egui::RichText::new("Не удалять").size(15.0)).min_size(vec2(100.0, 36.0)));
+                theme::mark(ui.ctx(), "card:delete:no", b.rect);
+                if b.clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    ui.ctx().data_mut(|d| d.remove::<bool>(delete_id));
+                }
+            });
+            return;
+        }
         ui.horizontal(|ui| {
-            let ready = !edit.title.trim().is_empty() && (edit.usage != Use::Ground || edit.second.is_some());
+            let ready = !edit.title.trim().is_empty();
             let b = ui.add_enabled(ready, egui::Button::new(egui::RichText::new(if card.editing.is_some() { "Сохранить" } else { "Создать" }).size(16.0)).min_size(vec2(140.0, 36.0)));
             theme::mark(ui.ctx(), "card:create", b.rect);
             create = b.clicked();
@@ -753,13 +850,39 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
             if waiting > 1 {
                 ui.label(theme::faint(format!("ещё ждут: {}", waiting - 1)));
             }
+            if let Some((m, (_, archived))) = own {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let b = ui
+                        .add_enabled(!together, egui::Button::new(egui::RichText::new("Удалить совсем…").color(theme::ERROR)))
+                        .on_hover_text("Файлы текстуры удалятся с компьютера. Там, где она лежит, станет фиолетово-чёрная шахматка")
+                        .on_disabled_hover_text("Во время совместной работы текстуру не удалить: она уже у товарищей");
+                    theme::mark(ui.ctx(), "card:delete", b.rect);
+                    if b.clicked() {
+                        ui.ctx().data_mut(|d| d.insert_temp(delete_id, true));
+                    }
+                    if archived {
+                        let b = ui.add(egui::Button::new("Вернуть в каталог")).on_hover_text("Текстура убрана из каталога текстур: снова показать её там");
+                        theme::mark(ui.ctx(), "card:restore", b.rect);
+                        if b.clicked() {
+                            push(&mut actions, json!({"cmd": "assets", "op": "archive_mine", "material": m, "archived": false}));
+                        }
+                    } else {
+                        let b = ui.add(egui::Button::new("Убрать из каталога…")).on_hover_text("Текстура пропадёт из каталога текстур на всех картах. Там, где она уже лежит, останется как есть. Файлы не удаляются");
+                        theme::mark(ui.ctx(), "card:archive", b.rect);
+                        if b.clicked() {
+                            ui.ctx().data_mut(|d| d.insert_temp(ask_id, true));
+                        }
+                    }
+                });
+            }
         });
     });
     drop(tab);
     {
         let mut s = content::shared();
         if let Some(c) = s.cards.iter_mut().find(|c| c.id == card.id) {
-            let looks = (c.relief, c.depth, c.shiny, c.grain, c.motion, c.tone, c.anim.fps) != (edit.relief, edit.depth, edit.shiny, edit.grain, edit.motion, edit.tone, edit.anim.fps);
+            let set_changed = c.set != edit.set;
+            let looks = (c.relief, c.depth, c.shiny, c.grain, c.motion, c.tone, c.anim.fps) != (edit.relief, edit.depth, edit.shiny, edit.grain, edit.motion, edit.tone, edit.anim.fps) || set_changed;
             if looks || c.title != edit.title || c.usage != edit.usage || c.second != edit.second || c.surface != edit.surface || c.fit != edit.fit || c.clear != edit.clear || c.glow != edit.glow {
                 c.title = edit.title;
                 c.usage = edit.usage;
@@ -775,6 +898,10 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
                 c.motion = edit.motion;
                 c.tone = edit.tone;
                 c.anim.fps = edit.anim.fps;
+                if set_changed {
+                    c.set = edit.set;
+                    c.refresh_set_note();
+                }
                 c.error = None;
             }
         }
@@ -933,6 +1060,151 @@ fn motion_choice(ui: &mut egui::Ui, m: &mut Motion) {
     }
 }
 
+fn file_label(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string())
+}
+
+fn set_locks_relief(set: Option<&crate::content::import::TexMaps>) -> bool {
+    set.is_some_and(|s| s.normal.is_some() || s.height.is_some())
+}
+
+fn set_locks_shine(set: Option<&crate::content::import::TexMaps>) -> bool {
+    set.is_some_and(|s| s.roughness.is_some() || s.metal.is_some() || s.arm.is_some())
+}
+
+/// «Карты поверхности» of a wall texture card: normal, roughness, AO, height and metalness rows (with a packed
+/// ARM map shown as the source of its three rows), normal green direction, and a size note when maps need resizing.
+fn set_choice(ui: &mut egui::Ui, card_id: u64, set: &mut Option<crate::content::import::TexMaps>, size_note: bool, locked: bool) {
+    let has_any = locked || set.as_ref().is_some_and(|s| !s.is_empty());
+    ui.add_space(6.0);
+    let head = egui::CollapsingHeader::new("Карты поверхности")
+        .id_salt(("card_set", card_id))
+        .default_open(has_any)
+        .show(ui, |ui| {
+            if locked {
+                let r = ui.add(
+                    egui::Label::new(theme::faint("Карты поверхности нельзя изменить: их исходных картинок нет на этом компьютере"))
+                        .wrap(),
+                );
+                theme::mark(ui.ctx(), "card:set:locked", r.rect);
+                return;
+            }
+            let arm_path = set.as_ref().and_then(|s| s.arm.clone());
+            let mut maps = set.clone().unwrap_or_default();
+            let mut changed = false;
+
+            egui::Grid::new(("card_set_grid", card_id)).num_columns(4).spacing([8.0, 4.0]).show(ui, |ui| {
+                let rows: [(&str, &str, Option<PathBuf>, bool); 5] = [
+                    ("normal", "Неровности", maps.normal.clone(), false),
+                    ("roughness", "Шероховатость", maps.roughness.clone(), true),
+                    ("ao", "Затенение в щелях", maps.ao.clone(), true),
+                    ("height", "Высота", maps.height.clone(), false),
+                    ("metal", "Металл", maps.metal.clone(), true),
+                ];
+                for (code, label, direct, uses_arm) in rows {
+                    let from_arm = direct.is_none() && uses_arm && arm_path.is_some();
+                    let shown = direct.as_ref().or_else(|| if from_arm { arm_path.as_ref() } else { None });
+                    let l = ui.label(label);
+                    let name_resp = match shown {
+                        Some(p) => {
+                            let text = if from_arm { format!("{} (общая)", file_label(p)) } else { file_label(p) };
+                            let tip = if from_arm {
+                                format!("{}\nОбщая карта (затенение, шероховатость, металл)", p.display())
+                            } else {
+                                p.display().to_string()
+                            };
+                            ui.add_sized(vec2(150.0, 20.0), egui::Label::new(theme::dim(text)).truncate()).on_hover_text(tip)
+                        }
+                        None => ui.add_sized(vec2(150.0, 20.0), egui::Label::new(theme::faint("нет"))),
+                    };
+                    let pick = ui.small_button("Выбрать…");
+                    theme::mark(ui.ctx(), format!("card:set:{code}:pick"), pick.rect);
+                    if pick.clicked() {
+                        content::pick_set_map(card_id, code);
+                    }
+                    let clear = ui.add_enabled_ui(shown.is_some(), |ui| ui.small_button("Убрать")).inner;
+                    theme::mark(ui.ctx(), format!("card:set:{code}:clear"), clear.rect);
+                    if clear.clicked() {
+                        match code {
+                            "normal" => {
+                                maps.normal = None;
+                                maps.normal_gl = false;
+                            }
+                            "roughness" => {
+                                if maps.roughness.is_some() {
+                                    maps.roughness = None;
+                                } else {
+                                    maps.arm = None;
+                                }
+                            }
+                            "ao" => {
+                                if maps.ao.is_some() {
+                                    maps.ao = None;
+                                } else {
+                                    maps.arm = None;
+                                }
+                            }
+                            "height" => maps.height = None,
+                            "metal" => {
+                                if maps.metal.is_some() {
+                                    maps.metal = None;
+                                } else {
+                                    maps.arm = None;
+                                }
+                            }
+                            _ => {}
+                        }
+                        changed = true;
+                    }
+                    let row_rect = Rect::from_min_max(
+                        egui::pos2(l.rect.min.x.min(name_resp.rect.min.x).min(pick.rect.min.x).min(clear.rect.min.x), l.rect.min.y.min(name_resp.rect.min.y).min(pick.rect.min.y).min(clear.rect.min.y)),
+                        egui::pos2(l.rect.max.x.max(name_resp.rect.max.x).max(pick.rect.max.x).max(clear.rect.max.x), l.rect.max.y.max(name_resp.rect.max.y).max(pick.rect.max.y).max(clear.rect.max.y)),
+                    );
+                    theme::mark(ui.ctx(), format!("card:set:{code}"), row_rect);
+                    ui.end_row();
+                }
+            });
+
+            if maps.normal.is_some() {
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    let r_gl = ui
+                        .radio(maps.normal_gl, "Свет сверху (OpenGL)")
+                        .on_hover_text("Как у карт с пометкой GL / OpenGL: редактор сам перевернёт зелёный канал для игры");
+                    theme::mark(ui.ctx(), "card:set:gl", r_gl.rect);
+                    if r_gl.clicked() && !maps.normal_gl {
+                        maps.normal_gl = true;
+                        changed = true;
+                    }
+                    let r_dx = ui
+                        .radio(!maps.normal_gl, "Свет снизу (DirectX)")
+                        .on_hover_text("Как у карт с пометкой DX / DirectX: родной формат игры, без переворота");
+                    theme::mark(ui.ctx(), "card:set:dx", r_dx.rect);
+                    if r_dx.clicked() && maps.normal_gl {
+                        maps.normal_gl = false;
+                        changed = true;
+                    }
+                });
+            }
+
+            if size_note {
+                ui.add_space(2.0);
+                let r = ui.add(
+                    egui::Label::new(
+                        egui::RichText::new("Размеры карт разные или некратные — редактор сам приведёт их к одному размеру").color(theme::WARN),
+                    )
+                    .wrap(),
+                );
+                theme::mark(ui.ctx(), "card:set:size_note", r.rect);
+            }
+
+            if changed {
+                *set = (!maps.is_empty()).then_some(maps);
+            }
+        });
+    theme::mark(ui.ctx(), "card:set", head.header_response.rect);
+}
+
 fn preview(ui: &mut egui::Ui, t: Option<TextureId>, side: f32) {
     let (r, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
     ui.painter().rect_filled(r, 4.0, theme::SURFACE);
@@ -940,5 +1212,38 @@ fn preview(ui: &mut egui::Ui, t: Option<TextureId>, side: f32) {
         ui.painter().image(t, r.shrink(2.0), Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
     } else {
         ui.painter().rect_stroke(r, 4.0, egui::Stroke::new(1.0, theme::LINE), egui::StrokeKind::Inside);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::content::import::TexMaps;
+
+    #[test]
+    fn shine_and_relief_locks_match_surface_maps() {
+        let empty = TexMaps::default();
+        assert!(!set_locks_relief(None));
+        assert!(!set_locks_relief(Some(&empty)));
+        assert!(!set_locks_shine(None));
+        assert!(!set_locks_shine(Some(&empty)));
+
+        let normal_only = TexMaps { normal: Some(PathBuf::from("n.png")), ..Default::default() };
+        assert!(set_locks_relief(Some(&normal_only)));
+        assert!(!set_locks_shine(Some(&normal_only)));
+
+        let height_only = TexMaps { height: Some(PathBuf::from("h.png")), ..Default::default() };
+        assert!(set_locks_relief(Some(&height_only)));
+        assert!(!set_locks_shine(Some(&height_only)));
+
+        let rough = TexMaps { roughness: Some(PathBuf::from("r.png")), ..Default::default() };
+        assert!(!set_locks_relief(Some(&rough)));
+        assert!(set_locks_shine(Some(&rough)));
+
+        let metal = TexMaps { metal: Some(PathBuf::from("m.png")), ..Default::default() };
+        assert!(set_locks_shine(Some(&metal)));
+
+        let arm = TexMaps { arm: Some(PathBuf::from("a.png")), ..Default::default() };
+        assert!(set_locks_shine(Some(&arm)));
     }
 }

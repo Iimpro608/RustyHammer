@@ -32,7 +32,12 @@ pub const ATLAS: Handle<Image> = uuid_handle!("2d8e4b90-1c3f-4a77-b6e5-91c0d2f4a
 const HEADER: usize = 32;
 const LIGHT_REC: usize = 20;
 const GRID_CELL: f32 = 512.0;
+/// Sky cover cell. 32 took a big map 0.6-0.75 s to cover instead of 0.1-0.2, and the underside layer already keeps
+/// an attic dark at 64.
 const SKY_CELL: f32 = 64.0;
+const SKY_MAX_CELLS: f32 = 1.0e6;
+/// Air under a cell's top solid that makes it a roof: anything under its underside is covered, however close.
+const UNDER_AIR: f32 = 2.0;
 /// A world part is cut along the build's faces once its mesh has held still this long.
 const FRESH: Duration = Duration::from_millis(300);
 
@@ -65,32 +70,43 @@ impl Mode {
 pub const QUALITY: [(&str, usize, bool); 4] = [("без теней", 0, false), ("низкое", 0, true), ("среднее", 4, true), ("высокое", 12, true)];
 
 pub struct SkyGrid {
+    cell: f32,
     x0: f32,
     z0: f32,
     w: usize,
     h: usize,
     top: Vec<f32>,
+    /// The underside of the cell's top solid when there is air under it (a roof, a ceiling), else -inf.
+    under: Vec<f32>,
 }
 
 impl SkyGrid {
     /// 0 under a roof or overhang, 1 under open sky; wf.wgsl `sky_open`. `up` is the surface normal's up part:
     /// see `sky_slack`.
     pub fn open(&self, p: Vec3, up: f32) -> f32 {
-        let gx = ((p.x - self.x0) / SKY_CELL).floor();
-        let gz = ((p.z - self.z0) / SKY_CELL).floor();
+        let gx = ((p.x - self.x0) / self.cell).floor();
+        let gz = ((p.z - self.z0) / self.cell).floor();
         if gx < 0.0 || gz < 0.0 || gx >= self.w as f32 || gz >= self.h as f32 {
             return 1.0;
         }
-        if p.y < self.top[gz as usize * self.w + gx as usize] - sky_slack(up) { 0.0 } else { 1.0 }
+        let i = gz as usize * self.w + gx as usize;
+        if p.y < self.top[i] - sky_slack(up) || p.y < self.under[i] { 0.0 } else { 1.0 }
     }
 }
 
 /// How far under a cell's highest surface a point must be to count as covered. Ground and floors need room for
 /// the bumps of the cell they lie in. A wall must not get that much: a built ceiling's top is one unit under the
 /// wall tops and its underside nine, and 24 would light a band of every inner wall right under the ceiling.
-/// Kept in step with wf.wgsl `sky_open`.
+/// Under a roof the cell's underside decides instead (`SkyGrid::under`). Kept in step with wf.wgsl `sky_open`.
 pub fn sky_slack(up: f32) -> f32 {
     4.0 + 20.0 * up.abs().min(1.0)
+}
+
+/// Where the fast view asks whether a surface sees the sky: a little way out from it sideways, so a wall under the
+/// eaves still faces the open sky. Not upwards: a floor under a low roof (an attic by its eaves) would come out
+/// over the roof. Kept in step with wf.wgsl `fast_light`.
+pub fn sky_probe(p: Vec3, n: Vec3) -> Vec3 {
+    p + Vec3::new(n.x, 0.0, n.z) * 64.0
 }
 
 #[derive(Default, Clone)]
@@ -247,6 +263,8 @@ pub struct Lit {
     exposure_base: (f32, f32),
     /// No lamp and no light_environment: the engine finds no world lights and draws the map fullbright.
     pub unlit: bool,
+    /// Editor-only material preview look (ordinary stock Source vs DX12-mod PBR approximation).
+    pub material_preview: crate::material::MaterialPreview,
 }
 
 impl Default for Lit {
@@ -311,6 +329,7 @@ impl Default for Lit {
             map_farz: None,
             exposure_base: TONEMAP_DEFAULT,
             unlit: false,
+            material_preview: crate::material::MaterialPreview::Ordinary,
         }
     }
 }
@@ -451,16 +470,22 @@ fn bar(
     mut actions: ResMut<crate::actions::Actions>,
     mut fog_seen: Local<Option<((Option<Instant>, u64), (bool, bool))>>,
     loaded: Res<crate::Loaded>,
+    lib: Option<Res<Lib>>,
 ) -> Result {
     use crate::icons::Icon;
+    use crate::material::MaterialPreview;
     use crate::ui::theme;
     use bevy_egui::egui;
     if ed.is_none() {
         return Ok(());
     }
-    // the bar lives in the «Свет» row of the tool strip, and that row stays open while game light, the
-    // player's eyes or listening is on, so there is always a way back
-    let pin = lit.mode != Mode::Flat || lit.want.is_some() || eyes.on || listen.open;
+    // the bar lives in the «Свет» row of the tool strip, and that row stays open while game light,
+    // DX12 material preview, the player's eyes or listening is on, so there is always a way back
+    let pin = lit.mode != Mode::Flat
+        || lit.want.is_some()
+        || lit.material_preview != MaterialPreview::Ordinary
+        || eyes.on
+        || listen.open;
     let Some((at, row, float)) = uis.as_mut().and_then(|u| {
         u.tg.light_pin = pin;
         match u.tg.light_at {
@@ -601,7 +626,14 @@ fn bar(
                     }
                     (None, _) => (false, false),
                 };
-                ui.horizontal(|ui| atmosphere(ui, &mut lit, &mut env, &mut actions, fog));
+                ui.scope(|ui| {
+                    let row2_w = line.response.rect.width().max(320.0).min((room.width() - 20.0).max(200.0));
+                    ui.set_max_width(row2_w);
+                    ui.horizontal_wrapped(|ui| {
+                        material_preview_row(ui, &mut lit, lib.as_deref(), settings.material_relief);
+                        atmosphere(ui, &mut lit, &mut env, &mut actions, fog);
+                    });
+                });
                 let st = status(&lit);
                 if !st.is_empty() {
                     // one line at most: on a narrow view the bar already covers part of the map
@@ -625,6 +657,82 @@ fn bar(
         theme::mark(&ctx, "light:bar", r);
     }
     Ok(())
+}
+
+/// Compact «Материалы» (`Обычные` / `DX12-мод`) editor preview selector beside the light controls.
+fn material_preview_row(
+    ui: &mut bevy_egui::egui::Ui,
+    lit: &mut Lit,
+    lib: Option<&Lib>,
+    relief_on: bool,
+) {
+    use crate::material::MaterialPreview;
+    use crate::ui::theme;
+    use bevy_egui::egui::{self, Color32, FontId, Rect, Sense, Stroke, vec2};
+
+    let row = ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(egui::RichText::new("Материалы").size(12.5).color(theme::TEXT_DIM))
+            .on_hover_text("Предпросмотр материалов в окне редактора: не меняет файлы карты, сборку и рендер игры");
+        let dx12_tip = if relief_on {
+            "Приближённый предпросмотр материалов PBR_Brush / PBR_Model из веток >=DX120 (цвет, неровности, металл/шероховатость/AO и глубина текстуры там, где она задана в материале). Без отражений окружения; влияет только на вид в редакторе"
+        } else {
+            "Приближённый предпросмотр материалов PBR_Brush / PBR_Model из веток >=DX120. Сейчас в настройках выключен «Показывать рельеф и блеск материалов»: видны цвет и затенение (AO), но неровности и блеск отключены"
+        };
+        let choices = [
+            (
+                MaterialPreview::Ordinary,
+                "Обычные",
+                "light:materials:ordinary",
+                "Обычные материалы Source (как в базовой игре): только предпросмотр в редакторе, файлы карты не меняются",
+            ),
+            (
+                MaterialPreview::Dx12,
+                "DX12-мод",
+                "light:materials:dx12",
+                dx12_tip,
+            ),
+        ];
+        let h = 24.0;
+        let font = FontId::proportional(12.5);
+        let widths: [f32; 2] = [
+            ui.painter().layout_no_wrap(choices[0].1.to_string(), font.clone(), theme::TEXT).size().x + 16.0,
+            ui.painter().layout_no_wrap(choices[1].1.to_string(), font.clone(), theme::TEXT).size().x + 16.0,
+        ];
+        let (rect, _) = ui.allocate_exact_size(vec2(widths[0] + widths[1], h), Sense::hover());
+        ui.painter().rect(rect, theme::RADIUS, theme::SURFACE, Stroke::new(1.0, theme::LINE), egui::StrokeKind::Inside);
+        let mut x = rect.left();
+        for (k, (mode, text, mark_name, tip)) in choices.into_iter().enumerate() {
+            let r = Rect::from_min_size(egui::pos2(x, rect.top()), vec2(widths[k], h));
+            let resp = ui.interact(r, ui.id().with(("mat_preview", k)), Sense::click()).on_hover_text(tip);
+            theme::mark(ui.ctx(), mark_name, r);
+            let on = lit.material_preview == mode;
+            if on {
+                ui.painter().rect_filled(r.shrink(2.0), theme::RADIUS - 1, theme::ACCENT_BG);
+            } else if resp.hovered() {
+                ui.painter().rect_filled(r.shrink(2.0), theme::RADIUS - 1, theme::SURFACE_HI);
+            }
+            let fg = if on { theme::TEXT } else { Color32::from_gray(190) };
+            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, text, font.clone(), fg);
+            if resp.clicked() {
+                lit.material_preview = mode;
+            }
+            x += widths[k];
+        }
+        let busy = lib.is_some_and(|l| l.preview_busy() || l.preview_applied != lit.material_preview);
+        if busy {
+            let st = ui
+                .label(egui::RichText::new("обновляю…").size(12.0).color(theme::ACCENT))
+                .on_hover_text("Загружаются карты материалов для предпросмотра DX12-мода");
+            theme::mark(ui.ctx(), "light:materials:status", st.rect);
+        } else if lit.material_preview == MaterialPreview::Dx12 && !relief_on {
+            let st = ui
+                .label(egui::RichText::new("без рельефа и блеска").size(12.0).color(theme::WARN))
+                .on_hover_text("В настройках выключен показ рельефа и блеска материалов: в DX12-моде видны цвет и затенение (AO), а неровности и блеск отключены");
+            theme::mark(ui.ctx(), "light:materials:status", st.rect);
+        }
+    });
+    theme::mark(ui.ctx(), "light:materials", row.response.rect);
 }
 
 /// «Время суток» of the light bar: weather presets of the «Мир» tab, by the names a mapper looks for.
@@ -1053,7 +1161,7 @@ fn poll_jobs(world: &mut World) {
 
 // ------------------------------------------------------------------------------------------ sky cover
 
-/// Highest solid surface over each 64-unit cell: world brushes, and big props (houses) where they have air
+/// Highest solid surface over each cell (`SKY_CELL`): world brushes, and big props (houses) where they have air
 /// under them. A pile, cart or cauldron standing on the ground covers nothing.
 fn start_sky(world: &mut World) {
     let ed = world.resource::<crate::editor::Editor>();
@@ -1071,8 +1179,15 @@ fn start_sky(world: &mut World) {
     let (tx, rx) = mpsc::channel();
     crate::bg::spawn(move || crate::bg::low_pool().install(|| {
         use rayon::prelude::*;
-        let w = ((hi.x - lo.x) / SKY_CELL).ceil().max(1.0) as usize;
-        let h = ((hi.z - lo.z) / SKY_CELL).ceil().max(1.0) as usize;
+        let t0 = std::time::Instant::now();
+        let count = |c: f32| ((hi.x - lo.x) / c).ceil().max(1.0) * ((hi.z - lo.z) / c).ceil().max(1.0);
+        // a map too big for the cap: cells doubled until it fits
+        let mut cell = SKY_CELL;
+        while count(cell) > SKY_MAX_CELLS {
+            cell *= 2.0;
+        }
+        let w = ((hi.x - lo.x) / cell).ceil().max(1.0) as usize;
+        let h = ((hi.z - lo.z) / cell).ceil().max(1.0) as usize;
         // props by cell column, coarse
         let mut by_col: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
         for (i, r) in roofs.iter().enumerate() {
@@ -1082,15 +1197,33 @@ fn start_sky(world: &mut World) {
                 }
             }
         }
-        let top: Vec<f32> = (0..w * h)
+        let cells: Vec<(f32, f32)> = (0..w * h)
             .into_par_iter()
             .map(|i| {
-                let x = lo.x + (i % w) as f32 * SKY_CELL + SKY_CELL * 0.5;
-                let z = lo.z + (i / w) as f32 * SKY_CELL + SKY_CELL * 0.5;
+                let x = lo.x + (i % w) as f32 * cell + cell * 0.5;
+                let z = lo.z + (i / w) as f32 * cell + cell * 0.5;
                 let o = Vec3::new(x, hi.y + 64.0, z);
                 let span = hi.y - lo.y + 128.0;
                 let ground = bvh.ray(o, Vec3::NEG_Y, span).map(|h| h.t);
                 let mut best = ground.map(|t| o.y - t).unwrap_or(f32::MIN);
+                // the first underside with air and then a top under it: a roof or a ceiling over a room. Which way
+                // a face is wound tells a top from an underside, the first hit being a top; counting hits would not:
+                // a kerb on the ground meets it face to face and the ray sees one of the two faces
+                let mut under = f32::NEG_INFINITY;
+                if let Some(first) = bvh.ray(o, Vec3::NEG_Y, span) {
+                    let mut prev = first;
+                    let mut at = first.t;
+                    for _ in 0..8 {
+                        let Some(h) = bvh.ray(o + Vec3::NEG_Y * (at + 0.01), Vec3::NEG_Y, span - at - 0.01) else { break };
+                        let t = at + 0.01 + h.t;
+                        if prev.along != first.along && h.along == first.along && t - at >= UNDER_AIR {
+                            under = o.y - at;
+                            break;
+                        }
+                        prev = h;
+                        at = t;
+                    }
+                }
                 let ground_t = ground.unwrap_or(span);
                 let key = (((x - lo.x) / 512.0).floor() as i32, ((z - lo.z) / 512.0).floor() as i32);
                 for &k in by_col.get(&key).into_iter().flatten() {
@@ -1102,10 +1235,12 @@ fn start_sky(world: &mut World) {
                         best = best.max(o.y - t);
                     }
                 }
-                best
+                (best, under)
             })
             .collect();
-        let _ = tx.send(SkyGrid { x0: lo.x, z0: lo.z, w, h, top });
+        let (top, under) = cells.into_iter().unzip();
+        crate::wlog!("крыши над землёй: {w}×{h} по {cell}, {:.0} мс", t0.elapsed().as_secs_f32() * 1000.0);
+        let _ = tx.send(SkyGrid { cell, x0: lo.x, z0: lo.z, w, h, top, under });
     }));
     let tag = sky_for(world);
     crate::wlog!("крыши над землёй: пересчёт");
@@ -1220,7 +1355,11 @@ fn rebuild_buffer(world: &mut World) {
     let sky_off = buf.len();
     if let Some(s) = &sky {
         buf.extend_from_slice(&s.top);
+        // -inf does not survive every path to the GPU: far under the map instead
+        buf.extend(s.under.iter().map(|u| u.max(-1.0e9)));
     }
+    // the shader sees the buffer as vec4s: a tail short of four floats would be read past the end
+    buf.resize(buf.len().next_multiple_of(4), 0.0);
     let moon_shadow = world.resource::<Lit>().moon_shadow();
     let farz = map_farz(&world.resource::<crate::editor::Editor>().doc);
     world.resource_mut::<Lit>().map_farz = farz;
@@ -1248,7 +1387,7 @@ fn rebuild_buffer(world: &mut World) {
     }
     if let Some(s) = &sky {
         h[19] = sky_off as f32;
-        h[23] = SKY_CELL;
+        h[23] = s.cell;
         h[24] = s.x0;
         h[25] = s.z0;
         h[26] = s.w as f32;
@@ -1282,7 +1421,7 @@ fn map_fog(doc: &crate::doc::Doc) -> (bool, bool) {
 
 /// One record per drawn model, and the MeshTag on its parts pointing at it.
 /// A model's `$illumposition` (studiohdr_t, after the eye position), in Bevy model space.
-fn illum_position(b: &[u8]) -> Option<Vec3> {
+pub(crate) fn illum_position(b: &[u8]) -> Option<Vec3> {
     if b.get(0..4) != Some(b"IDST") {
         return None;
     }
@@ -1323,7 +1462,8 @@ fn start_props(world: &mut World) {
         illum.clear();
         world.resource_mut::<Lit>().illum_vfs = vfs_id;
     }
-    let roots: Vec<(u64, Entity, Vec3)> = {
+    let scene = crate::proplight::Scene::of(world);
+    let roots: Vec<(u64, Entity, Vec3, Option<(Vec3, Vec3)>)> = {
         let ents = world.resource::<Ents>();
         let ed = world.resource::<crate::editor::Editor>();
         let vfs = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone());
@@ -1339,7 +1479,10 @@ fn start_props(world: &mut World) {
                     let ip = *illum.entry(m.clone()).or_insert_with(|| vfs.as_ref().and_then(|v| v.read(&m)).and_then(|b| illum_position(&b)));
                     Some(crate::editor::ent_transform(d).transform_point(ip?))
                 });
-                Some((r.id, e, at.unwrap_or((p.lo + p.hi) * 0.5)))
+                // the build moves the lighting point of a model lit from under water, inside a block or from the
+                // shade under most of it (proplight.rs): the view takes the same point
+                let moved = ed.doc.get(r.id).is_some_and(|d| d.class().to_ascii_lowercase().starts_with("prop_") && d.get("lightingorigin").is_none_or(|v| v.trim().is_empty()));
+                Some((r.id, e, at.unwrap_or((p.lo + p.hi) * 0.5), moved.then_some((p.lo, p.hi))))
             })
             .collect()
     };
@@ -1367,8 +1510,20 @@ fn start_props(world: &mut World) {
     let (tx, rx) = mpsc::channel();
     crate::bg::spawn(move || {
         use rayon::prelude::*;
-        let recs: Vec<[f32; PROP_REC]> = crate::bg::low_pool().install(|| roots.par_iter().map(|(_, _, c)| bake.prop_record(litbake::src(*c), &bvh)).collect());
-        let _ = tx.send(PropsDone { roots: roots.into_iter().map(|(id, e, _)| (id, e)).collect(), recs, props_changed, lights_changed });
+        let recs: Vec<[f32; PROP_REC]> = crate::bg::low_pool().install(|| {
+            roots
+                .par_iter()
+                .map(|(_, _, c, bx)| {
+                    let at = litbake::src(*c);
+                    let moved = bx.and_then(|(lo, hi)| {
+                        let (a, b) = (litbake::src(lo), litbake::src(hi));
+                        scene.lighting_point(at, a.min(b), a.max(b))
+                    });
+                    bake.prop_record(moved.unwrap_or(at), &bvh)
+                })
+                .collect()
+        });
+        let _ = tx.send(PropsDone { roots: roots.into_iter().map(|(id, e, _, _)| (id, e)).collect(), recs, props_changed, lights_changed });
     });
     world.resource_mut::<Lit>().props_job = Some((Mutex::new(rx), key));
 }
@@ -1876,7 +2031,7 @@ fn status_light(l: &Lit) -> String {
             let cut = l.shadow_cap.filter(|c| l.cap_probe.is_none() && *c < n);
             let shadows = match (moon, n, cut) {
                 (false, _, _) => "теней нет".to_string(),
-                (true, 0, _) => "тени только от луны".to_string(),
+                (true, 0, _) => "тени только от луны: лампы светят сквозь вещи".to_string(),
                 (true, n, None) => format!("тени от луны и {n} {}", lamps(n)),
                 (true, n, Some(0)) => format!("тени только от луны: с тенями {n} {} кадр был слишком долгим", lamps(n)),
                 (true, n, Some(c)) => format!("тени от луны и {c} {} из {n}: с большим числом кадр слишком долгий", lamps(c)),
@@ -1962,7 +2117,7 @@ mod tests {
     #[test]
     fn the_fast_view_says_which_shadows_are_on() {
         let mut l = Lit { mode: Mode::Fast, quality: 2, ..Default::default() };
-        assert!(status_light(&l).starts_with("тени только от луны · 0 источников"), "{}", status_light(&l));
+        assert!(status_light(&l).starts_with("тени только от луны: лампы светят сквозь вещи · 0 источников"), "{}", status_light(&l));
         let lamp = crate::litbake::DocLight { id: 0, origin: Vec3::ZERO, spot: false, intensity: Vec3::ONE, attn: [0.0, 0.0, 1.0], radius: 0.0, dir: Vec3::Z, stopdot: 0.0, stopdot2: 0.0, exponent: 0.0, fade: (0.0, 0.0) };
         l.lights = vec![lamp; 6];
         assert!(status_light(&l).starts_with("тени от луны и 4 ближних ламп ·"), "{}", status_light(&l));
@@ -2020,5 +2175,20 @@ mod tests {
         // Source (x, y, z) -> Bevy (x, z, -y)
         assert_eq!(illum_position(&b), Some(Vec3::new(1.5, 3.25, 2.0)));
         assert_eq!(illum_position(b"MDLX"), None);
+    }
+
+    #[test]
+    fn material_preview_defaults_to_ordinary_and_stays_independent_of_light_mode() {
+        let mut world = World::new();
+        world.insert_resource(Lit::default());
+        assert_eq!(world.resource::<Lit>().material_preview, crate::material::MaterialPreview::Ordinary);
+        world.resource_mut::<Lit>().material_preview = crate::material::MaterialPreview::Dx12;
+        set_mode(&mut world, Mode::Fast);
+        assert_eq!(world.resource::<Lit>().mode, Mode::Fast);
+        assert_eq!(world.resource::<Lit>().material_preview, crate::material::MaterialPreview::Dx12);
+        set_mode(&mut world, Mode::Flat);
+        assert_eq!(world.resource::<Lit>().mode, Mode::Flat);
+        assert_eq!(world.resource::<Lit>().material_preview, crate::material::MaterialPreview::Dx12);
+        assert_eq!(status(world.resource::<Lit>()), "");
     }
 }

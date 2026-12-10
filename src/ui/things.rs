@@ -167,7 +167,7 @@ fn kind_matches(k: &Kind, words: &[String]) -> bool {
 
 fn hay_matches(hay: &str, words: &[String]) -> bool {
     let hay = hay.to_lowercase();
-    words.iter().all(|w| crate::gameobj::word_in(&hay, w))
+    words.iter().all(|w| crate::gameobj::word_in(&hay, w) || crate::findwords::text_means(&hay, w))
 }
 
 /// A tile of the catalogue that is not a thing of this tool: it takes the tool that places it.
@@ -193,7 +193,8 @@ fn link_matches(l: &Link, words: &[String]) -> bool {
 /// A row of a class of the game: its Russian name when there is one, its name in the engine, the first words
 /// of its description. True when pressed.
 fn class_row(ui: &mut egui::Ui, c: &crate::fgd::Class, on: bool, mark: &str) -> bool {
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+    // 2 pt slack so rounding cannot push the row past the panel edge
+    let (r, resp) = ui.allocate_exact_size(vec2((ui.available_width() - 2.0).max(0.0), 32.0), Sense::click());
     let p = ui.painter();
     p.rect_filled(r, theme::RADIUS, if on { theme::ACCENT_BG } else if resp.hovered() { theme::SURFACE_HI } else { theme::SURFACE });
     let ru = crate::names::class_ru(&c.name);
@@ -234,7 +235,8 @@ fn metres(v: f32) -> String {
 /// game's other classes for those who know them.
 pub fn tool_panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, vfs: &Arc<Vfs>, playing: Option<&str>) {
     super::prop::title(ui, "Объекты игры");
-    let tile_w = ((ui.available_width() - 6.0) / 2.0).floor();
+    // 2 pt slack: rounding a full-width row makes the resizable panel grow by a point and shrink back every frame
+    let tile_w = ((ui.available_width() - 6.0 - 2.0) / 2.0).floor();
     let set = &u.icons;
     let t = &mut u.thing;
     ui.horizontal(|ui| {
@@ -666,6 +668,7 @@ pub fn viewport(world: &mut World, hit: Option<(Vec3, Vec3)>, clicked: bool, yaw
         color: None,
         brightness: None,
         kv: Some(kv),
+        cut: None,
     });
 }
 
@@ -1364,38 +1367,50 @@ pub fn fgd_card(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u
 
 // ------------------------------------------------------------------------------------------ model kind
 
-/// How a model behaves in the game: three choices, each refused when the model cannot do it.
-pub fn model_kind(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: &Ent, m: &str, info: &crate::scene::ModelInfo) {
-    let class = e.class().to_ascii_lowercase();
-    let now = if class == "prop_static" {
-        0
-    } else if class.starts_with("prop_physics") {
-        1
+fn still_kind_desc(native_static: bool) -> &'static str {
+    if native_static {
+        "Стоит намертво, может запекать тень в карту. Дешевле всего для игры."
     } else {
-        2
-    };
+        "Стоит на месте и не падает, в обычном Sandbox не берётся физганом. Тень не запекается в карту, но может появляться в игре в зависимости от света и настроек."
+    }
+}
+
+fn still_fallback_pose_note(e: &Ent, info: &crate::scene::ModelInfo) -> Option<&'static str> {
+    (things::model_kind_now(e) == 0
+        && things::is_still_override(e)
+        && info.pose_preview == crate::model::PosePreview::Fallback)
+        .then_some("В редакторе показана исходная поза модели, а в игре она может встать в позу своей анимации по умолчанию; если в файле модели включено автопроигрывание, модель может двигаться.")
+}
+
+/// How a model behaves in the game: three choices, each refused when the model or entity cannot do it.
+/// `rope_name`: the thing's name is used by rope ends only ([`crate::rope::rope_only_name`]).
+pub fn model_kind(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: &Ent, m: &str, info: &crate::scene::ModelInfo, rope_name: bool) {
+    let class = e.class().to_ascii_lowercase();
+    let now = things::model_kind_now(e);
     let phy = u.thing.phy.get(m).copied();
     theme::section(ui, "Как ведёт себя в игре");
-    let no_static = if !info.static_prop {
-        Some("Модель не умеет стоять неподвижной: в игре она встанет не в той позе")
-    } else if info.physics_only {
-        Some("Модель сделана, чтобы её толкали: неподвижной игра её просто уберёт")
+    let native_static = things::can_native_static_ent(e, info);
+    let legacy_bad_static = class == "prop_static" && info.ok && !things::can_native_static(info);
+    let conflict = things::still_conflict_for(e, rope_name);
+    let no_static = if !info.ok {
+        Some("Модель не загрузилась: неподвижный режим недоступен")
     } else {
-        None
+        conflict.map(things::StillConflict::reason)
     };
+    let still_desc = still_kind_desc(native_static);
     let no_phys = (phy == Some(false)).then_some("У модели нет формы для столкновений: в игре её не сдвинуть");
-    let rows: [(&str, &str, &str, Option<&str>); 3] = [
-        ("Неподвижная", "Стоит намертво, тень запечена в карту. Дешевле всего для игры.", "prop_static", no_static),
-        ("Можно толкать", "Падает, катится, её двигают игроки и физган.", "prop_physics", no_phys),
-        ("Подвижная", "Стоит на месте, но может играть движение (дверь, мельница).", "prop_dynamic", None),
+    let rows: [(&str, &str, Option<&str>); 3] = [
+        ("Неподвижная", still_desc, no_static),
+        ("Можно толкать", "Падает, катится, её двигают игроки и физган.", no_phys),
+        ("Подвижная", "Стоит на месте, но может играть движение (дверь, мельница).", None),
     ];
-    for (i, (label, what, cls, why_not)) in rows.iter().enumerate() {
+    for (i, (label, what, why_not)) in rows.iter().enumerate() {
         let on = now == i;
         let enabled = why_not.is_none() || on;
         let w = ui.available_width();
         let line = match why_not {
             Some(n) if !on => format!("Нельзя: {}", n.to_lowercase()),
-            _ => what.to_string(),
+            _ => (*what).to_string(),
         };
         let g = ui.painter().layout(line, egui::FontId::proportional(11.5), if enabled { TEXT_DIM } else { theme::TEXT_FAINT }, w - 34.0);
         let (r, resp) = ui.allocate_exact_size(vec2(w, 26.0 + g.size().y), if enabled { Sense::click() } else { Sense::hover() });
@@ -1412,20 +1427,40 @@ pub fn model_kind(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: 
         p.galley(egui::pos2(r.left() + 28.0, r.top() + 22.0), g, TEXT_DIM);
         theme::mark(ui.ctx(), format!("card:kind:{i}"), r);
         if resp.clicked() && enabled && !on {
-            let f = things::flags(e);
-            let nf = things::prop_flags_after(f, &class, cls);
-            let kv = (nf != f).then(|| {
-                let mut kv = serde_json::Map::new();
-                kv.insert("spawnflags".into(), serde_json::Value::String(nf.to_string()));
-                kv
-            });
-            actions.push(Action::Set { ids: None, model: None, skin: None, class: Some(cls.to_string()), kv });
+            if let Ok(plan) = things::model_kind_plan_for(e, rope_name, info, phy, i) {
+                actions.push(Action::Set { ids: None, model: None, skin: None, class: Some(plan.class), kv: plan.kv });
+            }
         }
     }
-    if let Some(w) = [no_static.filter(|_| now == 0), no_phys.filter(|_| now == 1)].into_iter().flatten().next() {
+    if legacy_bad_static {
+        let msg = if !info.static_prop {
+            "Сейчас стоит как prop_static, но модель этого не поддерживает: в игре она встанет не в той позе."
+        } else {
+            "Сейчас стоит как prop_static, но модель сделана для физики: сборка её уберёт."
+        };
+        ui.colored_label(theme::ERROR, msg);
+        if conflict.is_none() && ui.small_button("Сделать неподвижной безопасно").clicked() {
+            if let Ok(plan) = things::model_kind_plan_for(e, rope_name, info, phy, 0) {
+                actions.push(Action::Set { ids: None, model: None, skin: None, class: Some(plan.class), kv: plan.kv });
+            }
+        }
+    } else if let Some(w) = no_phys.filter(|_| now == 1) {
         ui.colored_label(theme::ERROR, w);
     } else if phy == Some(false) {
         ui.label(egui::RichText::new("У модели нет формы для столкновений: сквозь неё можно пройти.").size(12.0).color(WARN));
+    }
+    if rope_name && now != 0 && conflict.is_none() {
+        ui.label(egui::RichText::new("Подвижной её сделала привязка верёвки. Выберите «Неподвижная»: верёвка останется на месте.").size(12.0).color(TEXT_DIM));
+    }
+    if let Some(note) = still_fallback_pose_note(e, info) {
+        ui.label(egui::RichText::new(note).size(12.0).color(WARN));
+    }
+    if things::has_nondefault_bodygroup(e) {
+        ui.label(
+            egui::RichText::new("У модели задана группа деталей (body/SetBodyGroup): она сохраняется для игры, но в редакторе показан вариант по умолчанию.")
+                .size(12.0)
+                .color(TEXT_DIM),
+        );
     }
     if now == 1 {
         physics_options(ui, actions, e);
@@ -1573,5 +1608,67 @@ pub fn refresh(world: &mut World) {
             let base = m.strip_suffix(".mdl").unwrap_or(&m);
             u.thing.phy.insert(m.clone(), vfs.exists(&format!("{base}.phy")));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_model_info(pose_preview: crate::model::PosePreview) -> crate::scene::ModelInfo {
+        crate::scene::ModelInfo {
+            ok: true,
+            static_prop: false,
+            physics_only: false,
+            pose_preview,
+            skins: 1,
+            min: Vec3::ZERO,
+            max: Vec3::ONE,
+            rest_lift: 0.0,
+            tris: 12,
+            lods: 1,
+            card_share: 0.0,
+            error: None,
+            textures: vec![],
+            part_tex: vec![],
+        }
+    }
+
+    #[test]
+    fn still_kind_copy_explains_sandbox_physgun_shadow_and_autoplay_honestly() {
+        let native = still_kind_desc(true);
+        assert!(native.contains("может запекать тень в карту"), "{native}");
+        assert!(!native.contains("тень запечена в карту"), "{native}");
+
+        let fallback = still_kind_desc(false);
+        assert!(fallback.contains("Sandbox"), "{fallback}");
+        assert!(fallback.contains("не берётся физганом"), "{fallback}");
+        assert!(fallback.contains("не запекается в карту"), "{fallback}");
+        assert!(fallback.contains("света и настроек"), "{fallback}");
+        assert!(!fallback.contains("не проигрывает анимацию"), "{fallback}");
+        assert!(!fallback.contains("без движения"), "{fallback}");
+
+        let marked = Ent {
+            kv: vec![
+                ("classname".into(), "prop_dynamic_override".into()),
+                ("model".into(), "models/props/flag.mdl".into()),
+                (things::STILL_KEY.into(), "1".into()),
+            ],
+            subs: String::new(),
+        };
+        let note = still_fallback_pose_note(&marked, &test_model_info(crate::model::PosePreview::Fallback))
+            .expect("fallback pose preview on active still override shows note");
+        assert!(note.contains("автопроигрывание"), "{note}");
+        assert!(!note.contains("без движения"), "{note}");
+
+        assert_eq!(still_fallback_pose_note(&marked, &test_model_info(crate::model::PosePreview::Matched)), None);
+        let ordinary = Ent {
+            kv: vec![
+                ("classname".into(), "prop_dynamic_override".into()),
+                ("model".into(), "models/props/flag.mdl".into()),
+            ],
+            subs: String::new(),
+        };
+        assert_eq!(still_fallback_pose_note(&ordinary, &test_model_info(crate::model::PosePreview::Fallback)), None);
     }
 }

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::vfs::Vfs;
 
 /// Bump when the rules change so cached tags are recomputed.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Auto {
@@ -25,6 +25,12 @@ pub struct Auto {
     pub surfaceprop: String,
     #[serde(default)]
     pub skins: u32,
+    /// Words of the textures it uses, for the search («bark», «leaf»).
+    #[serde(default)]
+    pub look: Vec<String>,
+    /// Height from the model's own box, units; 0 when it has none.
+    #[serde(default)]
+    pub tall: f32,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -179,7 +185,7 @@ const NOUNS: &[(&[&str], &str, &str)] = &[
     (&["oak"], "дуб", "kind_tree"),
     (&["birch"], "берёза", "kind_tree"),
     (&["aspen"], "осина", "kind_tree"),
-    (&["ash", "willow", "elm", "maple", "beech", "hawthorn", "appleorchard", "orchard"], "лиственное дерево", "kind_tree"),
+    (&["willow", "elm", "maple", "beech", "hawthorn", "appleorchard", "orchard"], "лиственное дерево", "kind_tree"),
     (&["tree", "trees"], "дерево", "kind_tree"),
     (&["stump"], "пень", "kind_stump"),
     (&["log", "logs", "trunk", "driftwood", "branch", "root", "roots"], "бревно", "kind_stump"),
@@ -356,6 +362,8 @@ pub struct MdlInfo {
     pub surfaceprop: String,
     pub textures: Vec<String>,
     pub skins: u32,
+    /// Height of the hull, else of the view box (z is up in Source).
+    pub tall: f32,
 }
 
 /// The few studiohdr fields the tagger needs, read straight from the header.
@@ -377,7 +385,11 @@ pub fn mdl_info(b: &[u8]) -> Option<MdlInfo> {
             }
         }
     }
-    Some(MdlInfo { surfaceprop, textures, skins })
+    let f32le = |o: usize| i32le(b, o).map(|v| f32::from_bits(v as u32)).filter(|v| v.is_finite()).unwrap_or(0.0);
+    let hull = f32le(124) - f32le(112);
+    let view = f32le(148) - f32le(136);
+    let tall = if hull > 0.5 { hull } else { view.max(0.0) };
+    Some(MdlInfo { surfaceprop, textures, skins, tall })
 }
 
 /// `"surfaceprop" "wood"` from the text section of a .phy.
@@ -494,6 +506,14 @@ pub fn tag_one(vfs: &Vfs, it: &Input) -> Auto {
     }
     tags.push(if it.static_prop { "flag_static" } else { "flag_dynamic" }.to_string());
     a.skins = mdl.as_ref().map(|m| m.skins).unwrap_or(0);
+    a.tall = mdl.as_ref().map(|m| m.tall).filter(|h| *h < 100_000.0).unwrap_or(0.0);
+    if let Some(m) = &mdl {
+        for t in m.textures.iter().flat_map(|n| tokens(n.rsplit('/').next().unwrap_or(n))) {
+            if t.len() >= 3 && !a.look.contains(&t) && a.look.len() < 16 {
+                a.look.push(t);
+            }
+        }
+    }
     if a.skins > 1 {
         tags.push("flag_skins".into());
     }

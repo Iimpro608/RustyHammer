@@ -7,7 +7,7 @@ use std::time::Instant;
 use bevy::prelude::*;
 use bevy_egui::egui::{self, Color32, Rect, Sense, vec2};
 
-use super::theme::{self, ACCENT, ACCENT_BG, SURFACE, SURFACE_HI, TEXT, TEXT_DIM, TEXT_FAINT, WARN};
+use super::theme::{self, ACCENT, ACCENT_BG, SURFACE_HI, TEXT, TEXT_DIM, TEXT_FAINT, WARN};
 use super::{Tab, Tool, UiState, browser, keycap, ortho};
 use crate::actions::{Action, Actions};
 use crate::assets::Lib;
@@ -50,6 +50,9 @@ pub struct Palette {
     pub cur: usize,
     pub fresh: bool,
     pub models: (String, Vec<String>),
+    /// The query as read last, and the words of each line, so typing does not read them again every frame.
+    pub q: Option<(String, super::palette::Query)>,
+    pub docs: HashMap<String, super::palette::Doc>,
 }
 
 /// Right button down: where, how far the mouse went since (raw counts and cursor pixels), when.
@@ -67,6 +70,8 @@ pub struct ExtraUi {
     /// Commands asked for this frame by keys, buttons and menus.
     pub cmds: Vec<Cmd>,
     pub palette: Option<Palette>,
+    /// Lines of the command search chosen lately, newest first.
+    pub pal_recent: Vec<String>,
     pub keys_open: bool,
     /// The key list of «Настройки»: a row waiting for its new key, a question about a taken one.
     pub bind: super::keybind::BindUi,
@@ -119,6 +124,7 @@ pub struct ExtraUi {
 
 /// Commands the interface carries out itself; false sends it on to [`cmds::to_action`].
 pub fn ui_command(world: &mut World, c: Cmd) -> bool {
+    let was_faces = world.get_resource::<UiState>().is_some_and(|u| u.tool == Tool::Faces);
     let sel_ids: Vec<u64> = world.resource::<Selection>().ids.iter().copied().collect();
     let sel_n = sel_ids.len();
     if let Some(what) = crate::collab::client::unshared_cmd(c) {
@@ -127,6 +133,7 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
     }
     let opt = match c {
         Cmd::OptHidden => Some("hidden"),
+        Cmd::OptOverlap => Some("overlap"),
         Cmd::OptDetail => Some("detail"),
         Cmd::OptPortal => Some("portal"),
         Cmd::OptFade => Some("fade"),
@@ -137,6 +144,9 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
             world.resource_mut::<UiState>().tab = Tab::Opt;
         }
         world.resource_mut::<UiState>().tool = Tool::Select;
+        if was_faces {
+            crate::faces::leave(world);
+        }
         world.resource_mut::<Actions>().push(crate::actions::Action::Cordon(crate::cordon::CordonReq { op: "edit".into(), on: Some(true), ..Default::default() }));
         return true;
     }
@@ -148,8 +158,9 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         crate::opt::summary::go(&mut world.resource_mut::<Actions>(), key);
         return true;
     }
-    let Some(mut u) = world.get_resource_mut::<UiState>() else { return false };
-    match c {
+    {
+        let Some(mut u) = world.get_resource_mut::<UiState>() else { return false };
+        match c {
         Cmd::ToolSelect => u.tool = Tool::Select,
         Cmd::ToolMove => u.tool = Tool::Move,
         Cmd::ToolRotate => u.tool = Tool::Rotate,
@@ -179,19 +190,21 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         Cmd::ToolBevel => u.tool = Tool::Bevel,
         Cmd::ToolHole => {
             u.tg.mode_req = None;
-            u.shape.reset();
-            u.shape.hole = true;
-            if !matches!(u.shape.kind, crate::shapecut::Kind::Circle | crate::shapecut::Kind::Rect | crate::shapecut::Kind::Arch) {
-                u.shape.kind = crate::shapecut::Kind::Circle;
-            }
+            u.shape.take(true);
             u.tool = Tool::ShapeCut;
         }
         Cmd::ToolCutout => u.tool = Tool::Cutout,
+        Cmd::ToolModelCut => u.tool = Tool::ModelCut,
+        Cmd::ToolCut => {
+            let last = u.cut_kind;
+            drop(u);
+            let k = super::cutpick::pick(last, world.get_resource::<crate::lessons::Lessons>().map_or(&[][..], |l| l.pointing()));
+            world.resource_mut::<UiState>().tg.mode_req = k.mode;
+            return ui_command(world, k.cmd);
+        }
         Cmd::ToolShapeCut => {
             u.tg.mode_req = None;
-            // a shape put down in the other mode is not carried over, as «Отверстие» does the other way
-            u.shape.reset();
-            u.shape.hole = false;
+            u.shape.take(false);
             u.tool = Tool::ShapeCut;
         }
         Cmd::ToolLadder => u.tool = Tool::Ladder,
@@ -283,6 +296,11 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
                 Cmd::RoadPoints => crate::shape::What::Road,
                 _ => crate::shape::What::Fence,
             };
+            // a brush left in hand keeps its own panel on the right, and the new road's or river's card never
+            // shows; the group reopens with its last tool, so «Красить» is often still held here
+            if matches!(u.tool, Tool::Terrain | Tool::Foliage | Tool::Scatter | Tool::Erase) {
+                u.tool = Tool::Select;
+            }
             drop(u);
             world.resource_mut::<Actions>().push(crate::actions::Action::Shape(crate::shape::ShapeReq { op: "arm".into(), what: Some(what), ..Default::default() }));
         }
@@ -320,6 +338,10 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
             u.browser.big = !u.browser.big;
         }
         _ => return false,
+        }
+    }
+    if was_faces && world.get_resource::<UiState>().is_some_and(|u| u.tool != Tool::Faces) {
+        crate::faces::leave(world);
     }
     true
 }
@@ -632,7 +654,7 @@ fn place_here(base_yaw: f32, jitter: (f32, f32), cat: Option<&Catalog>, m: &str,
         map.insert(key.into(), serde_json::Value::String(format!("{:.2}", scale)));
         kv = Some(map);
     }
-    Action::Place { model: Some(m.to_string()), class: None, pos: Some(to_source(p)), angles: Some([0.0, (base_yaw + yaw).rem_euclid(360.0), 0.0]), skin: None, ground: true, color: None, brightness: None, kv }
+    Action::Place { model: Some(m.to_string()), class: None, pos: Some(to_source(p)), angles: Some([0.0, (base_yaw + yaw).rem_euclid(360.0), 0.0]), skin: None, ground: true, color: None, brightness: None, kv, cut: None }
 }
 
 /// Fresh turn and size for the next varied placement.
@@ -765,6 +787,9 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                         push.push(req("duplicate", None));
                         close = true;
                     }
+                    for c in [Cmd::Copy, Cmd::Cut] {
+                        close |= cmd_item(ui, icons, c, true, &mut out);
+                    }
                     ui.separator();
                     if item(ui, icons, Some(Icon::Hide), "Скрыть", &keycap::menu(Cmd::Hide), true) {
                         push.push(req("hide", None));
@@ -780,8 +805,9 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                     }
                 }
                 None => {
-                    let n = cx.sel.ids.len();
-                    let title = if n == 1 {
+                    let brushes = cx.brush.map_or(0, |b| b.count);
+                    let n = cx.sel.ids.len() + brushes;
+                    let title = if n == 1 && brushes == 0 {
                         let id = *cx.sel.ids.iter().next().unwrap();
                         super::overlay::title(cx.ed, cx.cat, id)
                     } else {
@@ -831,7 +857,7 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                         _ => {}
                     }
                     ui.separator();
-                    for c in [Cmd::Duplicate, Cmd::Copy, Cmd::Replace, Cmd::SameModel, Cmd::InRadius] {
+                    for c in [Cmd::Duplicate, Cmd::Copy, Cmd::Cut, Cmd::Replace, Cmd::SameModel, Cmd::InRadius] {
                         let ok = cmds::enabled(c, true, n, if matches!(single(cx), Single::Prop(..)) || n > 1 { n } else { 0 });
                         close |= cmd_item(ui, icons, c, ok, &mut out);
                     }
@@ -1027,6 +1053,11 @@ pub fn float_bar(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: &Camera
             lo = lo.min(p.lo);
             hi = hi.max(p.hi);
         }
+    }
+    if let Some(v) = cx.brush.filter(|v| v.count > 0) {
+        let (a, b) = (Vec3::from_array(scene::to_bevy(v.lo)), Vec3::from_array(scene::to_bevy(v.hi)));
+        lo = lo.min(a.min(b));
+        hi = hi.max(a.max(b));
     }
     if lo.x > hi.x {
         return;
@@ -2026,236 +2057,6 @@ pub fn confirm_delete(ctx: &egui::Context, u: &mut UiState, actions: &mut Action
     });
     if done {
         u.extra.confirm_delete = None;
-    }
-}
-
-// ------------------------------------------------------------------------------------------ command palette
-
-enum PalItem {
-    Cmd(Cmd),
-    Online(crate::collab::room::Pick, &'static str),
-    Place(String),
-    Bookmark(String),
-    Setting(&'static str),
-    Model(String),
-    Thing(u64),
-    Structure(String),
-    Mode(crate::modes::Mode),
-}
-
-const SETTING_WORDS: &[(&str, &str)] = &[
-    ("Кадры в секунду, синхронизация", "fps кадры частота vsync"),
-    ("Дальность прорисовки", "дальность туман прорисовка"),
-    ("Чувствительность мыши", "мышь чувствительность инверсия"),
-    ("Скорость полёта и разгон", "полёт скорость разгон камера"),
-    ("Поле зрения", "fov обзор угол"),
-    ("Размер интерфейса", "масштаб шрифт интерфейс крупнее"),
-    ("Значки сущностей", "значки иконки маркеры"),
-    ("Автокопия", "автосохранение автокопия"),
-    ("Клавиши: как в Hammer", "hammer горячие клавиши раскладка"),
-    ("Разброс при расстановке", "разброс случайно поворот размер копия"),
-];
-
-/// Every word of the query starts some word of the text; better when they start the label.
-/// In English the label and words are matched as shown too, so either language finds a command.
-fn score(q: &[String], label: &str, words: &str) -> Option<i32> {
-    let ru = score_in(q, label, words);
-    if !crate::lang::en() {
-        return ru;
-    }
-    ru.max(score_in(q, &crate::lang::tr(label), &crate::lang::tr(words)))
-}
-
-fn score_in(q: &[String], label: &str, words: &str) -> Option<i32> {
-    let l = label.to_lowercase();
-    let w = words.to_lowercase();
-    let lw: Vec<&str> = l.split(|c: char| !c.is_alphanumeric()).filter(|x| !x.is_empty()).collect();
-    let ww: Vec<&str> = w.split(|c: char| !c.is_alphanumeric()).filter(|x| !x.is_empty()).collect();
-    let mut s = 0;
-    for t in q {
-        if lw.iter().any(|x| x.starts_with(t.as_str())) {
-            s += 10;
-        } else if ww.iter().any(|x| x.starts_with(t.as_str())) {
-            s += 6;
-        } else if t.chars().count() >= 3 && (l.contains(t.as_str()) || w.contains(t.as_str())) {
-            s += 2;
-        } else {
-            return None;
-        }
-    }
-    if l.starts_with(q.first().map(|x| x.as_str()).unwrap_or("")) {
-        s += 3;
-    }
-    Some(s)
-}
-
-pub fn palette(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, ready: bool) {
-    let Some(pal) = u.extra.palette.as_mut() else { return };
-    let q: Vec<String> = pal.query.to_lowercase().split_whitespace().map(|s| s.to_string()).collect();
-    let (sel_n, props) = (cx.sel.ids.len(), cx.sel.ids.iter().filter(|id| cx.ed.doc.get(**id).and_then(scene::prop_model).is_some()).count());
-    let mut items: Vec<(i32, PalItem, String, String, bool)> = Vec::new();
-    for d in cmds::DEFS {
-        let n = if sel_n == 0 && cmds::brush_verb(d.cmd) { cx.brush.map_or(0, |b| b.count) } else { sel_n };
-        let ok = cmds::enabled(d.cmd, ready, n, props);
-        let sc = if q.is_empty() { Some(0) } else { score(&q, d.label, d.words) };
-        if let Some(s) = sc {
-            // a tool of another mode is found too, and taking it switches there
-            let label = match crate::modes::home_of_cmd(cx.view.mode, d.cmd) {
-                Some(m) => format!("{} — переключиться в режим «{}»", d.label, m.def().label),
-                None => d.label.to_string(),
-            };
-            items.push((s + if ok { 1 } else { -5 }, PalItem::Cmd(d.cmd), label, cmds::keys_text(d.cmd, cx.settings), ok));
-        }
-    }
-    for m in crate::modes::MODES {
-        if m.mode == cx.view.mode {
-            continue;
-        }
-        let words = crate::mouse::words(&format!("режим работа {} {}", m.words, m.about));
-        if let Some(s) = if q.is_empty() { None } else { score(&q, m.label, &words) } {
-            items.push((s + 2, PalItem::Mode(m.mode), format!("Переключиться в режим «{}»", m.label), m.mode.key_text(), true));
-        }
-    }
-    if !q.is_empty() {
-        crate::collab::room::menu_items(ctx, |mark, text, enabled, tip, pick| {
-            let label = format!("Онлайн → {text}");
-            let words = format!("править вместе общая правка сеть {tip}");
-            if let Some(s) = score(&q, &label, &words) {
-                items.push((s + if enabled { 1 } else { -5 }, PalItem::Online(pick, mark), label, String::new(), enabled));
-            }
-        });
-        for (key, _, _) in &cx.places.0 {
-            let l = crate::place_label(key);
-            if let Some(s) = score(&q, l, "место перелететь телепорт") {
-                items.push((s, PalItem::Place(key.clone()), format!("Место: {l}"), String::new(), true));
-            }
-        }
-        for b in &u.extra.bookmarks {
-            crate::lang::keep(&b.name);
-            if let Some(s) = score(&q, &b.name, "закладка вид камера") {
-                items.push((s, PalItem::Bookmark(b.name.clone()), format!("Закладка: {}", b.name), String::new(), true));
-            }
-        }
-        for (l, w) in SETTING_WORDS {
-            if let Some(s) = score(&q, l, w) {
-                items.push((s - 1, PalItem::Setting(l), format!("Настройка: {l}"), String::new(), true));
-            }
-        }
-        if let Ok(id) = pal.query.trim().trim_start_matches('№').parse::<u64>() {
-            if cx.ed.doc.get(id).is_some() && cx.ed.doc.is_point(id) {
-                items.push((50, PalItem::Thing(id), format!("№{id}: {}", super::overlay::title(cx.ed, cx.cat, id)), String::new(), true));
-            }
-        }
-        if let Some(cat) = cx.cat {
-            for n in cat.structures.keys() {
-                crate::lang::keep(n);
-                if let Some(s) = score(&q, n, "постройка блоки здание имя") {
-                    items.push((s, PalItem::Structure(n.clone()), format!("Постройка: {n}"), String::new(), ready));
-                }
-            }
-            let qs = pal.query.trim().to_lowercase();
-            if qs.chars().count() >= 2 {
-                if pal.models.0 != qs {
-                    let found: Vec<String> = cat.search(&qs, "", "", false).into_iter().take(8).map(|i| i.path.clone()).collect();
-                    pal.models = (qs.clone(), found);
-                }
-                for m in &pal.models.1 {
-                    items.push((1, PalItem::Model(m.clone()), format!("Поставить: {}", cat.display(m)), String::new(), ready));
-                }
-            }
-        }
-    }
-    items.sort_by(|a, b| b.0.cmp(&a.0));
-    items.truncate(14);
-    if pal.cur >= items.len() {
-        pal.cur = items.len().saturating_sub(1);
-    }
-    let (down, up, enter, esc) = ctx.input(|i| (i.key_pressed(egui::Key::ArrowDown), i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
-    if down {
-        pal.cur = (pal.cur + 1).min(items.len().saturating_sub(1));
-    }
-    if up {
-        pal.cur = pal.cur.saturating_sub(1);
-    }
-    let mut chosen: Option<usize> = enter.then_some(pal.cur);
-    let mut close = esc;
-    let fresh = std::mem::take(&mut pal.fresh);
-    let cur = pal.cur;
-    egui::Window::new("Найти команду").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("palette")).order(egui::Order::Foreground).title_bar(false).collapsible(false).resizable(false).fixed_size([540.0, 10.0]).anchor(egui::Align2::CENTER_TOP, vec2(0.0, 70.0)).show(ctx, |ui| {
-        let pal = u.extra.palette.as_mut().unwrap();
-        let r = ui.add(egui::TextEdit::singleline(&mut pal.query).hint_text("что сделать или найти: «на землю», «ночь», «хутор», «бочка», «№1234»").desired_width(f32::INFINITY));
-        if fresh {
-            r.request_focus();
-        }
-        if r.changed() {
-            pal.cur = 0;
-        }
-        ui.add_space(4.0);
-        for (k, (_, item, label, keys, ok)) in items.iter().enumerate() {
-            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
-            if let PalItem::Online(_, mark) = item {
-                theme::mark(ctx, format!("palette:together:{mark}"), rect);
-            }
-            if k == cur {
-                ui.painter().rect_filled(rect, 3, ACCENT_BG);
-            } else if resp.hovered() {
-                ui.painter().rect_filled(rect, 3, SURFACE);
-            }
-            ui.painter().text(rect.left_center() + vec2(8.0, 0.0), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(13.5), if *ok { TEXT } else { TEXT_FAINT });
-            if !keys.is_empty() {
-                ui.painter().text(rect.right_center() - vec2(8.0, 0.0), egui::Align2::RIGHT_CENTER, keys, egui::FontId::proportional(11.5), TEXT_DIM);
-            }
-            if resp.clicked() {
-                chosen = Some(k);
-            }
-        }
-        if items.is_empty() {
-            ui.label(theme::dim("Ничего не нашлось."));
-        }
-        ui.label(theme::faint("↑ ↓ — выбрать, Enter — сделать, Esc — закрыть"));
-    });
-    if let Some(k) = chosen {
-        if let Some((_, it, _, _, ok)) = items.into_iter().nth(k) {
-            if ok {
-                match it {
-                    PalItem::Cmd(c) => {
-                        match crate::modes::home_of_cmd(cx.view.mode, c) {
-                            // the switch puts down whatever is in hand, so the tool is taken after it
-                            Some(m) => {
-                                u.mode_req = Some(m);
-                                u.mode_then = Some(c);
-                            }
-                            None => u.extra.cmds.push(c),
-                        }
-                    }
-                    PalItem::Online(pick, _) => crate::collab::room::choose(ctx, pick),
-                    PalItem::Mode(m) => u.mode_req = Some(m),
-                    PalItem::Place(key) => cx.actions.push(Action::Teleport { name: Some(key) }),
-                    PalItem::Bookmark(n) => cx.actions.push(Action::Bookmark { save: None, go: Some(n), delete: None }),
-                    PalItem::Structure(n) => cx.actions.push(Action::Brush(crate::brushes::BrushReq { op: "select_named".into(), name: Some(n), ..Default::default() })),
-                    PalItem::Setting(l) => {
-                        if l.contains("Hammer") {
-                            u.extra.keys_open = true;
-                        } else {
-                            u.settings_open = true;
-                        }
-                    }
-                    PalItem::Model(m) => {
-                        u.tool = Tool::Place(m);
-                        u.tab = Tab::Browser;
-                        u.browser.source = browser::Source::Catalog;
-                    }
-                    PalItem::Thing(id) => {
-                        cx.actions.push(Action::Select { ids: Some(vec![id]), add: false, remove: false, toggle: false, clear: false, min: None, max: None, exact: false });
-                        cx.actions.push(Action::Focus { ids: Some(vec![id]) });
-                    }
-                }
-                close = true;
-            }
-        }
-    }
-    if close {
-        u.extra.palette = None;
     }
 }
 

@@ -195,7 +195,7 @@ pub fn default_swatch(pal: &Palette, under: &[(String, Vec<f64>, Vec<f64>)]) -> 
             .sum()
     };
     let green = |s: &crate::paint::Swatch| s.rgb[1] - (s.rgb[0] + s.rgb[2]) / 2.0;
-    pal.swatches.iter().max_by(|a, b| score(a).total_cmp(&score(b)).then(green(b).total_cmp(&green(a)))).map(|s| s.tex.clone())
+    pal.paired().max_by(|a, b| score(a).total_cmp(&score(b)).then(green(b).total_cmp(&green(a)))).map(|s| s.tex.clone())
 }
 
 /// What clicking `pts` on the ground with «Тропа» and pressing «Проложить тропу» does, with the card's width set to
@@ -296,6 +296,13 @@ fn lay(world: &mut World) {
     let mut note: Option<String> = bare;
     let mut replaced: Vec<String> = Vec::new();
     let band = width / 2.0 + 128.0;
+    // each side of the path is seen from its middle line
+    let walls = {
+        let reach = width / 2.0 + (width / 2.0).max(64.0);
+        let lo = samples.iter().fold([f64::MAX; 2], |b, v| [b[0].min(v[0] - reach), b[1].min(v[1] - reach)]);
+        let hi = samples.iter().fold([f64::MIN; 2], |b, v| [b[0].max(v[0] + reach), b[1].max(v[1] + reach)]);
+        crate::blockwall::near(world, lo, hi)
+    };
     let touched = world.resource_scope(|_, mut t: Mut<Terrain>| {
         let (mut shaped, mut tinted) = (BTreeSet::new(), BTreeSet::new());
         let surf_v: Vec<usize> = surf.iter().copied().collect();
@@ -309,7 +316,7 @@ fn lay(world: &mut World) {
                     .map(|v| {
                         let (d, i) = nearest(&samples, v[0], v[1]);
                         let reach = width / 2.0 + (width / 2.0).max(64.0);
-                        (d < reach && (v[2] - goal[i]).abs() < band && !crate::sculpt::covered(&t, &surf_v, pi, *v, goal[i])).then_some((d, i))
+                        (d < reach && (v[2] - goal[i]).abs() < band && !crate::sculpt::covered(&t, &surf_v, pi, *v, goal[i]) && walls.as_ref().is_none_or(|w| w.open(samples[i], *v))).then_some((d, i))
                     })
                     .collect()
             })
@@ -497,7 +504,7 @@ pub fn card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi) {
         if t.path_pick {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(prop::GAP, prop::GAP);
-                for (k, (tex, name)) in t.swatches.clone().iter().enumerate() {
+                for (k, (tex, name)) in t.paired.clone().iter().enumerate() {
                     let (r, resp) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
                     if let Some(id) = t.thumbs.get(&ctx, tex) {
                         ui.painter().image(id, r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
@@ -569,8 +576,8 @@ mod tests {
             built: true,
             pairs: vec![crate::paint::Pair { mat: "F".into(), a: "dirt".into(), b: "grass".into() }],
             swatches: vec![
-                crate::paint::Swatch { tex: "dirt".into(), name: "земля".into(), rgb: [0.4, 0.3, 0.2] },
-                crate::paint::Swatch { tex: "grass".into(), name: "трава".into(), rgb: [0.2, 0.5, 0.2] },
+                crate::paint::Swatch { tex: "dirt".into(), name: "земля".into(), rgb: [0.4, 0.3, 0.2], mat: None },
+                crate::paint::Swatch { tex: "grass".into(), name: "трава".into(), rgb: [0.2, 0.5, 0.2], mat: None },
             ],
             ..Default::default()
         };
@@ -587,9 +594,9 @@ mod tests {
                 crate::paint::Pair { mat: "G".into(), a: "dirt".into(), b: "gravel".into() },
             ],
             swatches: vec![
-                crate::paint::Swatch { tex: "dirt".into(), name: "земля".into(), rgb: [0.4, 0.3, 0.2] },
-                crate::paint::Swatch { tex: "dirt2".into(), name: "земля 2".into(), rgb: [0.42, 0.31, 0.2] },
-                crate::paint::Swatch { tex: "gravel".into(), name: "гравий".into(), rgb: [0.6, 0.6, 0.6] },
+                crate::paint::Swatch { tex: "dirt".into(), name: "земля".into(), rgb: [0.4, 0.3, 0.2], mat: None },
+                crate::paint::Swatch { tex: "dirt2".into(), name: "земля 2".into(), rgb: [0.42, 0.31, 0.2], mat: None },
+                crate::paint::Swatch { tex: "gravel".into(), name: "гравий".into(), rgb: [0.6, 0.6, 0.6], mat: None },
             ],
             ..Default::default()
         };

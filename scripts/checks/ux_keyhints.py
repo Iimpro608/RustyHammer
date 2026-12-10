@@ -89,6 +89,7 @@ def shape_armed():
 
 
 # the strip's by-points tiles and what each starts to draw
+WAYS = {'tool.cut': ('build.opening', 'tool.cutout', 'tool.hole', 'tool.shapecut', 'tool.modelcut')}
 POINTS = {'build.fence_points': 'fence', 'ground.road_points': 'road', 'water.points': 'water', 'ground.flat_points': 'flat'}
 
 
@@ -445,7 +446,8 @@ for n, code in ((2, 'models'), (3, 'blocks')):
         for t, k in want.items():
             dc, _ = effect(f'mode:tool:{t}', 'click', k, mode_base)
             dk, _ = effect(f'mode:tool:{t}', 'key', k, mode_base)
-            took = dk.get('row') == t or (t in POINTS and dk.get('points') == POINTS[t])
+            # «Проём / вырез» is one tile for several ways: the row in hand is the way used last
+            took = dk.get('row') == t or dk.get('row') in WAYS.get(t, ()) or (t in POINTS and dk.get('points') == POINTS[t])
             e.check(dc is not None and dk == dc and took, f'«{code}» [{k}]: the number takes «{t}» as the click does (click {dc}, key {dk})')
 e.check(seen.get('models') != seen.get('blocks') and 'tool.move' in seen.get('models', {}) and 'tool.move' not in seen.get('blocks', {}),
         f'the number caps change with the mode (models {seen.get("models")}, blocks {seen.get("blocks")})')

@@ -424,6 +424,12 @@ pub static ENTRIES: &[Entry] = &[
         &["Esc — закрыть окно"],
     ),
     e(
+        "opt.overlap",
+        "Блоки, которые заходят один в другой или стоят внутри другого: спрятанное обрезается или убирается, снаружи всё как было.",
+        &["Нажмите — редактор сразу найдёт такие места и покажет их в панели справа.", "У каждого вида — «Показать», «Исправить это место» и «Исправить все».", "Каждое исправление — один шаг отмены."],
+        &["{key:edit.undo} — вернуть как было"],
+    ),
+    e(
         "opt.hidden",
         "Стороны блоков, которых игрок не увидит ни с какой точки, закрашиваются «пустотой»: игра их не рисует.",
         &["Нажмите — редактор сразу найдёт такие стороны и покажет их в панели справа.", "Стрелками в панели пройдите по ним, «Показать» приведёт камеру.", "«Закрасить» — одним шагом отмены."],
@@ -493,7 +499,7 @@ pub fn items() -> Vec<Item> {
     let mut v = vec![Item { id: SELECT, group: None, cmd: Cmd::ToolSelect, icon: Icon::Select, label: "Двигать (Выбор)", mode: None }];
     // «Оптимизация» is not on the strip of «Всё», but its tools are still looked up here
     for g in Group::ALL.into_iter().chain([Group::Opt]) {
-        v.extend(toolgroups::of(g).map(Item::of));
+        v.extend(toolgroups::each(g).map(Item::of));
     }
     // mechanisms are made from the card of selected blocks, not with a tool of their own: «Показать» takes
     // the selecting tool
@@ -677,7 +683,7 @@ fn window(ctx: &egui::Context, u: &mut UiState, g: &mut GuideUi, s: &Settings, r
                 if b.clicked() {
                     g.keys = !g.keys;
                 }
-                let b = ui.button("Обучение по шагам").on_hover_text("Короткие уроки: каждый — одна вещь руками, на своей учебной карте");
+                let b = ui.button("Обучение по шагам").on_hover_text("Уроки по частям: каждый собирает что-то готовое руками, на своей учебной карте");
                 theme::mark(ui.ctx(), "help:lessons", b.rect);
                 if b.clicked() {
                     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("wf_open_lessons"), true));

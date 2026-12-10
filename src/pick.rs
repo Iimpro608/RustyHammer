@@ -35,7 +35,11 @@ pub struct Bvh {
 #[derive(Clone, Copy, Debug)]
 pub struct Hit {
     pub t: f32,
+    /// Facing the ray's origin.
     pub normal: Vec3,
+    /// The triangle's wound front faces along the ray: against a hit whose front faces the ray, one side is
+    /// going into a solid and the other coming out.
+    pub along: bool,
 }
 
 const LEAF: usize = 4;
@@ -200,7 +204,7 @@ impl Core {
                         if t < best_t && t > 1e-4 {
                             best_t = t;
                             let nrm = (tri[1] - tri[0]).cross(tri[2] - tri[0]).normalize_or_zero();
-                            best = Some(Hit { t, normal: if nrm.dot(d) > 0.0 { -nrm } else { nrm } });
+                            best = Some(Hit { t, normal: if nrm.dot(d) > 0.0 { -nrm } else { nrm }, along: nrm.dot(d) > 0.0 });
                         }
                     }
                 }
@@ -298,7 +302,8 @@ pub fn ray_model(bvh: &Bvh, world_from_local: &Mat4, o: Vec3, d: Vec3, max_t: f3
     // t stays comparable because the local direction is not renormalised
     let h = bvh.ray(lo, ld, max_t)?;
     let n = world_from_local.inverse().transpose().transform_vector3(h.normal).normalize_or_zero();
-    Some(Hit { t: h.t, normal: n })
+    // a mirroring placement turns the winding over
+    Some(Hit { t: h.t, normal: n, along: h.along != (world_from_local.determinant() < 0.0) })
 }
 
 /// World-space box of a local box under a transform.

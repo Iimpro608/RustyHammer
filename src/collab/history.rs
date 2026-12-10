@@ -211,6 +211,7 @@ pub fn label(key: &NetKey, st: &NetState) -> String {
         (NetKey::World(k), _) => format!("настройка мира «{k}»"),
         (NetKey::Aside(_), _) => "группы".into(),
         (NetKey::Cordons, _) => "области сборки".into(),
+        (NetKey::Ground(_), _) => "рельеф".into(),
     }
 }
 

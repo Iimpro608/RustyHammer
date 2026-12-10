@@ -86,6 +86,8 @@ pub struct Baked {
     pub pages: Vec<Vec<u32>>,
     pub faces: Vec<LmFace>,
     by_mat: HashMap<String, Vec<usize>>,
+    /// Materials the build holds without a lightmap on any face (water, sky): the game lights them itself.
+    no_lightmap: HashSet<String>,
     /// Displacement vertex positions (rounded) → (displacement, u, v); a point on the edge between two
     /// displacements is a vertex of both.
     disp_at: HashMap<[i32; 3], DispAt>,
@@ -226,6 +228,7 @@ impl Baked {
             by_mat.entry(canon_material(bsp.material(f))).or_default().push(faces.len());
             faces.push(lf);
         }
+        let no_lightmap = set.faces.iter().map(|f| canon_material(bsp.material(f))).filter(|m| !by_mat.contains_key(m)).collect();
         // displacements: vertex positions as the engine builds them, corner 0 at the start position
         let mut disp_at: HashMap<[i32; 3], DispAt> = HashMap::new();
         let mut disps = Vec::new();
@@ -263,7 +266,7 @@ impl Baked {
         }
         let static_props = bsp.static_props.iter().map(|p| (p.model.to_ascii_lowercase(), key3(sv(p.origin)))).collect();
         let light_origins = set.worldlights.iter().filter(|l| matches!(l.kind, LightType::Point | LightType::Spot)).map(|l| key3(sv(l.origin))).collect();
-        Ok(Baked { path: path.to_path_buf(), built, bsp, pages, faces, by_mat, disp_at, disps, static_props, light_origins, luxels })
+        Ok(Baked { path: path.to_path_buf(), built, bsp, pages, faces, by_mat, no_lightmap, disp_at, disps, static_props, light_origins, luxels })
     }
 
     pub fn set(&self) -> &LightSet {
@@ -356,6 +359,8 @@ fn area(p: &Poly) -> f32 {
 }
 
 const EPS: f32 = 0.05;
+/// uv_b of a surface the build has, but without a lightmap; wf.wgsl gives it the fast light, unhatched.
+const NO_LIGHTMAP: [f32; 2] = [-2.0, -2.0];
 
 impl Baked {
     /// Re-cuts a world mesh along the compiled faces so every piece samples its own lightmap, as in game.
@@ -369,6 +374,7 @@ impl Baked {
             .get(&canon_material(material))
             .map(|v| v.iter().copied().filter(|&i| overlap(&self.faces[i], lo, hi)).collect())
             .unwrap_or_default();
+        let no_lightmap = self.no_lightmap.contains(&canon_material(material));
         let mut unbaked_planes: HashSet<[i32; 4]> = HashSet::new();
         let tris = m.idx.chunks_exact(3);
         for t in tris {
@@ -396,6 +402,11 @@ impl Baked {
                     }
                 }
             };
+            if no_lightmap {
+                let poly: Poly = vec![(p[0], Vec3::X), (p[1], Vec3::Y), (p[2], Vec3::Z)];
+                emit(&poly, &|_, _| NO_LIGHTMAP, &mut out);
+                continue;
+            }
             // displacement: all three corners on the same compiled displacement
             // the one all three share: corners on a border between two belong to both
             let dl = [self.disp_lookup(p[0]), self.disp_lookup(p[1]), self.disp_lookup(p[2])];
@@ -922,6 +933,60 @@ mod tests {
         assert_eq!(canon_material("Nature/BlendGrass"), "nature/blendgrass");
     }
 
+    fn empty_build(no_lightmap: &[&str]) -> Baked {
+        let bsp = Bsp {
+            version: 20,
+            map_revision: 0,
+            flags: 0,
+            planes: vec![],
+            texinfo: vec![],
+            texdata: vec![],
+            verts: vec![],
+            edges: vec![],
+            surfedges: vec![],
+            disps: vec![],
+            disp_verts: vec![],
+            models: vec![],
+            nodes: vec![],
+            leafs: vec![],
+            ldr: None,
+            hdr: None,
+            entities: vec![],
+            static_props: vec![],
+            vhv: HashMap::new(),
+        };
+        Baked {
+            path: PathBuf::new(),
+            built: None,
+            bsp,
+            pages: vec![],
+            faces: vec![],
+            by_mat: HashMap::new(),
+            no_lightmap: no_lightmap.iter().map(|m| canon_material(m)).collect(),
+            disp_at: HashMap::new(),
+            disps: vec![],
+            static_props: HashSet::new(),
+            light_origins: HashSet::new(),
+            luxels: 0,
+        }
+    }
+
+    #[test]
+    fn water_of_the_build_is_drawn_unhatched() {
+        // vbsp names the water after the cubemap it took: maps/<map>/nature/water_coast01_-3182_-47_60, all its
+        // faces SURF_NOLIGHT (texinfo flags 0x3408), none with a lightmap
+        let b = empty_build(&["maps/obschaya_karta_c294/nature/water_coast01_-3182_-47_60"]);
+        let m = MeshIn { pos: vec![[0.0, -41.5, 0.0], [512.0, -41.5, 0.0], [0.0, -41.5, -512.0]], nrm: vec![[0.0, 1.0, 0.0]; 3], uv: vec![[0.0, 0.0]; 3], col: None, idx: vec![0, 1, 2] };
+        let out = b.cut(&m, "nature/water_coast01");
+        assert_eq!(out.uv_b.len(), 3);
+        assert!(out.uv_b.iter().all(|u| *u == NO_LIGHTMAP), "{:?}", out.uv_b);
+        assert_eq!((out.unbaked_area, out.unbaked_faces), (0.0, 0));
+        // a block the build does not have is still told apart: hatched, not taken for water
+        let out = b.cut(&m, "brick/wall");
+        assert!(out.uv_b.iter().all(|u| *u != NO_LIGHTMAP && u[0] < 0.0), "{:?}", out.uv_b);
+        assert!(out.unbaked_area > 0.0);
+    }
+
     #[test]
     fn fifty_percent_falloff() {
         let get = |k: &str| match k {
@@ -935,6 +1000,33 @@ mod tests {
         let at = |d: f32| 1.0 / (l.attn[0] + l.attn[1] * d + l.attn[2] * d * d);
         // vrad scales the curve so it is 1/2 at the fifty-percent distance
         assert!((at(128.0) - 0.5).abs() < 1e-3, "{:?}", l.attn);
+    }
+
+    #[test]
+    fn pier_lamp_matches_the_world_light_vrad_wrote() {
+        // a street lamp of obschaya_karta and its world light in the c294 build (lump 15)
+        let get = |k: &str| match k {
+            "origin" => Some("-2757 -177 137.46".to_string()),
+            "_light" => Some("255 195 143 700".to_string()),
+            "_quadratic_attn" => Some("1".to_string()),
+            "_fifty_percent_distance" => Some("94".to_string()),
+            "_zero_percent_distance" => Some("315".to_string()),
+            "_hardfalloff" => Some("1".to_string()),
+            _ => None,
+        };
+        let l = parse_light(1, "light", &get).unwrap();
+        for (a, b) in l.intensity.to_array().iter().zip([2.745098f32, 1.5214078, 0.76896894]) {
+            assert!((a - b).abs() < 1e-4, "{:?}", l.intensity);
+        }
+        for (a, b) in l.attn.iter().zip([0.08153756f32, 0.0010147946, 0.00020632318]) {
+            assert!((a - b).abs() < 1e-6 + b * 1e-3, "{:?}", l.attn);
+        }
+        assert_eq!(l.fade, (259.75, 315.0));
+        // straight under it on the deck, 112 units down: 0.62 before shadows, the value the fast view shows
+        let deck = l.at(bv(Vec3::new(-2757.0, -177.0, 25.46)), Vec3::Y);
+        assert!((crate::litcheck::lum(deck) - 0.63).abs() < 0.02, "{deck:?}");
+        // past the zero-percent distance nothing
+        assert_eq!(l.at(bv(Vec3::new(-2757.0, -177.0 - 320.0, 137.46)), Vec3::Z), Vec3::ZERO);
     }
 }
 

@@ -480,6 +480,40 @@ pub fn move_face(text: &str, side: usize, dist: f64) -> Option<String> {
     whole.then_some(out)
 }
 
+/// Sides whose face looks along `n`, within about a degree.
+pub fn facing(text: &str, n: [f64; 3]) -> Vec<usize> {
+    let Some(solid) = parse(text) else { return Vec::new() };
+    let (faces, _) = crate::brush::solid_faces(&solid);
+    let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-9);
+    faces.iter().filter(|f| (f.normal[0] as f64 * n[0] + f.normal[1] as f64 * n[1] + f.normal[2] as f64 * n[2]) / l > 0.9998).map(|f| f.side_index).collect()
+}
+
+/// The solid with every side that faces `n` pushed `dist` units along `n`. An outline edge split into two
+/// nearly parallel sides moves as one: pushed alone, either would be cut away by the other.
+/// None when no side faces `n`, or when a side would lose its face.
+pub fn push_out(text: &str, n: [f64; 3], dist: f64) -> Option<String> {
+    let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-9);
+    let n = [n[0] / l, n[1] / l, n[2] / l];
+    let facing = facing(text, n);
+    if facing.is_empty() {
+        return None;
+    }
+    let sides = side_kvs(text);
+    let mut out = text.to_string();
+    for &side in &facing {
+        let plane = sides.get(side)?.iter().find(|(k, _)| k == "plane")?.1.clone();
+        let pts = plane_points(&format!("\"plane\" \"{plane}\""));
+        if pts.len() != 3 {
+            return None;
+        }
+        let moved: Vec<String> = pts.iter().map(|p| format!("({} {} {})", fmt(p[0] + n[0] * dist, 3), fmt(p[1] + n[1] * dist, 3), fmt(p[2] + n[2] * dist, 3))).collect();
+        out = set_side(&out, side, &[("plane", moved.join(" "))]);
+    }
+    let after = parse(&out)?;
+    let (faces, _) = crate::brush::solid_faces(&after);
+    (0..sides.len()).all(|i| faces.iter().any(|f| f.side_index == i && f.verts.len() >= 3)).then_some(out)
+}
+
 pub fn has_disp(text: &str) -> bool {
     text.lines().any(|l| l.trim() == "dispinfo")
 }
@@ -546,6 +580,41 @@ mod tests {
             assert!((0..3).all(|k| p[k].abs() < 1e-9 || (p[k] - size[k]).abs() < 1e-9), "{corners:?}");
         }
         assert!(parse(&t).is_some());
+    }
+
+    #[test]
+    fn an_edge_split_in_two_moves_out_as_one() {
+        // the west edge is two sides a tenth of a degree apart
+        let side = |p: &str| format!("	side
+	{{
+		\"id\" \"1\"
+		\"plane\" \"{p}\"
+		\"material\" \"A\"
+		\"uaxis\" \"[1 0 0 0] 0.25\"
+		\"vaxis\" \"[0 -1 0 0] 0.25\"
+	}}
+");
+        let planes = [
+            "(0 0 16) (0 512 16) (512 512 16)",
+            "(0 0 0) (512 0 0) (512 512 0)",
+            "(0 512 16) (0 256 16) (0 256 0)",
+            "(0 256 16) (0.5 0 16) (0.5 0 0)",
+            "(0.5 0 16) (512 0 16) (512 0 0)",
+            "(512 0 16) (512 512 16) (512 512 0)",
+            "(512 512 16) (0 512 16) (0 512 0)",
+        ];
+        let t = format!("solid
+{{
+	\"id\" \"9\"
+{}}}
+", planes.iter().map(|p| side(p)).collect::<String>());
+        let (faces, _) = crate::brush::solid_faces(&parse(&t).unwrap());
+        assert_eq!(faces.len(), 7);
+        assert_eq!(facing(&t, [-1.0, 0.0, 0.0]), vec![2, 3]);
+        assert!(move_face(&t, 2, 12.0).is_none());
+        let out = push_out(&t, [-1.0, 0.0, 0.0], 12.0).expect("both sides move");
+        assert!(out.contains("(-12 512 16) (-12 256 16) (-12 256 0)") && out.contains("(-12 256 16) (-11.5 0 16) (-11.5 0 0)"), "{out}");
+        assert!(push_out(&t, [0.0, 0.7, 0.7], 4.0).is_none());
     }
 
     #[test]

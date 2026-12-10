@@ -4669,6 +4669,18 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let Some(id) = r.brush else { return Err("close_gap: give brush".into()) };
             let gaps = crate::gaps::current(world);
             let Some(g) = crate::gaps::widest(&gaps, id).cloned() else { return Err("У этой плиты щели нет: она уже стоит вплотную".into()) };
+            let (text, owner) = {
+                let ed = world.resource::<Editor>();
+                let (Some(t), Some(o)) = (ed.doc.solid(id), ed.doc.solid_owner(id)) else { return Err(format!("{id}: no such brush")) };
+                (t.to_string(), o.clone())
+            };
+            // an edge made of several near-parallel sides (a floor cut from an outline) goes out whole
+            if brushedit::facing(&text, g.normal()).len() > 1 {
+                let Some(out) = brushedit::push_out(&text, g.normal(), g.width) else { return Err(crate::refusal::LOST_SIDE.into()) };
+                let (ids, parts) = apply_hand_edit(world, "Грань блока", vec![(id, Some(out), owner)], &[id])?;
+                select(world, ids.clone(), false, Some(ids[0]), None);
+                return Ok(with_release(info(world)?, parts));
+            }
             op(world, BrushReq { op: "face_move".into(), brush: Some(id), normal: Some(g.normal()), dist: Some(g.width), ..Default::default() })
         }
         "face_move" | "face_toward" => {

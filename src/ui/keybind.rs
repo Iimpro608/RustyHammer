@@ -14,7 +14,7 @@ use crate::settings::Settings;
 
 /// Groups of the list: title and the id prefixes of the commands in it. Every command is in exactly one.
 pub const GROUPS: &[(&str, &[&str])] = &[
-    ("Инструменты", &["tool.", "build."]),
+    ("Инструменты", &["tool.", "build.", "face."]),
     ("Группы инструментов", &["group."]),
     ("Выбранное", &["sel."]),
     ("Блоки", &["brush."]),

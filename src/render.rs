@@ -41,6 +41,9 @@ pub struct WfParams {
     /// z: 1 = layer 2 normal map bound in tex7 (2-layer `PBR_Brush` blend with relief on),
     /// w: DX12 PBR parallax depth in UV space (> 0 = opaque POM on the heights `motion.w` names, `anim.w` center; 0 = flat)
     pub pbr: Vec4,
+    /// `$blendmodulatetexture` (tex9) read at (u, v, 1)·xyz of these two rows; `bma.w` 1 = on (`heightmix`)
+    pub bma: Vec4,
+    pub bmb: Vec4,
 }
 
 #[derive(Asset, TypePath, AsBindGroup, Clone, Debug)]
@@ -83,6 +86,9 @@ pub struct WfMaterial {
     /// DX12 preview layer 2 MRAO map (linear, 2-layer `PBR_Brush`); default neutral when unused.
     #[texture(17)]
     pub tex8: Handle<Image>,
+    /// Blend modulation texture (linear, red = half width of the turn, green = where it turns); white when unused.
+    #[texture(18)]
+    pub tex9: Handle<Image>,
     pub mode: AlphaMode,
 }
 

@@ -276,7 +276,7 @@ pub fn thing_of_class(c: &str, model: bool) -> Thing {
         return Thing::Game;
     }
     // a ladder and a picture are put on a wall with «Строить» and move with the house: picked with the blocks
-    if c == crate::ladder::CLASS || c == crate::ladder::DISMOUNT || c == crate::decal::CLASS {
+    if c == crate::ladder::CLASS || c == crate::ladder::DISMOUNT || c == crate::decal::CLASS || c == crate::decal::POINT {
         return Thing::Block;
     }
     if model {

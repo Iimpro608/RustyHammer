@@ -3,6 +3,7 @@
 //! entity text and the sp_*.vhv files in the pak. Lumps packed by bspzip -compress are LZMA.
 
 use std::collections::HashMap;
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 
 pub const LUMP_ENTITIES: usize = 0;
@@ -255,7 +256,7 @@ impl<'a> Raw<'a> {
         if len == 0 {
             return Ok(Vec::new());
         }
-        let b = self.data.get(off..off + len).ok_or_else(|| format!("lump {i} out of file"))?;
+        let b = self.data.get(off..off.saturating_add(len)).ok_or_else(|| format!("lump {i} out of file"))?;
         if fourcc != 0 { unlzma(b) } else { Ok(b.to_vec()) }
     }
 
@@ -422,14 +423,30 @@ fn read_static_props(raw: &Raw, out: &mut Vec<StaticProp>) -> Result<(), String>
 }
 
 /// Minimal zip reader for the pak lump: central directory, stored and LZMA (method 14) entries.
-fn read_pak_vhv(pak: &[u8]) -> Result<HashMap<String, Vec<u8>>, String> {
+fn read_pak_vhv(file: &mut (impl Read + Seek), base: usize, len: usize) -> Result<HashMap<String, Vec<u8>>, String> {
     let mut out = HashMap::new();
-    if pak.len() < 22 {
+    if len < 22 {
         return Ok(out);
     }
-    let eocd = (0..=pak.len() - 22).rev().take(65_557).find(|&i| u32_at(pak, i) == 0x0605_4b50).ok_or("pak: no end record")?;
-    let count = u16_at(pak, eocd + 10) as usize;
-    let mut p = u32_at(pak, eocd + 16) as usize;
+    let mut read = |off: usize, n: usize| -> Result<Vec<u8>, String> {
+        if off > len || n > len - off {
+            return Err("pak: range outside archive".into());
+        }
+        let pos = base.checked_add(off).ok_or("pak: offset overflow")?;
+        file.seek(SeekFrom::Start(pos as u64)).map_err(|e| e.to_string())?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(n).map_err(|e| e.to_string())?;
+        bytes.resize(n, 0);
+        file.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+        Ok(bytes)
+    };
+    let tail = read(len.saturating_sub(65_557), len.min(65_557))?;
+    let eocd = (0..=tail.len() - 22).rev().find(|&i| u32_at(&tail, i) == 0x0605_4b50).ok_or("pak: no end record")?;
+    let count = u16_at(&tail, eocd + 10) as usize;
+    let start = u32_at(&tail, eocd + 16) as usize;
+    let dir = read(start, u32_at(&tail, eocd + 12) as usize)?;
+    let pak = dir.as_slice();
+    let mut p = 0;
     for _ in 0..count {
         if p + 46 > pak.len() || u32_at(pak, p) != 0x0201_4b50 {
             return Err("pak: bad central directory".into());
@@ -441,18 +458,22 @@ fn read_pak_vhv(pak: &[u8]) -> Result<HashMap<String, Vec<u8>>, String> {
         let xlen = u16_at(pak, p + 30) as usize;
         let clen = u16_at(pak, p + 32) as usize;
         let local = u32_at(pak, p + 42) as usize;
-        let name = String::from_utf8_lossy(&pak[p + 46..p + 46 + nlen]).to_ascii_lowercase().replace('\\', "/");
+        let name = String::from_utf8_lossy(pak.get(p + 46..p + 46 + nlen).ok_or("pak: bad name")?).to_ascii_lowercase().replace('\\', "/");
         p += 46 + nlen + xlen + clen;
         if !(name.starts_with("sp_") && name.ends_with(".vhv")) {
             continue;
         }
-        let lnl = u16_at(pak, local + 26) as usize;
-        let lxl = u16_at(pak, local + 28) as usize;
-        let data = &pak[local + 30 + lnl + lxl..local + 30 + lnl + lxl + csize];
+        let header = read(local, 30)?;
+        let lnl = u16_at(&header, 26) as usize;
+        let lxl = u16_at(&header, 28) as usize;
+        let data = read(local + 30 + lnl + lxl, csize)?;
         let body = match method {
-            0 => data.to_vec(),
+            0 => data,
             14 => {
                 // zip LZMA: version (2), props size (2), props (5), stream
+                if data.len() < 9 {
+                    return Err(format!("{name}: short LZMA header"));
+                }
                 let mut hdr = Vec::with_capacity(13 + data.len());
                 hdr.extend_from_slice(&data[4..9]);
                 hdr.extend_from_slice(&(usize_ as u64).to_le_bytes());
@@ -468,13 +489,68 @@ fn read_pak_vhv(pak: &[u8]) -> Result<HashMap<String, Vec<u8>>, String> {
     Ok(out)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vertex_lighting_uses_archive_relative_offsets() {
+        let name = b"sp_42.vhv";
+        let mut pak = vec![0u8; 30];
+        pak[..4].copy_from_slice(b"PK\x03\x04");
+        pak[26..28].copy_from_slice(&(name.len() as u16).to_le_bytes());
+        pak.extend_from_slice(name);
+        pak.extend_from_slice(b"light");
+        let start = pak.len();
+        pak.resize(start + 46, 0);
+        pak[start..start + 4].copy_from_slice(b"PK\x01\x02");
+        pak[start + 20..start + 24].copy_from_slice(&5u32.to_le_bytes());
+        pak[start + 28..start + 30].copy_from_slice(&(name.len() as u16).to_le_bytes());
+        pak.extend_from_slice(name);
+        let end = pak.len();
+        pak.resize(end + 22, 0);
+        pak[end..end + 4].copy_from_slice(b"PK\x05\x06");
+        pak[end + 10..end + 12].copy_from_slice(&1u16.to_le_bytes());
+        pak[end + 12..end + 16].copy_from_slice(&((end - start) as u32).to_le_bytes());
+        pak[end + 16..end + 20].copy_from_slice(&(start as u32).to_le_bytes());
+        let mut file = vec![0; 1036];
+        file.extend_from_slice(&pak);
+        let mut cur = Cursor::new(file);
+        assert_eq!(read_pak_vhv(&mut cur, 1036, pak.len()).unwrap()["sp_42.vhv"], b"light");
+        assert!(read_pak_vhv(&mut cur, 1036, pak.len() - 1).is_err());
+    }
+}
+
 impl Bsp {
     pub fn open(path: &Path) -> Result<Bsp, String> {
-        let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        Bsp::parse(&data)
+        let err = |e: std::io::Error| format!("{}: {e}", path.display());
+        let mut file = std::io::BufReader::with_capacity(128 * 1024, std::fs::File::open(path).map_err(err)?);
+        let len = file.get_ref().metadata().map_err(err)?.len() as usize;
+        let mut data = vec![0; 1036];
+        file.read_exact(&mut data).map_err(err)?;
+        if &data[..4] != b"VBSP" {
+            return Err("not a VBSP file".into());
+        }
+        // Keep absolute offsets for game lumps. When the archive is last, leave it on disk.
+        let raw = Raw { data: &data };
+        let (po, pl, _, _) = raw.dir(LUMP_PAKFILE);
+        if pl > 0 && po.checked_add(pl).is_none_or(|end| end > len) {
+            return Err("pak out of file".into());
+        }
+        let last = pl > 0 && po >= data.len() && (0..64).filter(|i| *i != LUMP_PAKFILE).all(|i| {
+            let (o, n, _, _) = raw.dir(i);
+            n == 0 || o.checked_add(n).is_some_and(|end| end <= po)
+        });
+        data.resize(if last { po } else { len }, 0);
+        file.read_exact(&mut data[1036..]).map_err(err)?;
+        if last { Self::parse_with_pak(&data, &mut file) } else { Self::parse(&data) }
     }
 
     pub fn parse(data: &[u8]) -> Result<Bsp, String> {
+        Self::parse_with_pak(data, &mut Cursor::new(data))
+    }
+
+    fn parse_with_pak(data: &[u8], file: &mut (impl Read + Seek)) -> Result<Bsp, String> {
         if data.len() < 1036 || &data[0..4] != b"VBSP" {
             return Err("not a VBSP file".into());
         }
@@ -545,7 +621,7 @@ impl Bsp {
         let mut static_props = Vec::new();
         read_static_props(&raw, &mut static_props)?;
         let (po, pl, _, _) = raw.dir(LUMP_PAKFILE);
-        let vhv = if pl > 0 { read_pak_vhv(data.get(po..po + pl).ok_or("pak out of file")?)? } else { HashMap::new() };
+        let vhv = read_pak_vhv(file, po, pl)?;
         Ok(Bsp {
             version,
             map_revision,

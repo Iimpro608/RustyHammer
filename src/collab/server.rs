@@ -295,6 +295,9 @@ struct Core {
     upload: Option<(u32, String, u64)>,
     /// The map's shared content; none when its folder cannot be made.
     store: Option<super::store::Store>,
+    /// People who changed the map or sent it while this server runs: only their «this file is missing here»
+    /// becomes a line of the content list. Someone who only opened the map lacks files nobody asked them for.
+    placers: HashSet<String>,
 }
 
 /// What a server with accounts holds until an owner sends a map.
@@ -737,6 +740,7 @@ impl Core {
             nomap,
             upload: None,
             store,
+            placers: HashSet::new(),
         };
         if core.gate.is_some() {
             let mut h = super::history::History::open(&core.dir.join("history"))?;
@@ -1387,9 +1391,14 @@ impl Core {
             }
             return self.send(id, &ToClient::Ack { op, seq: self.seq });
         }
-        if let Err((why, text)) = self.commit(Some((id, &p)), &session, op, mine, user, None) {
-            let f = facts(&self.doc, &items);
-            self.send(id, &ToClient::Reject { op, why, text, facts: f });
+        match self.commit(Some((id, &p)), &session, op, mine, user, None) {
+            Ok(_) => {
+                self.placers.insert(Self::content_user(&p));
+            }
+            Err((why, text)) => {
+                let f = facts(&self.doc, &items);
+                self.send(id, &ToClient::Reject { op, why, text, facts: f });
+            }
         }
     }
 
@@ -1567,6 +1576,9 @@ impl Core {
             Err(e) => (false, e.clone()),
         };
         log_line(&self.dir, &format!("карта {}: {text}", if ok { "заменена" } else { "не принята" }));
+        if let Some(p) = self.conns.get(&id).and_then(|c| c.peer.as_ref()).filter(|_| ok) {
+            self.placers.insert(Self::content_user(p));
+        }
         self.send(id, &ToClient::Uploaded { ok, text });
         if ok {
             let ids: Vec<u32> = self.conns.keys().copied().collect();
@@ -1657,6 +1669,7 @@ impl Core {
             return self.send(id, &ToClient::Wanted { want: Vec::new(), refused });
         };
         let user = Self::content_user(p);
+        let missing = if self.placers.contains(&user) { missing } else { Vec::new() };
         let (want, refused, added) = s.offer(id, &user, files, missing, unix_now());
         for r in &refused {
             log_line(&self.dir, &format!("содержимое от {user} не принято: {}", r.text));
@@ -2060,7 +2073,7 @@ pub const COORD_LIMIT: f64 = 32768.0;
 
 /// One keyvalue's numbers: none may be NaN or infinite (a transform built from it breaks the view), and a
 /// position, a plane point or a box corner stays within [`COORD_LIMIT`].
-fn numbers_ok(k: &str, v: &str) -> Result<(), String> {
+pub(crate) fn numbers_ok(k: &str, v: &str) -> Result<(), String> {
     let spaced: String = v.chars().map(|c| if matches!(c, '(' | ')' | '[' | ']' | '{' | '}') { ' ' } else { c }).collect();
     let far = matches!(k.to_ascii_lowercase().as_str(), "origin" | "plane" | "mins" | "maxs" | "startposition");
     for n in spaced.split_whitespace().filter_map(|s| s.parse::<f64>().ok()) {
@@ -2075,7 +2088,7 @@ fn numbers_ok(k: &str, v: &str) -> Result<(), String> {
 }
 
 /// [`numbers_ok`] for every `"key" "value"` line of a block's text.
-fn text_numbers_ok(t: &str) -> Result<(), String> {
+pub(crate) fn text_numbers_ok(t: &str) -> Result<(), String> {
     for line in t.lines() {
         let parts: Vec<&str> = line.trim().split('"').collect();
         if parts.len() >= 5 && parts[0].is_empty() {
@@ -2723,6 +2736,87 @@ y".into()))).is_err());
         assert!(reopened.doc.solid(id_a).is_some());
         assert!(reopened.doc.solid(id_b).is_none());
         drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_one_editor_lacks_stays_open_for_the_one_who_has_it() {
+        let dir = std::env::temp_dir().join(format!("rh_content_two_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let map = dir.join("m.vmf");
+        std::fs::write(&map, ground_map()).unwrap();
+        let mut core = Core::open(map.clone(), dir.clone(), room_opts(&map, &dir)).unwrap();
+        let rx_a = test_conn(&mut core, 1, None, None);
+        let rx_b = test_conn(&mut core, 2, None, None);
+        let hello = |name: &str, session: &str| ToServer::Hello { proto: proto::PROTO, build: proto::build(), name: name.into(), proof: String::new(), session: session.into(), resume: None, login: None };
+        core.on_msg(1, hello("Хозяин", "session_host"), Some(Verdict::Code(true)));
+        core.on_msg(2, hello("Гость", "session_gues"), Some(Verdict::Code(true)));
+        let lease_b = drain_msgs(&rx_b).into_iter().find_map(|m| match m {
+            ToClient::Welcome { lease, .. } => Some(lease),
+            _ => None,
+        });
+        drain_msgs(&rx_a);
+        let files: Vec<(String, Vec<u8>)> = (0..70u32).map(|k| (format!("materials/mytex_0bf97d/t{k:02}.vtf"), [b"VTF\0".to_vec(), k.to_le_bytes().to_vec(), vec![1u8; 100]].concat())).collect();
+        let offer = |f: &[(String, Vec<u8>)]| f.iter().map(|(p, d)| proto::FileOffer { path: p.clone(), hash: proto::hash_hex(&super::super::store::sha256(d)), bytes: d.len() as u64 }).collect::<Vec<_>>();
+        let wanted = |rx: &Receiver<Arc<Vec<u8>>>| {
+            drain_msgs(rx)
+                .into_iter()
+                .find_map(|m| match m {
+                    ToClient::Wanted { want, refused } => Some((want, refused)),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let refused_lines = |core: &Core| core.store.as_ref().unwrap().list().into_iter().filter(|e| e.refused.is_some()).map(|e| e.path).collect::<Vec<_>>();
+
+        // The host offers all at once (an older editor does): 64 come, the rest wait their turn
+        core.on_msg(1, ToServer::Offer { files: offer(&files), missing: vec![] }, None);
+        let (want, refused) = wanted(&rx_a);
+        assert_eq!(want.len(), 64);
+        assert!(refused.len() == 6 && refused.iter().all(|r| r.why == "busy"));
+        let late: Vec<String> = files[64..].iter().map(|f| f.0.clone()).collect();
+
+        // The guest only opened the map: lacking the files is no line of the list
+        core.on_msg(2, ToServer::Offer { files: vec![], missing: late.clone() }, None);
+        wanted(&rx_b);
+        assert!(refused_lines(&core).is_empty());
+
+        // once he changed something himself, what he lacks is told
+        let id = lease_b.unwrap()[0];
+        let item = Item { key: NetKey::Solid(id), before: NetState::Solid(None, crate::doc::SolidOwner::World), after: NetState::Solid(Some(tile_solid(id, id + 1)), crate::doc::SolidOwner::World) };
+        core.on_msg(2, ToServer::Op { op: 1, items: vec![item], base: 0, strict_base: false }, None);
+        core.on_msg(2, ToServer::Offer { files: vec![], missing: vec![late[0].clone()] }, None);
+        wanted(&rx_b);
+        assert_eq!(refused_lines(&core), [late[0].clone()]);
+
+        // the host's files come; then the ones that waited, the refused line among them
+        for (_, d) in &files[..64] {
+            let part = proto::encode_part(&super::super::store::sha256(d), 0, d);
+            core.on_part(1, &part[5..]);
+        }
+        core.on_msg(1, ToServer::Offer { files: offer(&files[64..]), missing: vec![] }, None);
+        let (want, refused) = wanted(&rx_a);
+        assert!(want.len() == 6 && refused.is_empty(), "{refused:?}");
+        for (_, d) in &files[64..] {
+            let part = proto::encode_part(&super::super::store::sha256(d), 0, d);
+            core.on_part(1, &part[5..]);
+        }
+        assert!(refused_lines(&core).is_empty());
+        let list = core.store.as_ref().unwrap().list();
+        assert_eq!(list.iter().filter(|e| !e.coming && e.refused.is_none()).count(), 70);
+        // The guest hears each file as it is kept, so his editor fetches it without connecting again
+        let heard: HashSet<String> = drain_msgs(&rx_b)
+            .into_iter()
+            .filter_map(|m| match m {
+                ToClient::Contents { entries, .. } => Some(entries),
+                _ => None,
+            })
+            .flatten()
+            .filter(|e| !e.coming && e.refused.is_none())
+            .map(|e| e.path)
+            .collect();
+        assert!(files.iter().all(|f| heard.contains(&f.0)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -159,6 +159,9 @@ fn busy(world: &World) -> Option<&'static str> {
     if world.resource::<crate::actions::Actions>().working() {
         return Some("command");
     }
+    if crate::assist_vision::busy(world) || crate::assist_look::busy(world) {
+        return Some("assistant picture");
+    }
     if world.resource::<crate::input::Script>().pending() > 0 {
         return Some("input script");
     }

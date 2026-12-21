@@ -1,6 +1,6 @@
 """Drive only the editor this check started.
 
-Another program (an editor of another runner or tester, a bench) can take the port between choosing it and the
+Another program (an editor of another agent or tester, a bench) can take the port between choosing it and the
 editor's start; connecting then drives that program. The editor writes «порт управления 127.0.0.1:<port>» to
 its stderr once it holds the port and «… не открыт: <why>» when it could not take it. The stderr file belongs
 to this one process, so the line there is proof; the shared rusty-hammer.log is not (another editor with the
@@ -17,7 +17,7 @@ the video driver. Two nets count them:
 - lock files in LOCKS, one per editor started through this module, holding its pid and creation time; a file
   is free again when that process is gone, nothing has to release it;
 - a scan of running processes: anything started with `--control <port>` (the checks copy the exe under any
-  name) or whose image is rusty-hammer*.exe (the owner's editor, a published build, a runner's own rig that
+  name) or whose image is rusty-hammer*.exe (the owner's editor, a published build, an agent's own rig that
   started an editor without this module).
 An editor seen by both nets counts once. The count and the new lock are made under one mutex, so two checks
 starting at the same moment cannot both take the last slot. A build the editor starts (vbsp/vvis/vrad++) runs
@@ -39,7 +39,7 @@ import time
 LOCKS = os.environ.get('WF_GPU_SLOTS') or 'C:/Users/user/Desktop/RustyHammer/qa_cmp/locks'
 SLOTS = LOCKS
 # branches that have not merged this file yet still write their slots here
-LEGACY = 'C:/rh_sandbox/gpu_slots'
+LEGACY = 'C:/Users/user/AppData/Local/Temp/tmp/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad/gpu_slots'
 MAX = int(os.environ.get('WF_GPU_MAX') or 3)
 # a lock whose holder has not written itself in yet; older than this it is a leftover
 FRESH_S = 15

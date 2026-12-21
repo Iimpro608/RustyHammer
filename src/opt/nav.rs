@@ -258,11 +258,8 @@ fn content(world: &World) -> (Option<PathBuf>, Vec<PathBuf>) {
     (game, roots)
 }
 
-/// Where «Положить в игру» put this map, when the open map is a plain project's.
+/// Where «Положить в игру» put this map.
 fn installed(world: &World) -> Option<PathBuf> {
-    if !crate::app::is_plain(world) {
-        return None;
-    }
     let (_, s) = crate::plainbuild::current(world)?;
     let s = s.ok()?;
     Some(crate::plainbuild::install_dir(&s).join(format!("{}.bsp", s.name)))
@@ -312,7 +309,6 @@ pub(crate) fn start_for(world: &mut World, bsp: PathBuf, target: Option<PathBuf>
         }
     }
     let (game, roots) = content(world);
-    let plain = crate::app::is_plain(world);
     let mut c = Command::new(&exe);
     // spawns are read from the map itself: the built file, not the document, which may have moved on since
     c.arg("build").arg("--bsp").arg(&src).arg("--out").arg(&part).arg("--reports").arg(&reports).arg("--workers").arg(WORKERS.to_string());
@@ -376,7 +372,7 @@ pub(crate) fn start_for(world: &mut World, bsp: PathBuf, target: Option<PathBuf>
                 (_, _, Some(Err(e))) => Err(e),
                 (Ok(_), Some((areas, links, ladders)), Some(Ok(()))) => {
                     let facts = Facts::read(&reports, &lines, &errs);
-                    let mut d = facts.done(areas, links, ladders, nav.clone(), t.elapsed().as_secs_f64(), reports.clone(), plain);
+                    let mut d = facts.done(areas, links, ladders, nav.clone(), t.elapsed().as_secs_f64(), reports.clone());
                     d.in_game = target.as_deref().and_then(|tg| to_game(&bsp, &nav, tg));
                     d.outdated = !nav_fits(&nav, &bsp);
                     d.stamp = stamp_of(&bsp);
@@ -541,7 +537,7 @@ impl Facts {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn done(&self, areas: u64, links: u64, ladders: u64, nav: PathBuf, sec: f64, reports: PathBuf, plain: bool) -> Done {
+    fn done(&self, areas: u64, links: u64, ladders: u64, nav: PathBuf, sec: f64, reports: PathBuf) -> Done {
         let reached = self.spawns.iter().filter(|s| s.1.is_none()).count();
         let mut notes = Vec::new();
         if self.spawns.is_empty() {
@@ -561,7 +557,7 @@ impl Facts {
         if self.degraded {
             notes.push(Note {
                 text: "Модели игры не прочитаны: NavGen не нашёл Garry's Mod. Вместо формы каждой модели он берёт её коробку — боты обходят вещи шире, чем нужно, или упираются в пустоту. Укажите папку игры и соберите навигацию ещё раз.".into(),
-                act: if plain { Act::Game } else { Act::None },
+                act: Act::Game,
             });
         }
         if !self.missing.is_empty() {
@@ -575,7 +571,7 @@ impl Facts {
                     names.join(", "),
                     crate::names::count(n, "копию", "копии", "копий"),
                 ),
-                act: if plain { Act::Game } else { Act::None },
+                act: Act::Game,
             });
         }
         for (i, (p, block)) in self.loose.iter().enumerate().take(3) {
@@ -586,7 +582,7 @@ impl Facts {
             notes.push(Note { text: format!("И ещё {} не подключено.", crate::names::count(self.loose.len() - 3, "лестница", "лестницы", "лестниц")), act: Act::None });
         }
         for d in self.no_dir.iter().take(2) {
-            notes.push(Note { text: format!("Папки ресурсов нет на диске: {d}. Модели из неё не прочитаны."), act: if plain { Act::Game } else { Act::None } });
+            notes.push(Note { text: format!("Папки ресурсов нет на диске: {d}. Модели из неё не прочитаны."), act: Act::Game });
         }
         if self.pak_bad {
             notes.push(Note { text: "Файлы, упакованные в карту, не прочитаны: модели из них NavGen считает коробками.".into(), act: Act::None });
@@ -620,13 +616,7 @@ impl Facts {
 /// preview override is left out: it may point at a build of another map.
 /// A build of only part of the map (the area build) is never taken.
 fn built(world: &World) -> Option<PathBuf> {
-    let cands = if crate::app::is_plain(world) {
-        vec![super::bsp_path(world), world.resource::<crate::editor::Editor>().doc.path.with_extension("bsp")]
-    } else {
-        let out = crate::limits::out_dir(&world.resource::<crate::AppPaths>().0);
-        let name = format!("{}.bsp", crate::limits::TEST_NAME);
-        vec![out.join(&name), out.join("final").join(&name)]
-    };
+    let cands = [super::bsp_path(world), world.get_resource::<crate::editor::Editor>()?.doc.path.with_extension("bsp")];
     cands.into_iter().filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p))).max_by_key(|x| x.0).map(|x| x.1)
 }
 
@@ -957,7 +947,7 @@ mod tests {
         std::fs::write(d.join("build.json"), r#"{"generation":{"seedFallback":"keep_all_no_seed_reached_nodes"}}"#).unwrap();
         std::fs::write(d.join("seeds.json"), "[]").unwrap();
         let f = Facts::read(&d, &["Game content: C:\\G".into()], &["Warning: no seed reached the sampled walkable mesh; keeping every sampled node.".into()]);
-        let r = f.done(4, 8, 0, d.join("m.nav"), 1.0, d.clone(), true);
+        let r = f.done(4, 8, 0, d.join("m.nav"), 1.0, d.clone());
         assert!(r.whole && r.spawns == 0 && r.models_read == Some(true));
         assert!(r.notes[0].text.starts_with("На карте нет точки появления игрока — навигация построена по всей карте"));
         assert_eq!(r.notes[0].act, Act::Spawn);
@@ -972,7 +962,7 @@ mod tests {
         std::fs::write(d.join("prop_fallbacks.json"), "[{\"Model\":\"models/x/oak.mdl\",\"Reason\":\"Нет MDL и PHY\"},{\"Model\":\"models/x/oak.mdl\",\"Reason\":\"Нет MDL и PHY\"},{\"Model\":\"models/x/box.mdl\",\"Reason\":\"Неподдерживаемый solid\"}]").unwrap();
         std::fs::write(d.join("warnings.json"), "[\"DEGRADED CONTENT: no loose or VPK model MDL/PHY entries were indexed\", \"Нет каталога: D:/gone\"]").unwrap();
         let f = Facts::read(&d, &[], &[]);
-        let r = f.done(10, 20, 1, d.join("m.nav"), 3.0, d.clone(), true);
+        let r = f.done(10, 20, 1, d.join("m.nav"), 3.0, d.clone());
         assert_eq!((r.spawns, r.reached, r.whole, r.models_read), (2, 1, false, Some(false)));
         let texts: Vec<&str> = r.notes.iter().map(|n| n.text.as_str()).collect();
         assert!(texts.iter().any(|t| t.starts_with("Точка появления стоит внутри модели tree_pine04")), "{texts:?}");

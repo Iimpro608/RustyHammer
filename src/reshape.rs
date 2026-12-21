@@ -363,6 +363,11 @@ pub fn merge(texts: &[String], mut fresh: impl FnMut() -> u64) -> Result<String,
         let same = sides.iter().find(|(_, o)| dot(o.n, pl.n) > 1.0 - 1e-9 && (o.d - pl.d).abs() < EPS);
         let like = same.or_else(|| sides.iter().max_by(|x, y| dot(x.1.n, pl.n).total_cmp(&dot(y.1.n, pl.n))));
         let mut kv = like.map(|s| s.0.clone()).ok_or(Refusal::NoBrush)?;
+        if same.is_none() {
+            if let Some(l) = like {
+                crate::texlay::relay_side(&mut kv, l.1.n, pl.n);
+            }
+        }
         if let Some(id) = kv.iter_mut().find(|(k, _)| k == "id") {
             id.1 = fresh().to_string();
         }
@@ -448,6 +453,9 @@ pub fn move_corners(text: &str, from: &[V3], to: &[V3], mut fresh: impl FnMut() 
                 if let Some(id) = kv.iter_mut().find(|(k, _)| k == "id") {
                     id.1 = fresh().to_string();
                 }
+                if let Some(o) = &old_planes[like] {
+                    crate::texlay::relay_side(&mut kv, o.n, pl.n);
+                }
                 kv
             }
         };
@@ -521,10 +529,15 @@ pub(crate) fn with_sides(text: &str, sides: &[Vec<(String, String)>]) -> String 
     out
 }
 
-/// Texture axes lined up with the world for a face facing `n`, at the scale of `like` ("[x y z shift] scale").
+/// Texture axes for a new face facing `n`, at the scale of `like` ("[x y z shift] scale"): lined up with the
+/// world on a face along a world axis, else lying in the face, so a slanted cut is not stretched.
 pub(crate) fn world_axes(n: V3, like_u: &str, like_v: &str) -> (String, String) {
     let scale = |s: &str| s.rsplit(' ').next().and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.25);
     let (su, sv) = (scale(like_u), scale(like_v));
+    if !n.iter().any(|c| c.abs() > 1.0 - 1e-6) {
+        let (u, v) = crate::build::geom::face_axes(n);
+        return (crate::texlay::write_axis(u, 0.0, &num(su)), crate::texlay::write_axis(v, 0.0, &num(sv)));
+    }
     let (u, v) = if n[2].abs() >= n[0].abs().max(n[1].abs()) {
         ("1 0 0", "0 -1 0")
     } else if n[0].abs() >= n[1].abs() {
@@ -1093,6 +1106,26 @@ mod tests {
             assert!(out.contains(&format!("\"id\" \"{id}\"")), "side {id} kept: {out}");
         }
         assert!(brushedit::parse(&out).is_some());
+        // the new slopes take the top's look, laid into themselves: no stretched picture
+        let (faces, _) = brush::solid_faces(&brushedit::parse(&out).unwrap());
+        let kvs = brushedit::side_kvs(&out);
+        for f in &faces {
+            let ax = |k: &str| crate::texlay::read_axis(&kvs[f.side_index].iter().find(|(kk, _)| kk == k).unwrap().1).unwrap();
+            let ((u, _, su), (v, _, sv)) = (ax("uaxis"), ax("vaxis"));
+            assert!(!crate::texlay::stretched(u, v, f.normal), "side {} {:?}", f.side_index, f.normal);
+            assert_eq!((su.as_str(), sv.as_str()), ("0.25", "0.25"));
+        }
+    }
+
+    #[test]
+    fn a_slanted_cut_gets_axes_in_its_face() {
+        let n = [0.6, 0.0, 0.8];
+        let (u, v) = world_axes(n, "[1 0 0 0] 0.5", "[0 -1 0 0] 0.5");
+        let (u, _, su) = crate::texlay::read_axis(&u).unwrap();
+        let (v, _, _) = crate::texlay::read_axis(&v).unwrap();
+        assert!(!crate::texlay::stretched(u, v, n));
+        assert_eq!(su, "0.5");
+        assert_eq!(world_axes([0.0, 0.0, 1.0], "", ""), ("[1 0 0 0] 0.25".to_string(), "[0 -1 0 0] 0.25".to_string()));
     }
 
     #[test]

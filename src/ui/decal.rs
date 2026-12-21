@@ -66,6 +66,7 @@ struct Sel {
     id: u64,
     q: Quad,
     lost: bool,
+    point: bool,
 }
 
 fn dot(a: V3, b: V3) -> f64 {
@@ -130,17 +131,19 @@ fn refresh_sel(world: &mut World) {
     }
     let sel = one.and_then(|id| {
         let ed = world.resource::<Editor>();
-        let q = ed.doc.get(id).and_then(decal::quad)?;
-        let lost = decal::lost(&q, &decal::side_ids(ed));
-        Some(Sel { id, q, lost })
+        let e = ed.doc.get(id)?;
+        let point = e.class().eq_ignore_ascii_case(decal::POINT);
+        let q = decal::preview(world, id).cloned().or_else(|| decal::quad(e))?;
+        let lost = !point && decal::lost(&q, &decal::side_ids(ed));
+        Some(Sel { id, q, lost, point })
     });
     let mut u = world.resource_mut::<UiState>();
     u.decal.sel = sel;
-    u.decal.sel_key = key;
+    u.decal.sel_key = key.filter(|_| u.decal.sel.is_some());
 }
 
 fn press(world: &mut World, o: V3, d: V3) {
-    if let Some(s) = world.resource::<UiState>().decal.sel.clone() {
+    if let Some(s) = world.resource::<UiState>().decal.sel.clone().filter(|s| !s.point) {
         let k = sub(knob(&s.q), o);
         let along = dot(k, d);
         let off = cross(k, d);
@@ -151,8 +154,7 @@ fn press(world: &mut World, o: V3, d: V3) {
             return;
         }
     }
-    let hidden = world.resource::<ViewState>().hidden.clone();
-    let pic = decal::hit_overlay(world.resource::<Editor>(), o, d, &hidden);
+    let pic = decal::hit_overlay(world, o, d, &world.resource::<ViewState>().hidden);
     let surf = decal::spot(world, o, d);
     if let Some((id, t)) = pic {
         if surf.as_ref().is_none_or(|s| t <= s.t + 2.0) {
@@ -279,6 +281,9 @@ pub fn draw(mut g: Gizmos, mut u: ResMut<UiState>) {
         let mut strip: Vec<Vec3> = c.iter().map(|p| lift(*p, s.q.n)).collect();
         strip.push(strip[0]);
         g.linestrip(strip, col);
+        if s.point {
+            return;
+        }
         let k = knob(&s.q);
         let top = add(s.q.o, mul(s.q.v, s.q.half()[1]));
         g.line(lift(top, s.q.n), lift(k, s.q.n), col);
@@ -406,8 +411,13 @@ pub fn card(ui: &mut egui::Ui, u: &mut UiState, f: &mut crate::faces::FaceUi, vf
     frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
         prop::title(ui, "Наклейка");
-        prop::note(ui, "Выберите картинку и нажмите {mouse:left} по стене, полу или земле. Не отпуская, потяните — так задаётся размер. Кружок над выбранной наклейкой поворачивает её.");
-        if let Some(s) = u.decal.sel.clone() {
+        if let Some(s) = u.decal.sel.as_ref().filter(|s| s.point) {
+            prop::section(ui, &format!("Выбрана: {}", short(&s.q.material)));
+            prop::note(ui, "Выберите другую картинку ниже или переместите наклейку инструментом «Двигать». Размер задаёт сама картинка, поворот зависит от стены или пола.");
+        } else {
+            prop::note(ui, "Выберите картинку и нажмите {mouse:left} по стене, полу или земле. Не отпуская, потяните — так задаётся размер. Кружок над выбранной наклейкой поворачивает её.");
+        }
+        if let Some(s) = u.decal.sel.clone().filter(|s| !s.point) {
             prop::section(ui, &format!("Выбрана: {}", short(&s.q.material)));
             if s.lost {
                 prop::warn(ui, "Стены или пола под ней больше нет — в игре её не будет.");

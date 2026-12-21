@@ -68,67 +68,6 @@ impl Info {
     }
 }
 
-/// Records that hold a list of brushes (a moved structure, a separate model), forgotten brush by brush.
-fn keyed(op: &str) -> bool {
-    matches!(op, "move_structure" | "to_entity")
-}
-
-/// A brush record of the edits file that found nothing in this generation.
-#[derive(Clone, Debug, Deserialize)]
-pub struct Stale {
-    pub id: String,
-    pub op: String,
-    #[serde(default)]
-    pub label: String,
-    #[serde(default)]
-    pub total: usize,
-    #[serde(default)]
-    pub missing: Vec<Miss>,
-    #[serde(default)]
-    pub transform: Option<TfRec>,
-    #[serde(default)]
-    pub solid: Option<Value>,
-    /// disp_edit: why the terrain shape was not laid on (changed, power, missing)
-    #[serde(default)]
-    pub reason: String,
-    /// disp_edit: the stored sides that did not lie on, {side, dispinfo}
-    #[serde(default)]
-    pub sides: Vec<Value>,
-    /// disp_edit: other sides of the record did lie on, so the record stays and is rebased on save
-    #[serde(default)]
-    pub partial: bool,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct Miss {
-    pub hash: String,
-    pub center: [f64; 3],
-    pub size: [f64; 3],
-    pub target: [f64; 3],
-    #[serde(default)]
-    pub mats: Vec<String>,
-    #[serde(default)]
-    pub sides: usize,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize)]
-pub struct TfRec {
-    pub r: [[f64; 3]; 3],
-    pub t: [f64; 3],
-    #[serde(default = "yes")]
-    pub lock: bool,
-}
-
-fn yes() -> bool {
-    true
-}
-
-impl TfRec {
-    fn rigid(&self) -> Rigid {
-        Rigid { r: self.r, t: self.t, lock: self.lock }
-    }
-}
-
 #[derive(Resource)]
 pub struct Brushes {
     pub info: HashMap<u64, Info>,
@@ -158,7 +97,6 @@ pub struct Brushes {
     zones_quiet: bool,
     /// Structures moved this session, for the height check.
     moved: Vec<Vec<u64>>,
-    pub stale: Vec<Stale>,
     pub rev: u64,
 }
 
@@ -283,6 +221,58 @@ pub fn stretch_plan(world: &World, ids: &[u64], side: usize, dist: f64) -> Resul
     Ok((out, fresh))
 }
 
+/// The brushes `ids` stretched so the box round them becomes `lo`..`hi`: each side that moved takes the corners
+/// near it along, as [`stretch_plan`] does, all sides in one change (a corner handle of a flat view pulls two).
+/// The reach stays under half the box, so a small block grows instead of sliding whole.
+pub fn stretch_box_plan(world: &World, ids: &[u64], lo: [f64; 3], hi: [f64; 3]) -> Result<(Vec<SolidChange>, u64), String> {
+    let b = world.resource::<Brushes>();
+    let set: BTreeSet<u64> = ids.iter().copied().collect();
+    let Some((was_lo, was_hi)) = b.bounds(&set) else { return Err("Растянуть: выберите блоки".into()) };
+    if (0..3).any(|k| hi[k] - lo[k] < 1.0) {
+        return Err(crate::refusal::STRETCH_THROUGH.into());
+    }
+    let ed = world.resource::<Editor>();
+    let mut fresh = ed.doc.peek_id().saturating_sub(1);
+    let mut texts: Vec<(u64, String, SolidOwner, bool)> = ids.iter().filter_map(|id| Some((*id, ed.doc.solid(*id)?.to_string(), ed.doc.solid_owner(*id)?.clone(), false))).collect();
+    for k in 0..3 {
+        let reach = STRETCH_REACH.min(((was_hi[k] - was_lo[k]) / 2.0 - 0.25).max(0.25));
+        for (up, plane, step) in [(false, was_lo[k], was_lo[k] - lo[k]), (true, was_hi[k], hi[k] - was_hi[k])] {
+            if step.abs() < 1e-6 {
+                continue;
+            }
+            let shift = if up { step } else { -step };
+            for (_, text, _, touched) in texts.iter_mut() {
+                let all = crate::reshape::corners(text);
+                let from: Vec<[f64; 3]> = all.iter().filter(|c| (c[k] - plane).abs() <= reach).copied().collect();
+                if from.is_empty() {
+                    continue;
+                }
+                let to: Vec<[f64; 3]> = from.iter().map(|c| {
+                    let mut c = *c;
+                    c[k] = ((c[k] + shift) * 1000.0).round() / 1000.0;
+                    c
+                }).collect();
+                let stay = all.iter().filter(|c| (c[k] - plane).abs() > reach).map(|c| c[k]);
+                let crossed = if up {
+                    stay.fold(f64::MIN, f64::max) + 1.0 > to.iter().map(|c| c[k]).fold(f64::MAX, f64::min)
+                } else {
+                    stay.fold(f64::MAX, f64::min) - 1.0 < to.iter().map(|c| c[k]).fold(f64::MIN, f64::max)
+                };
+                if crossed {
+                    return Err(crate::refusal::STRETCH_THROUGH.into());
+                }
+                *text = crate::reshape::move_corners(text, &from, &to, || {
+                    fresh += 1;
+                    fresh
+                })
+                .map_err(|e| format!("Так не растянуть: {}", e.text()))?;
+                *touched = true;
+            }
+        }
+    }
+    Ok((texts.into_iter().filter(|t| t.3).map(|(id, t, o, _)| (id, Some(t), o)).collect(), fresh))
+}
+
 /// Said wherever «with the things inside» is switched.
 pub const CARRY_TIP: &str = "Мебель, лампы, двери с кнопками, лестницы, наклейки и блоки внутри постройки и на ней едут, поворачиваются, копируются и удаляются вместе с ней. Что поедет — обведено, пока мышь здесь или пока тянете. То, что стоит снаружи на земле, остаётся; то, что торчит наружу больше чем на 16 ед., тоже";
 
@@ -351,13 +341,11 @@ pub struct BrushView {
     pub problems: Vec<BProblem>,
     /// Slits light gets through, of the selected plates.
     pub gaps: Vec<crate::gaps::Gap>,
-    pub ghosts: Vec<([f64; 3], [f64; 3])>,
     pub boxes: Vec<([f64; 3], [f64; 3])>,
     /// The brush of each of oxes.
     pub ids: Vec<u64>,
     pub hidden: usize,
     pub split_next: bool,
-    pub forget: usize,
     /// Selected brushes that belong to parts of «Строить», and how many parts.
     pub built: usize,
     /// Parts a hand edit just made plain, when the selection is still those brushes.
@@ -644,7 +632,6 @@ impl Height {
 
 #[derive(Clone, Debug)]
 pub enum BKind {
-    Stale,
     Height,
     /// A floor, ceiling or slab short of the wall: `key` is the plate brush.
     Gap,
@@ -653,14 +640,11 @@ pub enum BKind {
 #[derive(Clone, Debug)]
 pub struct BProblem {
     pub kind: BKind,
-    /// Record id for stale ones, the first brush for height ones.
+    /// The first brush for height ones, the plate for gaps.
     pub key: String,
     pub text: String,
     pub ids: Vec<u64>,
     pub at: [f64; 3],
-    pub can_apply: bool,
-    /// asks before applying: it overwrites what the generator made
-    pub confirm: bool,
 }
 
 #[derive(Deserialize, Debug, Clone, Default)]
@@ -703,8 +687,6 @@ pub struct BrushReq {
     pub on: Option<bool>,
     #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
-    pub rec: Option<String>,
     #[serde(default)]
     pub reach: Option<usize>,
     /// «box»: two opposite Source corners, the material of every side, and whether it is func_detail
@@ -1007,7 +989,7 @@ pub fn add(app: &mut App) {
 
 // ------------------------------------------------------------------------------------------ set-up
 
-/// After the map is on screen: the brush index, the chunk entities and the stale records.
+/// After the map is on screen: the brush index and the chunk entities.
 pub fn install(world: &mut World, set: BrushSet) {
     let BrushSet { ctx, pieces, static_tris, geo } = set;
     let mut chunks: HashMap<ChunkKey, (Entity, Vec<u64>)> = {
@@ -1030,10 +1012,6 @@ pub fn install(world: &mut World, set: BrushSet) {
     crate::bg::spawn(move || {
         let _ = tx.send(Bvh::new(st.as_ref().clone()));
     });
-    let stale = read_stale(world);
-    if !stale.is_empty() {
-        crate::wlog!("правки блоков без своего блока: {}", stale.len());
-    }
     world.insert_resource(Brushes {
         info,
         ctx,
@@ -1057,27 +1035,10 @@ pub fn install(world: &mut World, set: BrushSet) {
         off: (false, false, false),
         zones_quiet: false,
         moved: Vec::new(),
-        stale,
         rev: 1,
     });
     let take = world.resource::<crate::settings::Settings>().take_along;
     *world.resource_mut::<BrushSel>() = BrushSel { take_along: take, ..Default::default() };
-}
-
-fn read_stale(world: &World) -> Vec<Stale> {
-    let paths = &world.resource::<crate::AppPaths>().0;
-    let ed = world.resource::<Editor>();
-    let same = match (ed.doc.path.canonicalize(), paths.edit_vmf().canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    };
-    if !same {
-        return Vec::new();
-    }
-    let p = paths.edit_dir.join(".snapshot.json");
-    let Ok(t) = std::fs::read_to_string(&p) else { return Vec::new() };
-    let Ok(v) = serde_json::from_str::<Value>(&t) else { return Vec::new() };
-    v.get("_stale").and_then(|s| serde_json::from_value::<Vec<Stale>>(s.clone()).ok()).unwrap_or_default()
 }
 
 // ------------------------------------------------------------------------------------------ geometry
@@ -1156,6 +1117,11 @@ impl Brushes {
         !(if i.geo.trigger { self.off.2 || self.zones_quiet } else if i.geo.clip { self.off.2 } else if i.geo.water { self.off.1 } else { self.off.0 })
     }
 
+    /// Drawn in the view: its layer is on.
+    pub fn layer_on(&self, id: u64) -> bool {
+        self.info.get(&id).is_some_and(|i| self.shown(i))
+    }
+
     /// The nearest brush under a click: like [`Self::ray`], without the layers switched off.
     pub fn pick_ray(&self, o: [f64; 3], d: [f64; 3]) -> Option<(u64, f64)> {
         let off: HashSet<u64> = if self.off == (false, false, false) && !self.zones_quiet { HashSet::new() } else { self.info.iter().filter(|(_, i)| !self.shown(i)).map(|(id, _)| *id).collect() };
@@ -1224,6 +1190,11 @@ impl Brushes {
     /// or a sculpt, and until then a point on the ground finds nothing under it.
     pub fn ground_ready(&self) -> bool {
         self.terrain_job.is_none()
+    }
+
+    /// The picking mesh has every brush change patched in; until the next frame it may still hit old brushes.
+    pub fn picking_current(&self) -> bool {
+        !self.patch_dirty
     }
 
     /// A mesh rebuild or a picking job still to finish.
@@ -1443,7 +1414,7 @@ impl Brushes {
 fn live_mesh(b: &Brushes, id: u64) -> Vec<((String, bool), Acc)> {
     let mut by: BTreeMap<(String, bool), Acc> = BTreeMap::new();
     for (k, a) in b.faces(id).into_iter().flatten() {
-        by.entry((k.0.clone(), k.3)).or_default().append(a);
+        by.entry((k.0.clone(), k.2)).or_default().append(a);
     }
     by.into_iter().collect()
 }
@@ -1512,7 +1483,7 @@ fn rebuild_chunks(world: &mut World) {
             }
             (*ent, acc)
         };
-        let (mesh, aabb) = render::make_world_mesh(acc.into_mesh(k.3));
+        let (mesh, aabb) = render::make_world_mesh(acc.into_mesh(k.2));
         let h = world.resource_mut::<Assets<Mesh>>().add(mesh);
         if let Ok(mut e) = world.get_entity_mut(ent) {
             e.insert((Mesh3d(h), aabb));
@@ -1521,7 +1492,7 @@ fn rebuild_chunks(world: &mut World) {
 }
 
 /// The picking triangles of one brush as it is now; none when it is gone, hidden or a displacement.
-fn brush_tris(b: &Brushes, id: u64, out: &mut Vec<[Vec3; 3]>) {
+pub(crate) fn brush_tris(b: &Brushes, id: u64, out: &mut Vec<[Vec3; 3]>) {
     let Some(i) = b.info.get(&id) else { return };
     if i.geo.disp || b.hidden.contains(&id) {
         return;
@@ -1775,7 +1746,7 @@ fn weld_around(b: &mut Brushes, ids: &[u64]) -> Vec<u64> {
             continue;
         }
         for (k, a) in i.cur.iter_mut().flatten() {
-            if k.3 {
+            if k.2 {
                 if mine {
                     only.push(meshes.len());
                 }
@@ -1798,7 +1769,7 @@ pub fn seams(world: &World, rect: [f64; 4]) -> serde_json::Value {
             continue;
         }
         for (k, a) in b.faces(*id).into_iter().flatten() {
-            if !k.3 {
+            if !k.2 {
                 continue;
             }
             for (p, n) in a.pos.iter().zip(&a.nrm) {
@@ -1848,7 +1819,7 @@ pub fn seams(world: &World, rect: [f64; 4]) -> serde_json::Value {
         .info
         .iter()
         .filter(|(_, i)| i.geo.disp && !(i.geo.hi[0] < rect[0] || i.geo.lo[0] > rect[2] || i.geo.hi[1] < rect[1] || i.geo.lo[1] > rect[3]))
-        .flat_map(|(id, _)| b.faces(*id).into_iter().flatten().filter(|(k, _)| k.3).map(|(_, a)| a))
+        .flat_map(|(id, _)| b.faces(*id).into_iter().flatten().filter(|(k, _)| k.2).map(|(_, a)| a))
         .collect();
     let mut tjoins = 0usize;
     for (mi, v, mj, a, e, t) in scene::disp_tjoins(&meshes) {
@@ -2135,14 +2106,13 @@ fn refresh_view(world: &mut World) {
     }
     let names: Vec<(String, Vec<String>)> = world.get_resource::<crate::catalog::Catalog>().map(|c| c.structures.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
     let s = world.resource::<BrushSel>();
-    let forget = world.resource::<Editor>().forget.clone();
     let b = world.resource::<Brushes>();
     // a selection made by clicking still shows its remembered name when it is exactly that structure
     let name = s.name.clone().or_else(|| {
         let mine: HashSet<&str> = s.ids.iter().filter_map(|id| b.info.get(id)).map(|i| i.key.hash.as_str()).collect();
         (!mine.is_empty()).then(|| names.iter().find(|(_, hs)| hs.len() == mine.len() && hs.iter().all(|h| mine.contains(h.as_str()))).map(|(n, _)| n.clone())).flatten()
     });
-    let mut v = BrushView { count: s.ids.len(), structure: s.reach.is_some_and(|r| r > 0), reach: s.reach, carried: carried.len(), take_along: s.take_along, name, split_next: s.split_next, hidden: b.hidden.len(), forget: forget.len(), ..Default::default() };
+    let mut v = BrushView { count: s.ids.len(), structure: s.reach.is_some_and(|r| r > 0), reach: s.reach, carried: carried.len(), take_along: s.take_along, name, split_next: s.split_next, hidden: b.hidden.len(), ..Default::default() };
     v.released = s.released.as_ref().filter(|(ids, _)| *ids == s.ids).map_or(0, |x| x.1);
     v.carried_solids = carried_solids.len();
     v.carried_pieces = things_of(world.resource::<Editor>(), &carried_solids);
@@ -2247,6 +2217,13 @@ fn refresh_view(world: &mut World) {
             }
         }
         v.road = s.ids.iter().next().filter(|_| alone && v.water.is_none()).and_then(|id| crate::shape::road_info(world.resource::<Editor>(), *id));
+        // the card shows a tile's size in metres, and that needs each texture's own size
+        if let Some(r) = v.road.as_mut() {
+            r.tex = r.materials().into_iter().map(|m| {
+                let (w, h) = tex_size(world, &m);
+                (m, [w.max(1) as f64, h.max(1) as f64])
+            }).collect();
+        }
         if !alone {
             v.whole = crate::shape::wholes(world.resource::<Editor>(), &s.ids).into_iter().map(|(label, own)| (label, own.len())).collect();
         }
@@ -2284,46 +2261,6 @@ fn refresh_view(world: &mut World) {
     v.kinds = owners.into_iter().collect();
     let hashes: HashSet<&str> = b.info.values().map(|i| i.key.hash.as_str()).collect();
     v.names = names.iter().map(|(n, l)| (n.clone(), l.iter().filter(|h| hashes.contains(h.as_str())).count(), l.len())).collect();
-    for st in &b.stale {
-        if forget.iter().any(|f| f == &st.id || f.starts_with(&format!("{}:", st.id))) {
-            continue;
-        }
-        let text = if st.op == "disp_edit" {
-            match st.reason.as_str() {
-                "changed" => "рельеф не наложен: генератор переделал эту землю (правка хранится)".to_string(),
-                "power" => "рельеф не наложен: генератор сменил густоту этой земли (правка хранится)".to_string(),
-                _ => "рельеф не наложен: этой земли больше нет (правка хранится)".to_string(),
-            }
-        } else if st.op == "water_level" {
-            "уровень воды не применён: этой воды больше нет на её месте (правка хранится)".to_string()
-        } else if keyed(&st.op) {
-            format!("{} ({}): не найдено {}", if st.label.is_empty() { "постройка" } else { &st.label }, crate::names::count(st.total, "блок", "блока", "блоков"), st.missing.len())
-        } else {
-            format!("блок не найден ({})", match st.op.as_str() {
-                "remove_solid" => "удаление",
-                "replace_solid" => "замена",
-                _ => "правка",
-            })
-        };
-        let at = st.missing.first().map(|m| m.target).unwrap_or([0.0; 3]);
-        let can_apply = if st.op == "disp_edit" {
-            crate::disp_stale::can_apply(b, st)
-        } else if st.op == "water_level" {
-            // the water is gone from where it was: there is nothing to move
-            false
-        } else {
-            st.op == "replace_solid" && st.solid.is_some() || st.missing.iter().any(|m| candidate(b, m, &HashSet::new()).is_some())
-        };
-        v.problems.push(BProblem { kind: BKind::Stale, key: st.id.clone(), text, ids: vec![], at, can_apply, confirm: st.op == "disp_edit" });
-        for m in &st.missing {
-            // the box of the moved brush: extents through the absolute rotation
-            let size = match &st.transform {
-                Some(t) => [0, 1, 2].map(|i| (0..3).map(|j| t.r[i][j].abs() * m.size[j]).sum::<f64>()),
-                None => m.size,
-            };
-            v.ghosts.push((m.target, size));
-        }
-    }
     for g in &b.moved {
         let ids: BTreeSet<u64> = g.iter().copied().filter(|id| b.info.contains_key(id)).collect();
         if ids.is_empty() {
@@ -2338,8 +2275,6 @@ fn refresh_view(world: &mut World) {
                     text: format!("постройка ×{}: {}", ids.len(), h.text()),
                     ids: ids.into_iter().collect(),
                     at: [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, lo[2]],
-                    can_apply: true,
-                    confirm: false,
                 });
             }
         }
@@ -2349,7 +2284,7 @@ fn refresh_view(world: &mut World) {
     plates.dedup();
     for plate in plates.into_iter().take(GAP_ROWS) {
         let Some(g) = crate::gaps::widest(&gaps, plate) else { continue };
-        v.problems.push(BProblem { kind: BKind::Gap, key: plate.to_string(), text: gap_text(g), ids: vec![plate], at: g.at, can_apply: true, confirm: false });
+        v.problems.push(BProblem { kind: BKind::Gap, key: plate.to_string(), text: gap_text(g), ids: vec![plate], at: g.at });
     }
     v.gaps = gaps.into_iter().filter(|g| s.ids.contains(&g.plate)).collect();
     world.insert_resource(v);
@@ -2410,16 +2345,6 @@ fn draw(mut g: Gizmos, mut over: Gizmos<ThroughWalls>, v: Option<Res<BrushView>>
                 over.cube(*tf * local, c);
             }
         }
-    }
-    // bright where it is in the open, dimmer where geometry covers it
-    let ghost = Color::srgba(0.9, 0.55, 0.35, 0.95);
-    let hidden = Color::srgba(0.9, 0.55, 0.35, 0.4);
-    for (c, s) in &v.ghosts {
-        let cb = Vec3::from_array(to_bevy32([c[0] as f32, c[1] as f32, c[2] as f32]));
-        let sb = Vec3::new(s[0] as f32, s[2] as f32, s[1] as f32);
-        let tf = Transform::from_translation(cb).with_scale(sb.max(Vec3::splat(2.0)));
-        over.cube(tf, hidden);
-        g.cube(tf, ghost);
     }
     if v.count > 0 && v.count <= 400 {
         let c = Color::srgba(0.886, 0.69, 0.36, 0.35);
@@ -2622,7 +2547,7 @@ pub(crate) fn src_m3_to_bevy_quat(r: &[[f64; 3]; 3]) -> Quat {
     Quat::from_mat3(&m).normalize()
 }
 
-fn bevy_quat_to_src_m3(q: Quat) -> [[f64; 3]; 3] {
+pub(crate) fn bevy_quat_to_src_m3(q: Quat) -> [[f64; 3]; 3] {
     let m = Mat3::from_quat(q);
     let map = [(0usize, 1.0f64), (2, -1.0), (1, 1.0)];
     let mut r = [[0.0; 3]; 3];
@@ -2696,6 +2621,9 @@ pub(crate) fn copy_set(world: &World) -> Vec<u64> {
             ids.push(id);
         }
     }
+    // the paint over their sides goes along
+    let sheets = crate::wallpaint::sheets_on(world, &ids);
+    ids.extend(sheets);
     ids
 }
 
@@ -2787,7 +2715,7 @@ fn states_of(world: &World, ids: &[u64], carried: &[u64], m: &Rigid) -> (Vec<(u6
     let q = src_m3_to_bevy_quat(&m.r);
     let mut ents = Vec::new();
     let hidden = &world.resource::<crate::editor::ViewState>().hidden;
-    let mirror = crate::arrange::mirror_axis(&m.r);
+    let mirror = crate::arrange::mirror_normal(&m.r);
     for id in carried.iter().filter(|id| !hidden.contains(id)) {
         let Some(e) = ed.doc.get(*id) else { continue };
         let mut e = e.clone();
@@ -2797,8 +2725,8 @@ fn states_of(world: &World, ids: &[u64], carried: &[u64], m: &Rigid) -> (Vec<(u6
             continue;
         }
         // no turn makes a mirror image: the place and the facing are mirrored by hand
-        if let Some(k) = mirror {
-            crate::arrange::mirror_ent(&mut e, m, k);
+        if let Some(n) = mirror {
+            crate::arrange::mirror_ent(&mut e, m, n);
             ents.push((*id, Some(e)));
             continue;
         }
@@ -3164,41 +3092,6 @@ fn cut_group(world: &World, id: u64) -> Vec<u64> {
     let mut v: Vec<u64> = ed.doc.solids().filter(|(_, x)| x.entity() == Some(e)).map(|(i, _)| i).collect();
     v.sort_unstable();
     v
-}
-
-/// A brush that a stale record's missing brush most likely became: same sides and materials, nearest.
-fn candidate(b: &Brushes, m: &Miss, taken: &HashSet<u64>) -> Option<u64> {
-    if m.sides == 0 {
-        return None;
-    }
-    let mut mats = m.mats.clone();
-    mats.sort();
-    b.info
-        .iter()
-        .filter(|(id, i)| !taken.contains(id) && !i.geo.disp && i.key.sides == m.sides && i.key.mats == mats)
-        .map(|(id, i)| (*id, (0..3).map(|k| (i.key.center[k] - m.center[k]).powi(2)).sum::<f64>().sqrt()))
-        .filter(|(_, d)| *d <= 128.0)
-        .min_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(id, _)| id)
-}
-
-fn solid_from_sides(sides: &Value, sid: u64, side_ids: &[u64], nl: &str) -> Option<String> {
-    let arr = sides.get("sides")?.as_array()?;
-    let mut t = format!("\tsolid{nl}\t{{{nl}\t\t\"id\" \"{sid}\"{nl}");
-    for (side, i) in arr.iter().zip(side_ids) {
-        t.push_str(&format!("\t\tside{nl}\t\t{{{nl}\t\t\t\"id\" \"{i}\"{nl}"));
-        for (k, v) in side.as_object()? {
-            // a side's terrain comes as a block record
-            if v.is_object() {
-                crate::disp_stale::render(k, v, 3, nl, &mut t)?;
-            } else {
-                t.push_str(&format!("\t\t\t\"{k}\" \"{}\"{nl}", v.as_str()?));
-            }
-        }
-        t.push_str(&format!("\t\t}}{nl}"));
-    }
-    t.push_str(&format!("\t}}{nl}"));
-    Some(t)
 }
 
 pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
@@ -4510,6 +4403,18 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             select(world, kept, false, None, None);
             Ok(with_release(info(world)?, parts))
         }
+        "stretch_box" => {
+            let (Some(lo), Some(hi)) = (r.lo, r.hi) else { return Err("stretch_box: give lo and hi, the new box round the blocks".into()) };
+            let ids: Vec<u64> = r.ids.clone().unwrap_or_else(|| world.resource::<BrushSel>().ids.iter().copied().collect());
+            let (solids, last) = stretch_box_plan(world, &ids, lo, hi)?;
+            if solids.is_empty() {
+                return info(world);
+            }
+            world.resource_mut::<Editor>().doc.reserve_to(last);
+            let (kept, parts) = apply_hand_edit(world, "Растянуть", solids, &ids)?;
+            select(world, kept, false, None, None);
+            Ok(with_release(info(world)?, parts))
+        }
         "height" => {
             // the whole shape stretched up or down from its bottom: a roof, a wedge or a sloped top keeps its form
             let (Some(id), Some(h)) = (r.brush, r.dist) else { return Err("height: give brush and dist (the new height)".into()) };
@@ -4631,9 +4536,10 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 }
             }
             // the planes themselves scaled: a face stays flat under it, where moved corners rounded apart
-            // could bend one (a dome's tiles); the textures keep their axes
+            // could bend one (a dome's tiles); the textures keep their axes, laid back into a face the scaling
+            // tilted
             let m = brushedit::Rigid { r: [[k[0], 0.0, 0.0], [0.0, k[1], 0.0], [0.0, 0.0, k[2]]], t: [0, 1, 2].map(|i| lo2[i] - lo[i] * k[i]), lock: false };
-            let solids: Vec<SolidChange> = olds.iter().map(|(id, t, o)| (*id, Some(brushedit::transform(t, &m)), o.clone())).collect();
+            let solids: Vec<SolidChange> = olds.iter().map(|(id, t, o)| (*id, Some(crate::texlay::keep_flat(t, &brushedit::transform(t, &m))), o.clone())).collect();
             if solids.iter().any(|s| s.1.as_deref().is_none_or(|t| brushedit::face_count(t) < 4)) {
                 return Err("Размер так не поменять: один из кусков стал бы плоским".into());
             }
@@ -4919,7 +4825,10 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 crate::objhist::copied(olds.iter().zip(&solids).map(|(o, (n, _, _))| (crate::objhist::Key::S(*n), crate::objhist::thing_name(doc, crate::objhist::Key::S(*o)))).collect::<Vec<_>>());
             }
             let (solids, ents, _, _) = crate::build::follow::follow(world, Some(&m), solids, ents);
-            editor::apply_mixed(world, "Копия блоков", ents.clone(), solids)?;
+            world.insert_resource(crate::wallpaint::Copied(new_ids.iter().copied().zip(olds.iter().copied()).collect()));
+            let done = editor::apply_mixed(world, "Копия блоков", ents.clone(), solids);
+            world.remove_resource::<crate::wallpaint::Copied>();
+            done?;
             // the copy of the selection is selected; the copies of the blocks carried along are carried by it
             let (sel_new, carried_new): (Vec<u64>, Vec<u64>) = {
                 let mut a = Vec::new();
@@ -5050,10 +4959,13 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             info(world)
         }
         "hide" => {
-            let ids: Vec<u64> = match &r.ids {
+            let mut ids: Vec<u64> = match &r.ids {
                 Some(v) => v.iter().copied().filter(|id| world.resource::<Brushes>().info.contains_key(id)).collect(),
                 None => world.resource::<BrushSel>().ids.iter().copied().collect(),
             };
+            // paint over a side hides with its block
+            let sheets = crate::wallpaint::sheets_on(world, &ids);
+            ids.extend(sheets.into_iter().filter(|id| world.resource::<Brushes>().info.contains_key(id)));
             {
                 let mut b = world.resource_mut::<Brushes>();
                 b.hidden.extend(ids.iter().copied());
@@ -5079,7 +4991,9 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             Ok(json!({"hidden": world.resource::<Brushes>().hidden.len()}))
         }
         "show" => {
-            let want = r.ids.clone().unwrap_or_default();
+            let mut want = r.ids.clone().unwrap_or_default();
+            let sheets = crate::wallpaint::sheets_on(world, &want);
+            want.extend(sheets);
             let ids: Vec<u64> = {
                 let mut b = world.resource_mut::<Brushes>();
                 let ids: Vec<u64> = want.into_iter().filter(|id| b.hidden.remove(id)).collect();
@@ -5142,73 +5056,6 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             v["dz"] = json!(dz);
             Ok(v)
         }
-        "stale_forget" => {
-            let rec = r.rec.ok_or("rec")?;
-            let st = world.resource::<Brushes>().stale.iter().find(|s| s.id == rec).cloned().ok_or_else(|| format!("{rec}: not a stale record"))?;
-            let keys = if keyed(&st.op) { st.missing.iter().map(|m| format!("{rec}:{}", m.hash)).collect() } else { vec![rec.clone()] };
-            editor::queue_forget(world, "Забыть правку блока", keys, false);
-            world.resource_mut::<Brushes>().rev += 1;
-            info(world)
-        }
-        "stale_apply" => {
-            let rec = r.rec.ok_or("rec")?;
-            let st = world.resource::<Brushes>().stale.iter().find(|s| s.id == rec).cloned().ok_or_else(|| format!("{rec}: not a stale record"))?;
-            let mut solids: Vec<(u64, Option<String>, SolidOwner)> = Vec::new();
-            let mut forget = Vec::new();
-            match st.op.as_str() {
-                "disp_edit" => {
-                    let (id, t, o) = crate::disp_stale::apply(world, &st)?;
-                    solids.push((id, Some(t), o));
-                    // a record no side of which lay on is replaced by the one this save makes from the new shape;
-                    // a partly laid one is kept and rebased side by side
-                    if !st.partial {
-                        forget.push(rec.clone());
-                    }
-                }
-                "replace_solid" | "add_solid" => {
-                    let sides = st.solid.as_ref().ok_or("the record has no brush to put back")?;
-                    let n = sides.get("sides").and_then(|s| s.as_array()).map(|a| a.len()).unwrap_or(0);
-                    let mut ed = world.resource_mut::<Editor>();
-                    let sid = ed.doc.alloc_id();
-                    let side_ids: Vec<u64> = (0..n).map(|_| ed.doc.alloc_id()).collect();
-                    let nl = ed.doc.line_break();
-                    let t = solid_from_sides(sides, sid, &side_ids, nl).ok_or("bad brush in the record")?;
-                    solids.push((sid, Some(t), SolidOwner::World));
-                    forget.push(rec.clone());
-                }
-                _ => {
-                    let b = world.resource::<Brushes>();
-                    let ed = world.resource::<Editor>();
-                    let mut taken = HashSet::new();
-                    let m = st.transform.map(|t| t.rigid());
-                    for miss in &st.missing {
-                        let Some(c) = candidate(b, miss, &taken) else { continue };
-                        taken.insert(c);
-                        let (Some(t), Some(o)) = (ed.doc.solid(c), ed.doc.solid_owner(c)) else { continue };
-                        let new = match &m {
-                            Some(m) => Some(brushedit::transform(t, m)),
-                            None => None,
-                        };
-                        solids.push((c, new, o.clone()));
-                        forget.push(if keyed(&st.op) { format!("{rec}:{}", miss.hash) } else { rec.clone() });
-                    }
-                }
-            }
-            if solids.is_empty() {
-                return Err("nothing like the missing brushes is near their last place".into());
-            }
-            let n = solids.len();
-            let label = if st.op == "disp_edit" { "Наложить рельеф из правки" } else { "Применить правку блока" };
-            // as any hand edit: a piece of an outline or round block moved this way leaves its recipe behind
-            let ids: Vec<u64> = solids.iter().filter(|s| s.1.is_some()).map(|s| s.0).collect();
-            apply_hand_edit(world, label, solids, &ids)?;
-            // one step: undoing the move also takes back dropping the old record
-            editor::queue_forget(world, label, forget, true);
-            world.resource_mut::<Brushes>().rev += 1;
-            let mut v = info(world)?;
-            v["applied"] = json!(n);
-            Ok(v)
-        }
         "info" => info(world),
         other => Err(format!("unknown brush op {other}")),
     }
@@ -5239,9 +5086,8 @@ pub fn info(world: &mut World) -> ActionResult {
         "height": v.height.map(|h| json!({"min": h.min, "max": h.max, "text": h.text()})),
         "gaps": v.gaps.iter().map(|g| json!({"plate": g.plate, "other": g.other, "side": g.side, "width": g.width, "at": g.at, "text": gap_text(g)})).collect::<Vec<_>>(),
         "names": v.names.iter().map(|(n, f, t)| json!({"name": n, "found": f, "total": t})).collect::<Vec<_>>(),
-        "problems": v.problems.iter().map(|p| json!({"kind": format!("{:?}", p.kind), "key": p.key, "text": p.text, "at": p.at, "can_apply": p.can_apply, "ids": p.ids.len()})).collect::<Vec<_>>(),
+        "problems": v.problems.iter().map(|p| json!({"kind": format!("{:?}", p.kind), "key": p.key, "text": p.text, "at": p.at, "ids": p.ids.len()})).collect::<Vec<_>>(),
         "hidden": v.hidden,
-        "forget": world.resource::<Editor>().forget,
         "detached": b.detached.len(),
         "brushes": b.info.len(),
         "split_next": v.split_next,
@@ -5265,35 +5111,6 @@ pub fn info(world: &mut World) -> ActionResult {
         "carried_ms": s.carried_ms,
         "ask_delete": v.ask_delete,
     }))
-}
-
-/// Records to drop, passed to `edits.py save`; cleared once the save went through.
-/// Puts back a forget list whose save did not go through.
-pub fn restore_forget(world: &mut World, f: Vec<String>) {
-    if f.is_empty() {
-        return;
-    }
-    if let Some(mut ed) = world.get_resource_mut::<Editor>() {
-        for x in f {
-            if !ed.forget.contains(&x) {
-                ed.forget.push(x);
-            }
-        }
-    }
-    if let Some(mut b) = world.get_resource_mut::<Brushes>() {
-        b.rev += 1;
-    }
-}
-
-pub fn take_forget(world: &mut World) -> Vec<String> {
-    let Some(f) = world.get_resource_mut::<Editor>().map(|mut ed| std::mem::take(&mut ed.forget)) else { return vec![] };
-    let Some(mut b) = world.get_resource_mut::<Brushes>() else { return f };
-    for st in b.stale.iter_mut() {
-        st.missing.retain(|m| !f.iter().any(|x| *x == st.id || *x == format!("{}:{}", st.id, m.hash)));
-    }
-    b.stale.retain(|st| !st.missing.is_empty() && !f.contains(&st.id));
-    b.rev += 1;
-    f
 }
 
 // ------------------------------------------------------------------------------------------ mouse
@@ -5973,7 +5790,7 @@ fn size_m(size: [f64; 3]) -> String {
     format!("{} × {} × {} м", m(size[0]), m(size[1]), m(size[2]))
 }
 
-fn plain_kind(class: &str) -> (&str, &'static str) {
+pub(crate) fn plain_kind(class: &str) -> (&str, &'static str) {
     match class {
         "мир" => ("основа", "основа карты: делит её на комнаты и держит закрытой"),
         "func_detail" => ("деталь", "деталь: не делит карту на комнаты, на скорость игры не влияет"),
@@ -6011,12 +5828,12 @@ pub fn whole_title(whole: &[(&str, usize)], rest: usize) -> String {
     t
 }
 
-pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Actions, v: &BrushView, simple: bool) -> serde_json::Value {
+pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Actions, v: &BrushView, simple: bool, pics: &mut crate::ui::roadcard::Pics) -> serde_json::Value {
     if crate::water::card(ui, set, actions, v.water.as_ref()) || crate::mirror::card(ui, set, actions, v.mirror.as_ref()) || crate::screen::card(ui, set, actions, v.screen.as_ref()) {
         return serde_json::Value::Null;
     }
     if let Some(r) = &v.road {
-        crate::shape::road_card(ui, set, actions, r);
+        crate::ui::roadcard::card(ui, set, actions, r, pics);
         return serde_json::Value::Null;
     }
     let mut report = serde_json::Value::Null;
@@ -6205,6 +6022,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
             actions.tool_req = Some(crate::actions::ToolReq::ShapeCut);
         }
     });
+    crate::wallpaint::block_card(ui, set, actions);
     if let Some(j) = &v.join {
         ui.horizontal(|ui| {
             let b = theme::chip(ui, set, Some(Icon::Join), "Состыковать", None, false)
@@ -6376,6 +6194,21 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
     theme::mark(ui.ctx(), "brush:prefab", r.rect);
     if r.clicked() {
         crate::prefab::ASK.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    let r = theme::chip(ui, set, Some(Icon::ToModel), "Превратить в модель…", None, false).on_hover_text("Блоки станут одной готовой моделью на том же месте: её можно копировать и ставить много раз, она легче для игры");
+    theme::mark(ui.ctx(), "brush:tomodel", r.rect);
+    if r.clicked() {
+        crate::tomodel::ask();
+    }
+    let r = theme::chip(ui, set, Some(Icon::Cover), "Накрыть сверху…", None, false).on_hover_text("Сверху ляжет плита ровно по форме выбранных блоков, в том числе по согнутому углу. Кольцо стен можно закрыть внутри — пол или крыша");
+    theme::mark(ui.ctx(), "brush:cover", r.rect);
+    if r.clicked() {
+        crate::cover::ask();
+    }
+    let r = theme::chip(ui, set, Some(Icon::Taper), "Сузить кверху…", None, false).on_hover_text("Верх блока станет меньше низа, бока наклонятся: цоколь с откосом, усечённая пирамида. Можно и наоборот — сузить книзу или расширить");
+    theme::mark(ui.ctx(), "brush:taper", r.rect);
+    if r.clicked() {
+        crate::taper::ask();
     }
     if let Some(h) = v.height {
         ui.label(if h.bad() { egui::RichText::new(h.text()).color(theme::WARN) } else { theme::dim(h.text()) });
@@ -6584,7 +6417,7 @@ fn close_gap_button(ui: &mut egui::Ui, set: &IconSet, mark: String) -> bool {
 
 /// Brush rows of the problems window.
 pub fn problems_section(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Actions, v: &BrushView) {
-    if v.problems.is_empty() && v.forget == 0 {
+    if v.problems.is_empty() {
         return;
     }
     ui.separator();
@@ -6592,7 +6425,6 @@ pub fn problems_section(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::a
     for p in &v.problems {
         ui.horizontal(|ui| {
             let icon = match p.kind {
-                BKind::Stale => Icon::WarnStale,
                 BKind::Height => Icon::WarnHeight,
                 BKind::Gap => Icon::WarnGap,
             };
@@ -6609,22 +6441,6 @@ pub fn problems_section(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::a
                 }
             }
             match p.kind {
-                BKind::Stale => {
-                    let r = ui.add_enabled(p.can_apply, egui::Button::new("применить всё равно сюда")).on_hover_text("Правка ляжет на похожий блок у старого места (или блок из правки встанет туда)");
-                    theme::mark(ui.ctx(), format!("stale:apply:{}", p.key), r.rect);
-                    if r.clicked() {
-                        if p.confirm {
-                            crate::disp_stale::ask(ui.ctx(), &p.key);
-                        } else {
-                            actions.push(Action::Brush(BrushReq { op: "stale_apply".into(), rec: Some(p.key.clone()), ..Default::default() }));
-                        }
-                    }
-                    let r = ui.button("забыть").on_hover_text("Убрать эту правку из файла правок при сохранении; отменяется как любая правка");
-                    theme::mark(ui.ctx(), format!("stale:forget:{}", p.key), r.rect);
-                    if r.clicked() {
-                        actions.push(Action::Brush(BrushReq { op: "stale_forget".into(), rec: Some(p.key.clone()), ..Default::default() }));
-                    }
-                }
                 BKind::Height => {
                     if ui.button("поставить на землю по нижней грани").clicked() {
                         actions.push(Action::Brush(BrushReq { op: "ground".into(), ids: Some(p.ids.clone()), ..Default::default() }));
@@ -6637,11 +6453,5 @@ pub fn problems_section(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::a
                 }
             }
         });
-    }
-    if v.forget > 0 {
-        ui.label(theme::faint(format!("забыть при сохранении: {}", v.forget)));
-    }
-    if !v.ghosts.is_empty() {
-        ui.label(theme::faint("Призрачная рамка в 3D-виде — последнее место блока, которого нет в этой сборке карты."));
     }
 }

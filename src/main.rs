@@ -4,6 +4,13 @@
 mod actions;
 mod app;
 mod arrange;
+mod assist_blend;
+mod assist_edit;
+mod assist_scene;
+mod assist_space;
+mod assist_usage;
+mod assist_vision;
+mod assist_look;
 mod assets;
 mod drop;
 mod lang;
@@ -11,6 +18,9 @@ mod fgd;
 mod gameobj;
 mod phy;
 mod prefab;
+mod tomodel;
+mod cover;
+mod taper;
 mod bg;
 mod brush;
 mod bsp;
@@ -52,13 +62,16 @@ mod carry;
 mod cmds;
 mod mouse;
 mod collab;
+mod assist;
 mod control;
 mod crashcopy;
 mod doc;
 mod editor;
 mod faces;
+mod texlay;
 mod ground;
 mod groundgrid;
+mod handoff;
 mod hidden;
 mod daylight;
 mod discord;
@@ -90,6 +103,7 @@ mod gameview;
 mod gaps;
 mod bounds;
 mod heightmap;
+mod heightmix;
 mod visgroups;
 mod foreign;
 mod leak;
@@ -97,6 +111,7 @@ mod ready;
 mod cubemaps;
 mod decal;
 mod render;
+mod visibility;
 mod names;
 mod opt;
 mod cordon;
@@ -122,6 +137,7 @@ mod mirror;
 mod screen;
 mod rope;
 mod sculpt;
+mod seams;
 mod blockwall;
 mod water;
 mod groundsel;
@@ -131,8 +147,8 @@ mod points;
 mod shape;
 mod objhist;
 mod road;
-mod disp_stale;
 mod disp_make;
+mod wallpaint;
 mod disp_new;
 mod paint;
 mod autopaint;
@@ -145,6 +161,7 @@ mod texture;
 mod thumbq;
 mod idle;
 mod tabs;
+mod tone;
 mod tools;
 mod ui;
 mod vfs;
@@ -154,7 +171,7 @@ mod world_ui;
 mod zones;
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -185,35 +202,6 @@ pub struct Cli {
 
 #[derive(Resource)]
 pub struct AppPaths(pub scene::Paths);
-
-/// Named viewpoints from the generator's shot list: key, Source eye position, pitch and yaw.
-#[derive(Resource, Default)]
-pub struct Places(pub Vec<(String, [f32; 3], [f32; 2])>);
-
-pub const PLACE_NAMES: &[(&str, &str)] = &[
-    ("hamlet_o1", "Хутор — сверху"),
-    ("hamlet_street", "Хутор — улица"),
-    ("hamlet_chapel_in", "Часовня"),
-    ("crypt_approach", "Склеп — вход"),
-    ("crypt_hall_mid", "Склеп — зал"),
-    ("mill_o0", "Мельница"),
-    ("bridge_hill", "Мост"),
-    ("fort_road", "Форт — дорога"),
-    ("fort_yard", "Форт — двор"),
-    ("camp_b_o0", "Лагерь у леса"),
-    ("camp_e_o0", "Лагерь Железного Зуба"),
-    ("baggage_o0", "Брошенный обоз"),
-    ("field_o0", "Вдовье поле"),
-    ("hill_o0", "Холм"),
-    ("ruins_approach", "Руины"),
-    ("cave_mouth_far", "Пещера — вход"),
-    ("cave_hall1", "Пещера — зал"),
-    ("roadside_o0", "Придорожье"),
-];
-
-pub fn place_label(key: &str) -> &str {
-    PLACE_NAMES.iter().find(|(k, _)| *k == key).map(|(_, l)| *l).unwrap_or(key)
-}
 
 #[derive(Resource)]
 pub struct Loader {
@@ -304,12 +292,11 @@ fn usage() -> ! {
     eprintln!(
         "rusty-hammer [<map.vmf>] [--mount <mount.cfg>] [--gmod <GarrysMod dir>]\n\
          \x20 --version | --build-id   print the version line or the bare build identifier and exit\n\
-         \x20 without a map: the start screen; with --control, --headless or a shot: the Widows Field working copy\n\
-         \x20 --wf   the Widows Field working copy (prepared by edits.py open when missing)\n\
-         \x20 --start   the start screen even with --control\n\
+         \x20 without a map: the start screen\n\
          \x20 --control <port>   accept JSON commands on 127.0.0.1:<port> (0 = any free port)\n\
          \x20 --headless   no window; use with --control\n\
          \x20 --hidden   real window, but not shown\n\
+         \x20 --new-window   a window of its own even when the editor is already open (by default the open window takes the map as a new tab)\n\
          \x20 --shot <out.png> --pos x y z --ang pitch yaw   render one frame offscreen and exit\n\
          \x20 --shotlist <file>   lines: <out.png> x y z pitch yaw (Source coordinates)\n\
          \x20 --size W H   shot size (default 1600 900)\n\
@@ -368,8 +355,6 @@ fn main() {
     }
     let mut paths = scene::default_paths();
     let mut file_given = false;
-    let mut want_wf = false;
-    let mut want_start = false;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut shots = Vec::new();
     let mut shot_out: Option<PathBuf> = None;
@@ -381,6 +366,7 @@ fn main() {
     let mut control: Option<u16> = None;
     let mut headless = false;
     let mut hidden = false;
+    let mut new_window = false;
     let (mut cli_mount, mut cli_gmod) = (None, None);
     let mut size = (1600u32, 900u32);
     let mut i = 0;
@@ -440,6 +426,10 @@ fn main() {
                 hidden = true;
                 i += 1;
             }
+            "--new-window" => {
+                new_window = true;
+                i += 1;
+            }
             "--bench-out" => {
                 bench_out = Some(PathBuf::from(args.get(i + 1).unwrap_or_else(|| usage())));
                 i += 2;
@@ -472,14 +462,8 @@ fn main() {
                 inspect_model(&paths.mount_cfg, &paths.gmod, m);
                 return;
             }
-            "--wf" => {
-                want_wf = true;
-                i += 1;
-            }
-            "--start" => {
-                want_start = true;
-                i += 1;
-            }
+            // the start screen is what a run without a map shows anyway
+            "--start" => i += 1,
             "-h" | "--help" => usage(),
             a if !a.starts_with("--") => {
                 paths.vmf = PathBuf::from(a);
@@ -513,12 +497,16 @@ fn main() {
         return;
     }
 
-    let places = read_places(&paths.shots_json);
     let bench = bench.map(|secs| (secs, bench_out));
     let offscreen = headless || bench.is_some() || !shots.is_empty();
-    // scripted runs without a file keep opening the working copy, as they always did
+    // started again while a window is open: that window takes the map, no second window comes up
+    let fingerprint = handoff::fingerprint(cli_mount.as_deref(), cli_gmod.as_deref());
+    let ask = if file_given { handoff::Want::Map(paths.vmf.clone()) } else { handoff::Want::Show };
+    if !offscreen && control.is_none() && !hidden && !new_window && handoff::pass_on(ask, &fingerprint) {
+        return;
+    }
     #[allow(unused_mut)]
-    let mut empty = !file_given && !want_wf && (want_start || (!offscreen && control.is_none()));
+    let mut empty = !file_given;
     // without access only the key screen is up; a map named on the command line waits for the key
     #[cfg(feature = "licensed")]
     if !license::ok() {
@@ -564,10 +552,15 @@ fn main() {
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("shots")))
         .unwrap_or_else(|| PathBuf::from("shots"));
-    let autosave_dir = std::env::var_os("WF_AUTOSAVE_DIR").map(PathBuf::from).unwrap_or_else(|| catalog::cache_dir().join("autosave"));
+    let autosave_dir = crashcopy::default_dir();
     crashcopy::init(autosave_dir);
     // a window keeps the tab list unless another window already does
     tabs::claim(!offscreen);
+    if tabs::keeper() {
+        // a window for checks or one not shown takes no map of an ordinary start
+        let accepts = (control.is_none() && !hidden) || std::env::var("WF_HANDOFF_ACCEPT").is_ok_and(|v| v == "1");
+        handoff::announce(accepts, fingerprint);
+    }
     let autosave_file = crashcopy::file_for(&paths.vmf);
 
     let mut app = App::new();
@@ -634,6 +627,7 @@ fn main() {
     mech::add(&mut app);
     ladder::add_systems(&mut app);
     faces::add(&mut app);
+    tone::add(&mut app);
     build::add(&mut app);
     lessons::add(&mut app);
     terrain::add(&mut app);
@@ -651,6 +645,7 @@ fn main() {
     foreign::add(&mut app);
     decal::add(&mut app);
     disp_make::add(&mut app);
+    wallpaint::add(&mut app);
     disp_new::add(&mut app);
     paint::add(&mut app);
     autopaint::add(&mut app);
@@ -665,19 +660,20 @@ fn main() {
     perf::add(&mut app);
     if !offscreen {
         idle::add(&mut app);
+        handoff::add(&mut app);
     }
     app::add(&mut app);
     app.add_systems(Startup, move |world: &mut World| app::startup(world, empty));
     app.init_resource::<brushes::BrushViewRev>();
     app.add_plugins(MaterialPlugin::<WfMaterial>::default())
+        .add_plugins(visibility::MapRendering)
         .add_plugins(bevy::diagnostic::FrameTimeDiagnosticsPlugin::default())
         .insert_resource(ClearColor(Color::srgb(0.47, 0.52, 0.57)))
         .insert_resource(loader)
         .insert_resource(Cli { offscreen, bench, control_port, shots_dir })
-        .insert_resource(sound::Sounds::with_dirs(vec![paths.wf.join("build/out/scripts")]))
+        .init_resource::<sound::Sounds>()
         .insert_resource(AppPaths(paths))
         .insert_resource(projects)
-        .insert_resource(places)
         .insert_resource(actions)
         .insert_resource(CamCtl { yaw: 0.0, pitch: 0.0, speed: 600.0, vel: Vec3::ZERO })
         .insert_resource(initial_settings)
@@ -717,6 +713,7 @@ fn main() {
         app.add_systems(Update, bench_driver.after(poll_loader));
     } else {
         ui::add(&mut app);
+        assist::add(&mut app);
         limits::add(&mut app);
         opt::add(&mut app);
         cordon::add(&mut app);
@@ -724,6 +721,9 @@ fn main() {
         buildjob::add(&mut app);
         buildnav::add(&mut app);
     content::add(&mut app);
+    tomodel::add(&mut app);
+    cover::add(&mut app);
+    taper::add(&mut app);
     kit::add(&mut app);
     repeat::add(&mut app);
     pivot::add(&mut app);
@@ -753,30 +753,11 @@ fn objhist_on_exit(world: &mut World) {
     }
 }
 
-fn read_places(path: &Path) -> Places {
-    let Ok(t) = std::fs::read_to_string(path) else { return Places::default() };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) else { return Places::default() };
-    let list = v.as_array().cloned().unwrap_or_default();
-    let mut out = Vec::new();
-    for (key, _) in PLACE_NAMES {
-        if let Some(s) = list.iter().find(|s| s["name"].as_str() == Some(key)) {
-            let n = |a: &serde_json::Value, k: usize| a[k].as_f64().unwrap_or(0.0) as f32;
-            let p = &s["position"];
-            let a = &s["angles"];
-            // shot positions are at the feet; the view is from eye height
-            out.push((key.to_string(), [n(p, 0), n(p, 1), n(p, 2) + 64.0], [n(a, 0), n(a, 1)]));
-        }
-    }
-    Places(out)
-}
-
 fn spawn_loader(paths: &scene::Paths, vmf: PathBuf, vfs: Option<Arc<vfs::Vfs>>, content: Option<app::project::Content>, tex_gen: Option<u64>, first: bool) -> Loader {
     let started = Instant::now();
     let prog: SharedProgress = Arc::new(Mutex::new(scene::Progress::default()));
     let result = Arc::new(Mutex::new(None));
     let la = scene::LoadArgs { vmf: vmf.clone(), mount_cfg: paths.mount_cfg.clone(), gmod: paths.gmod.clone() };
-    // the working copy is made by the owner-edits script, as 1_open_map does
-    let prep = (vmf == paths.edit_vmf() && !vmf.exists()).then(|| (paths.python.clone(), paths.edits_py.clone()));
     {
         let prog = prog.clone();
         let result = result.clone();
@@ -785,20 +766,8 @@ fn spawn_loader(paths: &scene::Paths, vmf: PathBuf, vfs: Option<Arc<vfs::Vfs>>, 
                 if !license::ok() {
                     anyhow::bail!("нет доступа: ключ не проверен");
                 }
-                if let Some((py, script)) = prep {
-                    prog.lock().unwrap().stage = "Готовлю рабочую копию (edits.py open)".into();
-                    let (code, lines) = owner::run(&py, &script, &["open", "--no-launch"]).map_err(|e| anyhow::anyhow!(e))?;
-                    for l in &lines {
-                        wlog!("[edits] {l}");
-                    }
-                    if code != 0 {
-                        // the script's own last line says why in Russian; a traceback stays in the log
-                        let why = lines.iter().rev().find(|l| !l.trim().is_empty() && !l.starts_with(' ') && !l.starts_with("Traceback")).cloned().unwrap_or_default();
-                        anyhow::bail!("рабочая копия не собралась: {why}");
-                    }
-                }
                 if !la.vmf.exists() {
-                    anyhow::bail!("файл карты не найден: {} — откройте карту через 1_open_map.bat или укажите путь к .vmf", la.vmf.display());
+                    anyhow::bail!("файл карты не найден: {}", la.vmf.display());
                 }
                 let vfs = match (vfs, &content) {
                     (Some(v), _) => Some(v),
@@ -956,7 +925,8 @@ fn setup_camera(mut commands: Commands, cli: Res<Cli>, mut images: ResMut<Assets
         proj,
         Tonemapping::None,
         Transform::from_xyz(0.0, 2000.0, 0.0).looking_to(Vec3::NEG_Z, Vec3::Y),
-        env::main_layers(),
+        // the others' heads in «Онлайн» show in this view alone
+        env::main_layers().with(collab::heads::LAYER).with(assist_vision::HELPER_LAYER),
         MainCam,
     ));
     if cli.offscreen {
@@ -1088,7 +1058,7 @@ fn poll_loader(world: &mut World) {
     if let Some(mut u) = world.get_resource_mut::<ui::UiState>() {
         u.thing.camera_for = None;
     }
-    world.insert_resource(editor::Editor { doc, world_bvh, water_bvh, revision: 0, saved_revision: 0, touched: HashSet::new(), found: std::collections::HashMap::new(), unrecorded: None, forget: Vec::new(), recorded: HashSet::new(), opened_recorded: None });
+    world.insert_resource(editor::Editor { doc, world_bvh, water_bvh, revision: 0, saved_revision: 0, touched: HashSet::new(), found: std::collections::HashMap::new() });
     world.insert_resource(Ents::default());
     world.insert_resource(Selection::default());
     world.insert_resource(work::Finder::default());
@@ -1099,7 +1069,6 @@ fn poll_loader(world: &mut World) {
     faces::forget(world);
     world.insert_resource(hidden::HideSteps::default());
     world.resource_mut::<ViewState>().hidden.clear();
-    editor::read_recorded(world);
     info_span!("load_spawn_all").in_scope(|| editor::spawn_all(world));
     info_span!("load_brushes").in_scope(|| brushes::install(world, brush_set));
     info_span!("load_terrain").in_scope(|| terrain::install(world, terrain));
@@ -1127,20 +1096,18 @@ fn poll_loader(world: &mut World) {
     }
     minimap::try_disk(world);
     crashcopy::clear(crashcopy::Clear::Replaced);
+    let whole_map = overview(world);
+    world.resource_mut::<ui::UiState>().extra.ortho.map_box = whole_map;
 
     if first {
-        // the shot list belongs to the generator's map; any other map is looked at as a whole
-        let wf = app::mode_of(world, &world.resource::<editor::Editor>().doc.path) == app::MapMode::WorkingCopy;
-        let place = if wf { world.resource::<Places>().0.first().cloned() } else { None };
         let whole = overview(world).and_then(|(lo, hi)| Some((lo, hi, frame_overview(world, lo, hi)?)));
-        let refit = if spawn.is_none() && place.is_none() { whole.map(|(lo, hi, _)| (lo, hi)) } else { None };
+        let refit = if spawn.is_none() { whole.map(|(lo, hi, _)| (lo, hi)) } else { None };
         let mut q = world.query_filtered::<&mut Transform, With<MainCam>>();
         let mut ctl = *world.resource::<CamCtl>();
         if let Ok(mut tf) = q.single_mut(world) {
-            match (spawn, place, whole) {
-                (Some((p, pitch, yaw)), _, _) => place_camera(&mut tf, &mut ctl, p, pitch, yaw),
-                (None, Some((_, p, a)), _) => place_camera(&mut tf, &mut ctl, Vec3::from_array(scene::to_bevy32(p)), a[0], a[1]),
-                (None, None, Some((_, _, (p, a)))) => place_camera(&mut tf, &mut ctl, Vec3::from_array(scene::to_bevy32(p)), a[0], a[1]),
+            match (spawn, whole) {
+                (Some((p, pitch, yaw)), _) => place_camera(&mut tf, &mut ctl, p, pitch, yaw),
+                (None, Some((_, _, (p, a)))) => place_camera(&mut tf, &mut ctl, Vec3::from_array(scene::to_bevy32(p)), a[0], a[1]),
                 _ => place_camera(&mut tf, &mut ctl, Vec3::new(0.0, 2000.0, 0.0), 30.0, 0.0),
             }
         }
@@ -1156,7 +1123,7 @@ fn poll_loader(world: &mut World) {
     let map_models: HashSet<String> = world.resource::<Ents>().pick.values().filter_map(|p| p.model.clone()).collect();
     if !world.contains_resource::<Catalog>() {
         let py = world.resource::<AppPaths>().0.python.clone();
-        let tools = world.resource::<AppPaths>().0.edits_py.parent().map(Path::to_path_buf).unwrap_or_default();
+        let tools = world.resource::<AppPaths>().0.palette_tools.clone();
         world.insert_resource(Catalog::new(&py, &tools, &map_models));
     }
     // a cached catalogue is ready at once, so catalog_poll never sees it change
@@ -1197,8 +1164,14 @@ fn frame_overview(world: &mut World, lo: [f32; 3], hi: [f32; 3]) -> Option<([f32
     let mut q = world.query_filtered::<(&Camera, &Projection), With<MainCam>>();
     let (size, fov) = q.single(world).ok().map(|(c, p)| (c.logical_viewport_size(), if let Projection::Perspective(p) = p { p.fov } else { 62f32.to_radians() }))?;
     let size = size.unwrap_or(Vec2::new(1600.0, 900.0));
-    // the 3D view is what the panels leave of the window; the camera itself spans the whole window
-    let view = world.resource::<ui::UiState>().view_rect.map(|r| (Vec2::new(r.min.x, r.min.y), Vec2::new(r.max.x, r.max.y))).unwrap_or((Vec2::ZERO, size));
+    // the 3D view is what the panels leave of the window; the camera itself spans the whole window, unless the
+    // flat views are docked: then its lens is moved onto the 3D view already
+    let rect = world.resource::<ui::UiState>().view_rect;
+    let (size, view) = match rect {
+        Some(r) if ui::ortho::lens_on(world) => (Vec2::new(r.width(), r.height()), (Vec2::ZERO, Vec2::new(r.width(), r.height()))),
+        Some(r) => (size, (Vec2::new(r.min.x, r.min.y), Vec2::new(r.max.x, r.max.y))),
+        None => (size, (Vec2::ZERO, size)),
+    };
     Some(frame_box(lo, hi, fov, size, view))
 }
 
@@ -1379,7 +1352,6 @@ pub fn lay_back(world: &mut World, label: &str, c: Changes) -> Result<usize, Str
         for r in rest {
             g.changes.extend(r.changes);
             g.solids.extend(r.solids);
-            g.forget.extend(r.forget);
             g.world.extend(r.world);
             g.heads.extend(r.heads);
             g.shells.extend(r.shells);
@@ -1408,6 +1380,12 @@ pub fn check_autosave(world: &mut World) {
     let legacy = [format!("{}.autosave.vmf", catalog::copy_key(&stem, &doc_path)), format!("{}.autosave.vmf", world.resource::<AppPaths>().0.map_name)];
     let found = crashcopy::find(&doc_path, &legacy);
     if found.is_empty() {
+        return;
+    }
+    if app::history::is_view_copy(&doc_path) {
+        for f in found {
+            crashcopy::remove(&f.file);
+        }
         return;
     }
     let map_time = std::fs::metadata(&doc_path).and_then(|m| m.modified()).ok();
@@ -1526,8 +1504,10 @@ fn autosave(world: &mut World, mut seen: Local<Option<(u64, u64)>>, mut snapped:
     let Some(ed) = world.get_resource::<editor::Editor>() else { return };
     let now = (ed.revision, ed.doc.epoch);
     let mut file = None;
+    // an old copy opened for a look is never saved, so there is nothing of it to offer back after a crash
+    let view = app::history::is_view_copy(&ed.doc.path);
     if *seen != Some(now) {
-        if !ed.doc.is_dirty() {
+        if !ed.doc.is_dirty() || view {
             *seen = Some(now);
             crashcopy::clear(crashcopy::Clear::Saved);
             tabs::clean(&ed.doc.path);
@@ -1559,19 +1539,23 @@ fn autosave(world: &mut World, mut seen: Local<Option<(u64, u64)>>, mut snapped:
 /// their own state, selected ones always show. What is not drawn is not picked either.
 fn apply_visibility(
     mut tick: Local<u32>,
+    mut last_eye: Local<Option<Vec3>>,
     mut view: ResMut<ViewState>,
     sel: Res<Selection>,
     ents: Res<Ents>,
     cam: Query<&Transform, (With<MainCam>, Without<EntRoot>)>,
     mut q: Query<(&EntRoot, &Transform, &mut Visibility), Without<WorldPart>>,
     mut wq: Query<(&WorldPart, &mut Visibility, Option<&brushes::ZoneFaces>), Without<EntRoot>>,
+    new_parts: Query<(), Added<WorldPart>>,
 ) {
     *tick += 1;
     let fading = view.foliage_distance > 0.0;
-    if !view.is_changed() && !sel.is_changed() && !ents.is_changed() && !(fading && *tick % 8 == 0) {
+    let Ok(c) = cam.single() else { return };
+    let moved = fading && *tick % 8 == 0 && *last_eye != Some(c.translation);
+    if !view.is_changed() && !sel.is_changed() && !ents.is_changed() && !moved && new_parts.is_empty() {
         return;
     }
-    let Ok(c) = cam.single() else { return };
+    *last_eye = Some(c.translation);
     let d2 = view.foliage_distance * view.foliage_distance;
     let mut culled = HashSet::new();
     for (root, tf, mut vis) in &mut q {

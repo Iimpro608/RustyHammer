@@ -4,7 +4,7 @@ the control port, saves under a new name and compares bytes with the original:
   carry the position (origin; plane and texture axes) differ;
   delete a prop / a world brush: the saved file is the original with exactly that block cut out;
   add a prop / a world brush / a detail brush: the saved file is the original with exactly one new block put in.
-Also the outlines of instances, overlays and decals for the map. Usage: newmap_foreign_edits.py [vmf ...]
+Also the instance outlines, editable pictures and fallback markers. Usage: newmap_foreign_edits.py [vmf ...]
 (default: rp_duskfall, the 37 MB Hammer++ map, and the source-vmf sample with instances)."""
 import os, re, shutil, sys, time
 
@@ -153,10 +153,19 @@ def run_map(e, src):
     c = Case(e, src, d, 'outlines')
     print('opened in', c.open(), 's', flush=True)
     fo = e.call(cmd='foreign')
+    pics = e.call(cmd='decal', op='info')
     print('outlines:', fo.get('outlines'), 'lines', fo.get('outline_lines'), 'missing instances', fo.get('missing_instances'), flush=True)
     for k in ('instance', 'overlay', 'decal'):
         n_file = len(re.findall(rb'"classname" "' + {'instance': b'func_instance', 'overlay': b'info_overlay', 'decal': b'infodecal'}[k] + rb'"', raw))
-        check((fo.get('outlines') or {}).get(k, 0) == n_file, f'{k}: {n_file} in the file, {(fo.get("outlines") or {}).get(k, 0)} outlined')
+        outlined = (fo.get('outlines') or {}).get(k, 0)
+        if k == 'instance':
+            check(outlined == n_file, f'{k}: {n_file} in the file, {outlined} outlined')
+        else:
+            entries = pics[k + 's']
+            check(len(entries) == n_file, f'{k}: {n_file} in the file, {len(entries)} in the tool')
+            check(outlined <= n_file and all(i['key'] != k for i in fo['items']), f'{k}: {outlined} fallback markers, supported')
+            if k == 'decal':
+                check(outlined + sum(d['drawn'] for d in entries) == n_file, 'every point decal drawn or marked')
         f = (fo.get('first') or {}).get(k)
         if f:
             at = f['at']

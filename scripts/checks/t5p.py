@@ -139,7 +139,8 @@ try:
 
     above(MIX, 'mix_before')
     e.click('paint:replace:a')
-    check(e.ui()['terrain_tool']['allow'] == [[ROCK, DTEX]], f'answer kept: {e.ui()["terrain_tool"]["allow"]}')
+    e.settle(6)
+    check(e.ui()['terrain_tool']['ask'] is None, 'answered: the square changed at once, nothing kept for other squares')
     look(MIX)
     d = stroke()
     above(MIX, 'mix_live')

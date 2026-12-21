@@ -1,4 +1,4 @@
-//! Reading a map file before it is opened, and writing one that is not the generator's working copy:
+//! Reading a map file before it is opened, and writing it:
 //! the file itself, losslessly, with the previous version kept in the data folder.
 
 use std::path::{Path, PathBuf};

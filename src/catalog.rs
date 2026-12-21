@@ -253,7 +253,7 @@ const SLOTS: usize = 8;
 const THUMB_RETRY: Duration = Duration::from_secs(120);
 
 /// Name for per-copy cache files: the map name plus a hash of the file's full path, so a test copy
-/// and the working copy never share an autosave or a picture.
+/// and the original never share an autosave or a picture.
 pub fn copy_key(map: &str, file: &std::path::Path) -> String {
     let s = file.to_string_lossy().replace('\\', "/").to_lowercase();
     let mut h: u32 = 0x811c9dc5;
@@ -286,7 +286,7 @@ pub fn failure_text(e: &str) -> String {
     } else if l.contains("permissionerror") || l.contains("permission denied") {
         "Нет права записи в папку данных программы (%LOCALAPPDATA%\\RustyHammer). Проверьте права на эту папку и нажмите «Повторить».".into()
     } else if l.contains("modulenotfounderror") || l.contains("no module named") {
-        "Не найдены скрипты палитры Hammer (build_hammer/tools). Проверьте, что папка Вдовьего поля на месте.".into()
+        "Не найдены скрипты палитры Hammer (build_hammer/tools): каталог моделей не из чего собрать.".into()
     } else if l.contains("mount") || l.contains("garrysmod") || l.contains("filenotfounderror") {
         "Не найдены игровые файлы (Garry's Mod или пакеты из mount.cfg). Проверьте настройки проекта.".into()
     } else {

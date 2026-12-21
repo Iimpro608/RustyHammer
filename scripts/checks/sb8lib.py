@@ -3,7 +3,7 @@ import json, os, shutil, socket, subprocess, sys, time
 
 import ownport
 
-SB = 'C:/rh_sandbox'
+SB = 'C:/Users/user/AppData/Local/Temp/tmp/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad'
 # SB8_DIR and SB8_PORT run the same checks in a second sandbox while this one is busy
 W = os.environ.get('SB8_DIR') or SB + '/sb8'
 SHOTS = W + '/shots'

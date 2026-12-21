@@ -60,6 +60,7 @@ icon_table! {
     ReplaceMat "act_replace_mat" 18 "Заменить материал везде на карте";
     ClipCopy "act_clip_copy" 18 "Копировать в буфер ({key:sel.copy})";
     Paste "act_paste" 18 "Вставить у курсора ({key:edit.paste})";
+    PastePlace "act_paste_place" 18 "Вставить на прежнее место ({key:edit.paste_place})";
     ClipCut "act_clip_cut" 18 "Вырезать в буфер ({key:sel.cut})";
     Delete "act_delete" 18 "Удалить";
     GroundAll "act_ground_all" 18 "Выбрать всю землю";
@@ -92,7 +93,6 @@ icon_table! {
     Reset "act_reset" 14 "Вернуть как было (снять ручную правку)";
     Close "act_close" 14 "Закрыть";
     // top bar and panel controls
-    Places "view_places" 18 "Места на карте";
     Layers "view_layers" 18 "Слои: что показывать";
     ViewMenu "view_menu" 18 "Вид: дальность, сетка, ночь, значки";
     Minimap "view_minimap" 18 "Карта сверху";
@@ -152,6 +152,9 @@ icon_table! {
     EntMover "ent_mover" 26 "Подвижная часть: платформа, ворота";
     EntBreak "ent_break" 26 "Ломается от ударов и выстрелов";
     PrefabSave "act_prefab_save" 18 "Запомнить выбранное как заготовку";
+    ToModel "act_to_model" 18 "Превратить блоки в одну готовую модель";
+    Cover "act_cover" 18 "Накрыть сверху: плита по форме выбранных блоков";
+    Taper "act_taper" 18 "Сузить кверху: верх блока меньше низа, бока наклонные";
     Prefabs "cat_prefabs" 18 "Мои заготовки в каталоге";
     PhysDrop "act_phys_drop" 18 "Уронить: вещи падают и ложатся, как в игре";
     PhysScatter "act_phys_scatter" 18 "Набросать кучу вещей, которые падают и ложатся";
@@ -225,6 +228,7 @@ icon_table! {
     View2dTop "view_2d_top" 18 "2D-вид сверху";
     View2dFront "view_2d_front" 18 "2D-вид спереди";
     View2dSide "view_2d_side" 18 "2D-вид сбоку";
+    ViewLayout "view_layout" 18 "Раскладка: 3D и 2D-виды рядом";
     GridSmaller "ui_grid_smaller" 14 "Сетка мельче";
     GridBigger "ui_grid_bigger" 14 "Сетка крупнее";
     Snap "ui_snap" 14 "Привязка к сетке";
@@ -250,8 +254,6 @@ icon_table! {
     TurnRight "act_turn_right" 18 "Повернуть на 90° вправо";
     NameStructure "act_name_structure" 14 "Запомнить постройку под именем";
     ApplyHere "act_apply_here" 14 "Применить правку всё равно сюда";
-    Forget "act_forget" 14 "Забыть правку";
-    WarnStale "warn_stale" 16 "Правка блока не нашла свой блок";
     WarnHeight "warn_height" 16 "Постройка висит или утоплена";
     WarnGap "warn_gap" 16 "Щель у пола или потолка: свет пройдёт";
     CloseGap "act_close_gap" 14 "Прижать плиту к стене: щель закроется";
@@ -382,6 +384,7 @@ icon_table! {
     Props "act_props" 18 "Свойства выбранного";
     ToolDecal "tool_decal" 22 "Наклейка: картинка на стену, пол или землю";
     TerrainNew "terrain_new" 22 "Новый рельеф: прямоугольник земли";
+    WallPaint "wall_paint" 22 "Красить эту сторону: краска поверх стены, кистью, как на земле";
     TerrainImage "terrain_image" 22 "Рельеф из картинки высот";
     Hollow "act_hollow" 18 "Сделать блок полым";
     Merge "act_merge" 18 "Слить блоки в один";
@@ -805,10 +808,13 @@ pub fn paint_vector(p: &egui::Painter, r: egui::Rect, icon: Icon, c: egui::Color
             p.line_segment([pt(-0.12, 0.38), pt(0.25, -0.15)], s);
             p.line_segment([pt(0.12, 0.38), pt(-0.25, -0.15)], s);
         }
-        Icon::ClipCopy | Icon::Paste => {
+        Icon::ClipCopy | Icon::Paste | Icon::PastePlace => {
             rect((-0.6, -0.6), (0.6, 0.85));
             rect((-0.25, -0.85), (0.25, -0.5));
-            if icon == Icon::Paste {
+            if icon == Icon::PastePlace {
+                p.line_segment([pt(-0.3, 0.3), pt(0.3, 0.3)], s);
+                p.line_segment([pt(0.0, 0.0), pt(0.0, 0.6)], s);
+            } else if icon == Icon::Paste {
                 p.line_segment([pt(-0.3, 0.0), pt(0.3, 0.0)], s);
                 p.line_segment([pt(-0.3, 0.4), pt(0.3, 0.4)], s);
             } else {
@@ -953,12 +959,6 @@ pub fn paint_vector(p: &egui::Painter, r: egui::Rect, icon: Icon, c: egui::Color
         Icon::Rename => {
             p.add(egui::Shape::closed_line(vec![pt(0.45, -0.85), pt(0.85, -0.45), pt(-0.35, 0.75), pt(-0.8, 0.85), pt(-0.7, 0.4)], s));
         }
-        Icon::Places => {
-            p.add(egui::Shape::line(arc(0.0, -0.3, 0.45, PI * 0.85, PI * 2.15), s));
-            p.line_segment([pt(-0.4, -0.1), pt(0.0, 0.85)], s);
-            p.line_segment([pt(0.4, -0.1), pt(0.0, 0.85)], s);
-            p.circle_filled(pt(0.0, -0.3), u * 0.13, c);
-        }
         Icon::Settings => {
             p.circle_stroke(ctr, u * 0.3, s);
             for k in 0..8 {
@@ -1092,6 +1092,11 @@ pub fn paint_vector(p: &egui::Painter, r: egui::Rect, icon: Icon, c: egui::Color
                 }
             }
         }
+        Icon::ViewLayout => {
+            rect((-0.85, -0.85), (0.85, 0.85));
+            p.line_segment([pt(0.15, -0.85), pt(0.15, 0.85)], s);
+            p.line_segment([pt(0.15, 0.05), pt(0.85, 0.05)], s);
+        }
         Icon::GridSmaller | Icon::GridBigger | Icon::Snap => {
             let n = if icon == Icon::GridBigger { 1 } else { 2 };
             for k in 1..=n * 2 - 1 {
@@ -1163,19 +1168,6 @@ pub fn paint_vector(p: &egui::Painter, r: egui::Rect, icon: Icon, c: egui::Color
         Icon::WarnOutside => {
             rect((-0.85, -0.85), (0.3, 0.3));
             arrow(pt(0.0, 0.0), pt(0.9, 0.9));
-        }
-        Icon::WarnStale => {
-            // the ghost box: dashed, with the spot it lost
-            let (a, b) = (-0.8f32, 0.8f32);
-            for k in 0..4 {
-                let t0 = a + (b - a) * (k as f32 * 2.0) / 7.0;
-                let t1 = a + (b - a) * (k as f32 * 2.0 + 1.0) / 7.0;
-                p.line_segment([pt(t0, a), pt(t1, a)], s);
-                p.line_segment([pt(t0, b), pt(t1, b)], s);
-                p.line_segment([pt(a, t0), pt(a, t1)], s);
-                p.line_segment([pt(b, t0), pt(b, t1)], s);
-            }
-            p.circle_filled(ctr, u * 0.22, c);
         }
         Icon::ToolFaces => {
             // a box with one face filled in

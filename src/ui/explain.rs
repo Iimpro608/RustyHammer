@@ -19,6 +19,8 @@ use crate::pick::Hit;
 use crate::scene::to_source;
 use crate::{MainCam, pick};
 
+const WALL_PAINT: &str = "Это краска поверх стены блока: красят её кистью «Красить» в «Земля», а убирают кнопкой «Убрать краску» в карточке блока или стороны.";
+
 /// What would make the thing selectable.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Fix {
@@ -157,12 +159,16 @@ pub fn why(world: &World, o: Vec3, d: Vec3) -> Option<Why> {
         let text = match kind {
             "brush_hidden" => format!("Блок {id} скрыт — его не выбрать"),
             "tool_brush" => format!("Блок {id} служебный (все стороны — текстуры tools/: clip, nodraw, небо) — его не выбрать"),
+            _ if crate::wallpaint::is_sheet_solid(world, id) => WALL_PAINT.to_string(),
             _ => "Этот рельеф не земля карты, а часть другой вещи: так его не выбрать. Лепят его в «Земля».".to_string(),
         };
         let fix = (kind == "brush_hidden").then_some(Fix::BrushesShowAll);
         return Some(Why { code: kind, text, id: Some(id), fix });
     }
     if brushes.is_some_and(|b| b.info.values().any(|i| i.geo.disp)) {
+        if skipped.is_some_and(|s| s.2 == "displacement" && crate::wallpaint::is_sheet_solid(world, s.0)) {
+            return Some(Why { code: "displacement", text: WALL_PAINT.into(), id: None, fix: None });
+        }
         return Some(Why { code: "displacement", text: "Этот рельеф не земля карты, а часть другой вещи: так его не выбрать. Лепят его в «Земля».".into(), id: None, fix: None });
     }
     Some(Why { code: "ground", text: "Геометрия карты без блока в этом редакторе: не выбирается".into(), id: None, fix: None })

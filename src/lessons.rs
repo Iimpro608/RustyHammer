@@ -1852,6 +1852,11 @@ fn run_requests(world: &mut World, reqs: Vec<Value>) {
 /// angles stay. A step played by «Показать» or a stroke moves the camera itself and is let be.
 fn fit_picture(world: &mut World) {
     let Some((g, free, screen)) = world.resource_mut::<Lessons>().fit_req.take() else { return };
+    // with flat views docked the camera's picture is the 3D view, not the window
+    let screen = if crate::ui::ortho::lens_on(world) { {
+        let u = world.resource::<crate::ui::UiState>();
+        u.view_rect.map_or(screen, |r| egui::Rect::from_min_max((r.min.to_vec2() / u.zoom).to_pos2(), (r.max.to_vec2() / u.zoom).to_pos2()))
+    } } else { screen };
     let (at, pts) = {
         let l = world.resource::<Lessons>();
         let Some(at) = l.run.as_ref().map(|r| (r.lesson, r.step)) else { return };
@@ -2266,7 +2271,7 @@ pub fn start(l: &mut Lessons, i: usize, settings: &crate::settings::Settings, ac
     }
     l.leave = Some((l.open_map.clone(), false));
     if let Some(m) = settings.lessons.get(&x.id).filter(|p| !p.finished && p.step > 0).and_then(|p| p.map.clone()).filter(|m| m.exists()) {
-        actions.push(Action::Open { path: Some(m), fresh: false, force: lesson_map });
+        actions.push(Action::Open { path: m, force: lesson_map });
         return;
     }
     actions.push(Action::NewMap(new_map_req(x, lesson_map)));

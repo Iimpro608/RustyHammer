@@ -485,6 +485,9 @@ pub(crate) fn own_name(l: &crate::app::project::Located, map: &Path) -> String {
 
 /// The folder's files grouped into resources.
 fn group(files: &[(String, PathBuf)]) -> Vec<Entry> {
+    // recoloured copies of materials («Яркость и цвет») are the editor's to make and tidy, not resources to manage
+    let files: Vec<(String, PathBuf)> = files.iter().filter(|(r, _)| !crate::tone::is_variant(r)).cloned().collect();
+    let files = &files[..];
     let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
     let by: BTreeMap<&str, &PathBuf> = files.iter().map(|(k, p)| (k.as_str(), p)).collect();
     let mut claimed: BTreeSet<String> = BTreeSet::new();
@@ -1713,7 +1716,7 @@ fn create(world: &mut World, id: Option<u64>) -> Result<Value, String> {
 }
 
 /// Puts the library's state into the content index and the catalogue at once.
-fn remount(world: &mut World) {
+pub(crate) fn remount(world: &mut World) {
     rescan(world);
     if let Some(mut cat) = world.get_resource_mut::<crate::catalog::Catalog>() {
         cat.lib_key = None;
@@ -1975,7 +1978,7 @@ fn pasted(world: &mut World, got: Result<Option<clip::Got>, String>, sticker: bo
         // program), so the things are pasted
         Ok(_) | Err(_) if or_paste => {
             let at = world.get_resource::<crate::ui::UiState>().and_then(|u| u.hit.map(|h| h.0)).map(crate::scene::to_source);
-            world.resource_mut::<Actions>().push(crate::actions::Action::Paste { pos: at });
+            world.resource_mut::<Actions>().push(crate::actions::Action::Paste { pos: at, in_place: false });
         }
         Ok(_) => {
             world.resource_mut::<Actions>().last_ui = Some("В буфере обмена нет картинки. Скопируйте её (в браузере — «Копировать изображение», в папке — сам файл) и нажмите ещё раз".into());
@@ -4035,10 +4038,6 @@ mod tests {
             saved_revision: 1,
             touched: Default::default(),
             found: Default::default(),
-            unrecorded: None,
-            forget: Vec::new(),
-            recorded: Default::default(),
-            opened_recorded: None,
         });
         world.insert_resource(crate::ui::UiState::new_for_test());
         world.init_resource::<crate::paint::Palette>();
@@ -4119,15 +4118,12 @@ mod tests {
 
     fn isolated_app_paths(dir: &Path) -> crate::AppPaths {
         crate::AppPaths(crate::scene::Paths {
-            wf: dir.join("wf"),
             vmf: dir.join("wf/edit/none.vmf"),
             mount_cfg: dir.join("wf/mount.cfg"),
             gmod: dir.join("gmod"),
             python: PathBuf::from("python"),
-            edits_py: dir.join("wf/edits.py"),
-            edit_dir: dir.join("wf/edit"),
+            palette_tools: dir.join("wf/tools"),
             map_name: "none".into(),
-            shots_json: dir.join("wf/shots.json"),
         })
     }
 
@@ -4159,10 +4155,6 @@ mod tests {
             saved_revision: 1,
             touched: Default::default(),
             found: Default::default(),
-            unrecorded: None,
-            forget: Vec::new(),
-            recorded: Default::default(),
-            opened_recorded: None,
         });
         world.insert_resource(ProjectState {
             cur: Some(located.clone()),
@@ -4616,10 +4608,6 @@ mod tests {
             saved_revision: 1,
             touched: Default::default(),
             found: Default::default(),
-            unrecorded: None,
-            forget: Vec::new(),
-            recorded: Default::default(),
-            opened_recorded: None,
         });
         world.insert_resource(isolated_app_paths(&d));
         world.insert_resource(crate::settings::Settings::default());

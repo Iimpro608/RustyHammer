@@ -12,7 +12,6 @@ fn what(stage: &str) -> (&'static str, &'static str) {
         "vbsp" => ("Геометрия", "одинаково"),
         "vvis" => ("Видимость", "в черновике рисуется лишнее за стенами, FPS ниже"),
         "vrad" => ("Свет", "в черновике нет HDR, тени жёстче"),
-        "pack" => ("Упаковка", "в полной файл карты сжат"),
         _ => ("Шаг", ""),
     }
 }
@@ -30,13 +29,13 @@ fn est(plan: &Value, mode: &str, stage: &str) -> Option<f64> {
     plan.get(mode)?.get("estimate")?.get(stage)?.as_f64()
 }
 
-pub fn summary(ui: &mut egui::Ui, plan: Option<&Value>, plain: bool, actions: &mut crate::actions::Actions) {
+pub fn summary(ui: &mut egui::Ui, plan: Option<&Value>, actions: &mut crate::actions::Actions) {
     let r = egui::CollapsingHeader::new(egui::RichText::new("Во что обходятся настройки").size(13.5)).id_salt("build_cost").default_open(false).show(ui, |ui| {
         let Some(plan) = plan else {
             ui.label(theme::faint("Считаю…"));
             return;
         };
-        let stages: &[&str] = if plain { &["vbsp", "vvis", "vrad"] } else { &["vbsp", "vvis", "vrad", "pack"] };
+        let stages = ["vbsp", "vvis", "vrad"];
         egui::Grid::new("build_cost_grid").num_columns(4).spacing(egui::vec2(12.0, 4.0)).striped(true).show(ui, |ui| {
             for h in ["", "черновик", "полная", "разница в игре"] {
                 ui.label(theme::faint(h));
@@ -52,15 +51,12 @@ pub fn summary(ui: &mut egui::Ui, plan: Option<&Value>, plain: bool, actions: &m
                 ui.end_row();
             }
         });
-        let measured = plan.get("draft").and_then(|m| m.get("measured")).and_then(Value::as_bool).unwrap_or(!plain);
+        let measured = plan.get("draft").and_then(|m| m.get("measured")).and_then(Value::as_bool).unwrap_or(false);
         ui.label(theme::faint(if measured {
             "Секунды — по прошлым сборкам этой карты на этом компьютере. «—» — шаг не нужен: возьмётся из прошлой сборки."
         } else {
             "Секунды — прикидка по размеру карты; после первой сборки здесь будут замеры."
         }));
-        if !plain {
-            ui.label(egui::RichText::new("«Щадящий режим»: сборка на половине ядер и с низким приоритетом — примерно вдвое дольше (прикидка, не замер).").size(12.0).color(theme::TEXT_DIM));
-        }
         if let Some(p) = super::disp::cached().filter(|p| p.lowered > 0) {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {

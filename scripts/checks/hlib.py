@@ -6,7 +6,7 @@ WF_HOUSE_EXE the editor to test (default <root>/housetarget/release/rusty-hammer
 import json, os, shutil, socket, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SB = os.environ.get('WF_HOUSE_SB', 'C:/rh_sandbox').replace('\\', '/')
+SB = os.environ.get('WF_HOUSE_SB', 'C:/Users/user/AppData/Local/Temp/tmp/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad').replace('\\', '/')
 W = SB + '/sbhouse'
 SHOTS = W + '/shots'
 os.makedirs(SHOTS, exist_ok=True)

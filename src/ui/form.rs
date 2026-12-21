@@ -199,6 +199,22 @@ pub fn folds_changed(ctx: &egui::Context) -> Option<Vec<String>> {
     })
 }
 
+/// Whether the section `key` (a card's own name for it) was turned against its default, as the settings keep it.
+pub fn turned(ctx: &egui::Context, key: &str) -> bool {
+    ctx.data(|d| d.get_temp::<(std::collections::BTreeSet<String>, bool)>(egui::Id::new(FOLDS))).is_some_and(|f| f.0.contains(key))
+}
+
+/// The section `key` turned the other way; written into the settings with the others.
+pub fn turn(ctx: &egui::Context, key: &str) {
+    ctx.data_mut(|d| {
+        let e = d.get_temp_mut_or_default::<(std::collections::BTreeSet<String>, bool)>(egui::Id::new(FOLDS));
+        if !e.0.remove(key) {
+            e.0.insert(key.to_string());
+        }
+        e.1 = true;
+    });
+}
+
 pub fn folds_loaded(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<(std::collections::BTreeSet<String>, bool)>(egui::Id::new(FOLDS)).is_some())
 }

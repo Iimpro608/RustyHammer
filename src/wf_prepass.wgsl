@@ -13,6 +13,8 @@ struct WfParams {
     motion: vec4<f32>,
     anim: vec4<f32>,
     pbr: vec4<f32>,
+    bma: vec4<f32>,
+    bmb: vec4<f32>,
 };
 
 @group(#{MATERIAL_BIND_GROUP}) @binding(0) var<uniform> p: WfParams;
@@ -44,8 +46,16 @@ fn framed(uv1: vec2<f32>, a: vec4<f32>, t: f32) -> vec2<f32> {
 fn cut(in: prepass_io::VertexOutput) {
 #ifdef VERTEX_UVS_A
     let uv = vec3<f32>(in.uv, 1.0);
-    let uv1 = framed(moved(vec2<f32>(dot(p.xf1a.xyz, uv), dot(p.xf1b.xyz, uv)), p.motion, globals.time), p.anim, globals.time);
+    let moving = moved(vec2<f32>(dot(p.xf1a.xyz, uv), dot(p.xf1b.xyz, uv)), p.motion, globals.time);
+    let uv1 = framed(moving, p.anim, globals.time);
+#ifdef DEPTH_PREPASS
+    // Sample the same mip as the colour pass. A full-resolution leaf can otherwise
+    // hide the sky through a hole that the colour pass leaves open at a distance.
+    let scale = vec2<f32>(1.0, 1.0 / max(p.anim.x, 1.0));
+    let a = textureSampleGrad(t1, s1, uv1, dpdx(moving) * scale, dpdy(moving) * scale).a * p.tint.a;
+#else
     let a = textureSampleLevel(t1, s1, uv1, 0.0).a * p.tint.a;
+#endif
     if (p.flags.x != 0.0 && p.flags.y > 0.5 && a < abs(p.flags.x)) {
         discard;
     }

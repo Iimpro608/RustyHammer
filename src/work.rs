@@ -16,7 +16,7 @@ use crate::editor::{self, Editor, Ents, History, Selection, ViewState};
 use crate::layers::Layer;
 use crate::scene;
 use crate::tools::{self, Groups};
-use crate::{AppPaths, MainCam, Places};
+use crate::{AppPaths, MainCam};
 
 /// Saved variants, bookmarks: next to the settings file, so test runs keep their own.
 pub fn state_dir() -> PathBuf {
@@ -76,19 +76,18 @@ pub struct WhereQuery {
     pub class: Option<String>,
     pub exact: bool,
     pub tag: Option<String>,
-    pub site: Option<String>,
     pub layer: Option<String>,
     pub expr: Option<String>,
 }
 
 /// Fills the finder: everything of the same kinds as `ids` (or exactly them), of a model or class, with
-/// a tag, at a site, on a layer or matching an expression. Nearest to the camera first.
+/// a tag, on a layer or matching an expression. Nearest to the camera first.
 pub fn where_find(world: &mut World, q: WhereQuery, step: Option<i64>, select_all: bool, clear: bool) -> ActionResult {
     if clear {
         *world.resource_mut::<Finder>() = Finder::default();
         return Ok(json!({"count": 0}));
     }
-    let filtered = q.tag.is_some() || q.site.is_some() || q.layer.is_some() || q.expr.is_some();
+    let filtered = q.tag.is_some() || q.layer.is_some() || q.expr.is_some();
     let searching = q.ids.is_some() || q.model.is_some() || q.class.is_some() || filtered;
     if searching {
         let layer = match &q.layer {
@@ -102,8 +101,8 @@ pub fn where_find(world: &mut World, q: WhereQuery, step: Option<i64>, select_al
         let mut keys: Vec<String> = Vec::new();
         let mut label: Vec<String> = Vec::new();
         let picked: Vec<u64> = if q.exact || filtered {
-            let mut ids: Vec<u64> = if q.tag.is_some() || q.site.is_some() || layer.is_some() {
-                ids_with(world, q.tag.as_deref(), q.site.as_deref(), layer)
+            let mut ids: Vec<u64> = if q.tag.is_some() || layer.is_some() {
+                ids_with(world, q.tag.as_deref(), layer)
             } else if q.exact {
                 q.ids.clone().unwrap_or_default()
             } else {
@@ -122,9 +121,6 @@ pub fn where_find(world: &mut World, q: WhereQuery, step: Option<i64>, select_al
             }
             if let Some(t) = &q.tag {
                 label.push(crate::tagger::label(t));
-            }
-            if let Some(s) = &q.site {
-                label.push(s.clone());
             }
             if let Some(l) = layer {
                 label.push(l.label().to_string());
@@ -208,60 +204,7 @@ pub fn where_find(world: &mut World, q: WhereQuery, step: Option<i64>, select_al
         world.resource_mut::<Selection>().ids = visible.into_iter().collect();
     }
     let f = world.resource::<Finder>();
-    let by_site = by_site(world, &f.ids);
-    Ok(json!({"label": f.label, "count": f.ids.len(), "cur": f.cur, "ids": f.ids.iter().take(500).collect::<Vec<_>>(), "by_site": by_site}))
-}
-
-// ------------------------------------------------------------------------------------------ places
-
-/// Named places reduced to sites ("Хутор — улица" and "Хутор — сверху" are one), with a centre each.
-pub fn sites(places: &Places) -> Vec<(String, Vec2)> {
-    let mut acc: BTreeMap<String, (Vec2, f32)> = BTreeMap::new();
-    for (key, pos, _) in &places.0 {
-        if !crate::PLACE_NAMES.iter().any(|(k, _)| k == key) {
-            continue;
-        }
-        let name = crate::place_label(key).split(" — ").next().unwrap_or(key).to_string();
-        let e = acc.entry(name).or_insert((Vec2::ZERO, 0.0));
-        e.0 += Vec2::new(pos[0], pos[1]);
-        e.1 += 1.0;
-    }
-    acc.into_iter().map(|(k, (s, n))| (k, s / n)).collect()
-}
-
-/// Sites farther than this from an entity do not claim it, units.
-const SITE_REACH: f32 = 3200.0;
-
-pub fn site_of(sites: &[(String, Vec2)], p: [f32; 3]) -> Option<usize> {
-    let q = Vec2::new(p[0], p[1]);
-    sites
-        .iter()
-        .enumerate()
-        .map(|(k, (_, c))| (k, c.distance(q)))
-        .filter(|(_, d)| *d < SITE_REACH)
-        .min_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(k, _)| k)
-}
-
-pub const NO_SITE: &str = "в поле, вне мест";
-
-fn by_site(world: &World, ids: &[u64]) -> Value {
-    json!(site_counts(world, ids).into_iter().collect::<BTreeMap<_, _>>())
-}
-
-/// How many of `ids` stand at each site, most first.
-pub fn site_counts(world: &World, ids: &[u64]) -> Vec<(String, usize)> {
-    let s = sites(world.resource::<Places>());
-    let ed = world.resource::<Editor>();
-    let mut n: HashMap<String, usize> = HashMap::new();
-    for id in ids {
-        let Some(o) = ed.doc.get(*id).and_then(|e| e.vec3("origin")) else { continue };
-        let name = site_of(&s, o).map(|k| s[k].0.clone()).unwrap_or_else(|| NO_SITE.into());
-        *n.entry(name).or_default() += 1;
-    }
-    let mut v: Vec<(String, usize)> = n.into_iter().collect();
-    v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    v
+    Ok(json!({"label": f.label, "count": f.ids.len(), "cur": f.cur, "ids": f.ids.iter().take(500).collect::<Vec<_>>()}))
 }
 
 // ------------------------------------------------------------------------------------------ statistics
@@ -273,7 +216,6 @@ pub struct Stats {
     /// kind key, count, of them mine
     pub by_model: Vec<(String, usize, usize)>,
     pub by_tag: Vec<(String, usize)>,
-    pub by_site: Vec<(String, usize)>,
     pub added: usize,
     pub changed: usize,
     pub removed: usize,
@@ -287,11 +229,9 @@ pub fn stats(world: &World) -> Stats {
     let ed = world.resource::<Editor>();
     let ents = world.resource::<Ents>();
     let cat = world.get_resource::<Catalog>();
-    let s = sites(world.resource::<Places>());
     let mut layer: HashMap<Layer, usize> = HashMap::new();
     let mut model: HashMap<String, (usize, usize)> = HashMap::new();
     let mut tags: HashMap<String, usize> = HashMap::new();
-    let mut site: HashMap<String, usize> = HashMap::new();
     let mut total = 0;
     for (id, e) in ed.doc.points() {
         total += 1;
@@ -309,10 +249,6 @@ pub fn stats(world: &World) -> Stats {
                 *tags.entry(t).or_default() += 1;
             }
         }
-        if let Some(o) = e.vec3("origin") {
-            let name = site_of(&s, o).map(|k| s[k].0.clone()).unwrap_or_else(|| NO_SITE.into());
-            *site.entry(name).or_default() += 1;
-        }
     }
     let (mut added, mut changed) = (0, 0);
     for id in ed.doc.changed_ids() {
@@ -329,10 +265,8 @@ pub fn stats(world: &World) -> Stats {
     by_model.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     let mut by_tag: Vec<(String, usize)> = tags.into_iter().collect();
     by_tag.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    let mut by_site: Vec<(String, usize)> = site.into_iter().collect();
-    by_site.sort_by(|a, b| b.1.cmp(&a.1));
     let built = crate::build::built_summary(world);
-    Stats { total, by_layer, by_model, by_tag, by_site, added, changed, removed, generated: total - added, built, rev: ed.revision }
+    Stats { total, by_layer, by_model, by_tag, added, changed, removed, generated: total - added, built, rev: ed.revision }
 }
 
 pub fn stats_json(world: &World, top: usize) -> Value {
@@ -346,16 +280,14 @@ pub fn stats_json(world: &World, top: usize) -> Value {
         "by_model": s.by_model.iter().take(top).map(|(k, n, m)| json!({"key": k, "count": n, "mine": m})).collect::<Vec<_>>(),
         "models": s.by_model.len(),
         "by_tag": s.by_tag.iter().map(|(t, n)| json!({"tag": t, "count": n})).collect::<Vec<_>>(),
-        "by_site": s.by_site.iter().map(|(t, n)| json!({"site": t, "count": n})).collect::<Vec<_>>(),
     })
 }
 
-/// Ids of everything carrying a tag, or standing at a site.
-pub fn ids_with(world: &World, tag: Option<&str>, site: Option<&str>, layer: Option<Layer>) -> Vec<u64> {
+/// Ids of everything carrying a tag or on a layer.
+pub fn ids_with(world: &World, tag: Option<&str>, layer: Option<Layer>) -> Vec<u64> {
     let ed = world.resource::<Editor>();
     let ents = world.resource::<Ents>();
     let cat = world.get_resource::<Catalog>();
-    let s = sites(world.resource::<Places>());
     ed.doc
         .points()
         .filter(|(id, e)| {
@@ -367,12 +299,6 @@ pub fn ids_with(world: &World, tag: Option<&str>, site: Option<&str>, layer: Opt
             if let Some(t) = tag {
                 let ok = model_key(e).zip(cat).map(|(m, c)| c.tags_of(&m).iter().any(|x| x == t)).unwrap_or(false);
                 if !ok {
-                    return false;
-                }
-            }
-            if let Some(want) = site {
-                let name = e.vec3("origin").and_then(|o| site_of(&s, o)).map(|k| s[k].0.as_str()).unwrap_or(NO_SITE);
-                if name != want {
                     return false;
                 }
             }
@@ -679,7 +605,7 @@ pub fn scan(world: &mut World) -> ActionResult {
                 let held = editor::cast(w, Vec3::new(x, p.lo.y - 0.5, z), Vec3::NEG_Y, &[id].into_iter().collect(), true).map(|r| r.t < gap - 4.0).unwrap_or(false);
                 (!held).then(|| Problem { id, kind: Trouble::Floating, detail: format!("на {:.0} ед. ({:.1} м)", gap, gap / tools::UNITS_PER_M), lift: Some(-gap) })
             } else if ground - p.lo.y > height * if dug_in(m) { SUNK_SHARE_DEEP } else { SUNK_SHARE } && ground < p.hi.y + height && ents.mine.contains(&id) {
-                // the generator sinks rocks, roots and ruins on purpose; only the owner's own things count
+                // a map may sink rocks, roots and ruins on purpose; only the owner's own things count
                 Some(Problem { id, kind: Trouble::Sunk, detail: format!("в земле {:.0} % высоты", ((ground - p.lo.y) / height * 100.0).min(100.0)), lift: Some(ground - p.lo.y) })
             } else {
                 None
@@ -847,9 +773,9 @@ pub fn merge_last(world: &mut World, n: usize, label: &str) {
     let mut order: Vec<u64> = Vec::new();
     let mut map: HashMap<u64, editor::Change> = HashMap::new();
     let mut heads: Vec<(u64, crate::doc::Head, crate::doc::Head)> = Vec::new();
-    let mut groups: Vec<Vec<u64>> = Vec::new();
+    let mut merged = editor::Group::default();
     for g in tail {
-        groups.extend(g.groups);
+        crate::assist_edit::merge_groups(&mut merged, g.groups, g.removed_groups, g.group_names);
         for (id, before, after) in g.heads {
             match heads.iter_mut().find(|c| c.0 == id) {
                 Some(c) => c.2 = after,
@@ -867,7 +793,7 @@ pub fn merge_last(world: &mut World, n: usize, label: &str) {
         }
     }
     let changes = order.into_iter().filter_map(|id| map.remove(&id)).collect();
-    h.undo.push(editor::Group { label: label.to_string(), changes, solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new(), heads, cordons: None, shells: Vec::new(), groups, strict_ground_size: false, strict_id: None });
+    h.undo.push(editor::Group { label: label.to_string(), changes, heads, ..merged });
 }
 
 // ------------------------------------------------------------------------------------------ natural look
@@ -1042,8 +968,8 @@ fn find_variant(world: &World, name: &str) -> Result<VariantInfo, String> {
         .ok_or_else(|| format!("no variant {name}; have: {}", list.iter().map(|v| v.name.as_str()).collect::<Vec<_>>().join(", ")))
 }
 
-/// Puts the map back as the variant had it, as one undo step. Refuses a variant of another lineage
-/// of the working copy (most ids gone) unless `force`.
+/// Puts the map back as the variant had it, as one undo step. Refuses a variant of another version of the
+/// map (most ids gone) unless `force`.
 pub fn variant_restore(world: &mut World, name: &str, force: bool) -> ActionResult {
     let v = find_variant(world, name)?;
     let s: Snapshot = serde_json::from_str(&std::fs::read_to_string(&v.file).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
@@ -1074,7 +1000,7 @@ pub fn variant_restore(world: &mut World, name: &str, force: bool) -> ActionResu
     };
     let gone_share = missing as f32 / s.ents.len().max(1) as f32;
     if gone_share > 0.05 && !force {
-        return Err(format!("variant «{}» does not match this working copy: {missing} of {} things never existed here (map regenerated?); force to restore anyway", s.name, s.ents.len()));
+        return Err(format!("variant «{}» does not match this map: {missing} of {} things never existed here; force to restore anyway", s.name, s.ents.len()));
     }
     // brushes: back to the file, then the checkpoint's own states on top
     let (solids, brushes_note) = {
@@ -1164,10 +1090,8 @@ pub fn bookmark(world: &mut World, save: Option<String>, go: Option<String>, del
         let pos: [f32; 3] = serde_json::from_value(cj["pos"].clone()).unwrap_or([0.0; 3]);
         let ang: [f32; 2] = serde_json::from_value(cj["ang"].clone()).unwrap_or([0.0; 2]);
         let name = if n.trim().is_empty() {
-            let s = sites(world.resource::<Places>());
-            let place = site_of(&s, pos).map(|k| s[k].0.clone()).unwrap_or_else(|| "Вид".into());
-            let k = list.iter().filter(|b| b.name.starts_with(&place)).count() + 1;
-            format!("{place} {k}")
+            let k = list.iter().filter(|b| b.name.starts_with("Вид")).count() + 1;
+            format!("Вид {k}")
         } else {
             n.trim().to_string()
         };

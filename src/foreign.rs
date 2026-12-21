@@ -30,7 +30,7 @@ fn kv(t: &str) -> Option<(&str, &str)> {
 
 pub fn scan(text: &str) -> Vec<Item> {
     let mut top: BTreeMap<String, usize> = BTreeMap::new();
-    let (mut hidden, mut groups, mut instances, mut overlays, mut decals, mut no_id, mut cordons) = (0, 0, 0, 0, 0, 0, 0);
+    let (mut hidden, mut groups, mut instances, mut no_id, mut cordons) = (0, 0, 0, 0, 0);
     let mut ids = BTreeSet::new();
     let mut stack: Vec<String> = Vec::new();
     let mut pending = String::new();
@@ -67,11 +67,8 @@ pub fn scan(text: &str) -> Vec<Item> {
             if stack.is_empty() {
                 if let Some((class, id, _, _)) = ent.take() {
                     let c = class.to_ascii_lowercase();
-                    match c.as_str() {
-                        "func_instance" => instances += 1,
-                        "info_overlay" => overlays += 1,
-                        "infodecal" => decals += 1,
-                        _ => {}
+                    if c == "func_instance" {
+                        instances += 1;
                     }
                     match id {
                         Some(id) if ids.insert(id) => {}
@@ -104,8 +101,6 @@ pub fn scan(text: &str) -> Vec<Item> {
         }
     };
     push("instance", "Вставки func_instance: видны контуром, то, что внутри, не правится".into(), instances);
-    push("overlay", "Наложения info_overlay: видны рамкой с названием".into(), overlays);
-    push("decal", "Наклейки infodecal: видны крестиком с названием".into(), decals);
     push("hidden", "Скрытое в Hammer: не показывается".into(), hidden);
     push("group", "Группы Hammer (Ctrl+G): выбираются по одному".into(), groups);
     push("no_id", "Сущности без номера или с повторным: только как текст".into(), no_id);
@@ -166,7 +161,7 @@ pub struct Foreign {
     /// Maps whose note was closed with «Понятно», for this run.
     pub seen: BTreeSet<std::path::PathBuf>,
     pub ms: f64,
-    shape_key: Option<(u64, u64)>,
+    shape_key: Option<(u64, u64, u32)>,
     inst: std::collections::HashMap<std::path::PathBuf, Option<std::sync::Arc<Inst>>>,
 }
 
@@ -279,9 +274,13 @@ fn bevy(p: [f32; 3]) -> Vec3 {
     Vec3::from_array(crate::scene::to_bevy32(p))
 }
 
-fn build_shapes(doc: &crate::doc::Doc, cache: &mut std::collections::HashMap<std::path::PathBuf, Option<std::sync::Arc<Inst>>>) -> Vec<Shape> {
+fn build_shapes(world: &World, cache: &mut std::collections::HashMap<std::path::PathBuf, Option<std::sync::Arc<Inst>>>) -> Vec<Shape> {
+    let doc = &world.resource::<Editor>().doc;
     let mut out = Vec::new();
     for (id, e) in doc.points() {
+        if crate::decal::material(e).is_some() && crate::decal::rendered(world, id) {
+            continue;
+        }
         let class = e.class().to_ascii_lowercase();
         let mut lines = Vec::new();
         match class.as_str() {
@@ -353,7 +352,7 @@ pub fn close_note() {
 }
 
 pub fn add(app: &mut App) {
-    app.init_resource::<Foreign>().add_systems(Update, refresh);
+    app.init_resource::<Foreign>().add_systems(Update, refresh.after(crate::decal::draw_meshes));
 }
 
 fn refresh(world: &mut World) {
@@ -370,13 +369,14 @@ fn refresh(world: &mut World) {
     }
     let ed = world.resource::<Editor>();
     let (epoch, path, revision) = (ed.doc.epoch, ed.doc.path.clone(), ed.revision);
-    if world.resource::<Foreign>().shape_key != Some((epoch, revision)) {
+    let key = (epoch, revision, crate::decal::preview_stamp(world));
+    if world.resource::<Foreign>().shape_key != Some(key) {
         world.resource_scope(|world, mut f: Mut<Foreign>| {
             if f.shape_key.is_none_or(|k| k.0 != epoch) {
                 f.inst.clear();
             }
-            f.shape_key = Some((epoch, revision));
-            let list = build_shapes(&world.resource::<Editor>().doc, &mut f.inst);
+            f.shape_key = Some(key);
+            let list = build_shapes(world, &mut f.inst);
             *SHAPES.lock().unwrap() = Some(std::sync::Arc::new(list));
         });
     }

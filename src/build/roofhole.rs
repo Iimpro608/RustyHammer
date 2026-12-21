@@ -524,7 +524,7 @@ fn upright(poly: &[(V2, Lab)], c: V2, u: V2, v: V2, b0: f64, b1: f64, mat: &dyn 
     let v3 = [v[0], v[1], 0.0];
     let n = poly.len();
     let world = |nrm: [f64; 3]| {
-        let (a, b) = if nrm[2].abs() > 1e-9 && nrm[2].abs() < 1.0 - 1e-9 { geom::face_axes(nrm) } else { geom::world_axes(nrm) };
+        let (a, b) = geom::lay_axes(nrm);
         ((a, 0.0), (b, 0.0))
     };
     let mut out = Vec::with_capacity(n + 2);

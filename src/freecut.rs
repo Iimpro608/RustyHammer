@@ -229,9 +229,38 @@ pub fn bevel_room(text: &str, e0: V3, e1: V3) -> Option<f64> {
 /// `text` with the edge `e0`–`e1` cut off `size` units back along both faces: by one plane (`segs` 1) or
 /// rounded by `segs` planes touching an arc that meets both faces there. Rounded faces are smoothed as one.
 pub fn bevel(text: &str, e0: V3, e1: V3, size: f64, segs: u32, fresh: &mut dyn FnMut() -> u64) -> Result<String, String> {
+    bevel_many(text, &[(e0, e1)], size, segs, fresh)
+}
+
+/// Several edges of `text` cut off at once. Every cut is measured on the block as it is, so edges meeting at
+/// a corner do not lose their ends to each other's cut.
+pub fn bevel_many(text: &str, edges: &[(V3, V3)], size: f64, segs: u32, fresh: &mut dyn FnMut() -> u64) -> Result<String, String> {
     if brushedit::has_disp(text) {
         return Err("это рельеф, а не блок".into());
     }
+    let mut cuts = Vec::new();
+    for &(e0, e1) in edges {
+        cuts.extend(bevel_cuts(text, e0, e1, size, segs)?);
+    }
+    let smooth = if segs > 1 { 1 } else { 0 };
+    let mut out = text.to_string();
+    for (nn, pts) in &cuts {
+        let side = new_side(&out, *nn, *pts, fresh(), smooth).ok_or("блок не читается")?;
+        out = reshape::with_extra_side(&out, side).ok_or("от блока ничего не осталось бы")?;
+    }
+    let sides = brushedit::side_kvs(&out).len();
+    let before = brushedit::side_kvs(text).len();
+    if sides < before + cuts.len() {
+        return Err("срез съел бы целую грань — возьмите меньше".into());
+    }
+    if let Some(why) = fault(&out) {
+        return Err(why.into());
+    }
+    Ok(out)
+}
+
+/// The planes cutting the edge `e0`–`e1` off `text`: outward normal and three points of each.
+fn bevel_cuts(text: &str, e0: V3, e1: V3, size: f64, segs: u32) -> Result<Vec<(V3, [V3; 3])>, String> {
     let [(n1, c1), (n2, c2)] = edge_faces(text, e0, e1).ok_or("это не ребро блока")?;
     if size < 1.0 {
         return Err("срез меньше единицы".into());
@@ -272,30 +301,18 @@ pub fn bevel(text: &str, e0: V3, e1: V3, size: f64, segs: u32, fresh: &mut dyn F
             })
             .collect()
     };
-    let mut out = text.to_string();
-    let smooth = if segs > 1 { 1 } else { 0 };
-    let mut added = 0;
-    for i in 0..arc.len() - 1 {
-        let (p, q) = (arc[i], arc[i + 1]);
-        let outward = norm(add(n1, n2));
-        let chord = sub(q, p);
-        let mut nn = norm(cross(th, chord));
-        if dot(nn, outward) < 0.0 {
-            nn = mul(nn, -1.0);
-        }
-        let side = new_side(&out, nn, [p, add(p, t), q], fresh(), smooth).ok_or("блок не читается")?;
-        out = reshape::with_extra_side(&out, side).ok_or("от блока ничего не осталось бы")?;
-        added += 1;
-    }
-    let sides = brushedit::side_kvs(&out).len();
-    let before = brushedit::side_kvs(text).len();
-    if sides < before + added {
-        return Err("срез съел бы целую грань — возьмите меньше".into());
-    }
-    if let Some(why) = fault(&out) {
-        return Err(why.into());
-    }
-    Ok(out)
+    let outward = norm(add(n1, n2));
+    Ok(arc
+        .windows(2)
+        .map(|w| {
+            let (p, q) = (w[0], w[1]);
+            let mut nn = norm(cross(th, sub(q, p)));
+            if dot(nn, outward) < 0.0 {
+                nn = mul(nn, -1.0);
+            }
+            (nn, [p, add(p, t), q])
+        })
+        .collect())
 }
 
 /// The edges of `text` with both ends, for picking one.

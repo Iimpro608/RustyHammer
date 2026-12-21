@@ -34,10 +34,12 @@ const FACTS_AGAIN: Duration = Duration::from_secs(2);
 /// Asks for one thing after which its state here is left as it is (and logged) until the next map.
 const FACTS_TRIES: u8 = 5;
 const LOOK_EVERY: Duration = Duration::from_millis(200);
+/// A still camera is told again this often: someone who came in later has not heard where it stands.
+const LOOK_AGAIN: Duration = Duration::from_secs(3);
 /// The drag of held things goes to the others this often.
 const MOVE_EVERY: Duration = Duration::from_millis(125);
 /// A drag not heard of for this long has ended (its last word was lost).
-const MOVE_STALE: Duration = Duration::from_millis(1500);
+pub(super) const MOVE_STALE: Duration = Duration::from_millis(1500);
 /// Held things of one person drawn with frames and counted for «занято».
 const SHOWN: usize = 300;
 const PING_EVERY: Duration = Duration::from_secs(5);
@@ -174,6 +176,8 @@ pub struct PeerView {
     pub moving: Option<(proto::Moving, Instant)>,
     /// The first of what this person holds, for drawing: the full list can be very long.
     pub shown: Vec<u64>,
+    /// When a change of theirs last came in.
+    pub edited: Option<Instant>,
 }
 
 type HistoryRows = HashMap<Key, Vec<objhist::Entry>>;
@@ -229,6 +233,8 @@ pub struct Collab {
     /// Things others hold: id → who.
     pub holds: HashMap<u64, u32>,
     my_holds: BTreeSet<u64>,
+    /// What the last refusal took out of the selection, and the selection it left.
+    taken_out: Option<(Vec<u64>, BTreeSet<u64>)>,
     line: String,
     /// Set on Welcome when the server's line matches this editor's and it may edit.
     keep_undo: bool,
@@ -247,12 +253,14 @@ pub struct Collab {
     facts_tries: BTreeMap<NetKey, u8>,
     /// Who last changed each thing, for «X changed it after you».
     pub last_by: HashMap<u64, u32>,
+    /// Things this editor changed in this session: only files they use are its to name missing.
+    pub mine: HashSet<u64>,
     link: Option<Link>,
     connecting: Option<Mutex<Receiver<Result<Connected, String>>>>,
     pub cache: Option<PathBuf>,
     /// The server had no map, so the map in the editor is the person's own file: losing the link or the
     /// reconnect that follows must not make it count as shared. Cleared once a server's map is open.
-    local_map: bool,
+    pub(super) local_map: bool,
     /// This editor sent the map the server is about to hand out: it may replace the open one without asking.
     upload_sent: bool,
     /// Messages that came while the map was opening.
@@ -284,6 +292,7 @@ pub struct Collab {
     pinged: Instant,
     flushed: Instant,
     looked: (Instant, Option<([f32; 3], [f32; 2])>),
+    look_sent: Instant,
     /// When the drag was last sent, and whether one is going on there.
     moved: (Instant, bool),
     retry_at: Option<Instant>,
@@ -340,6 +349,7 @@ impl Default for Collab {
             peers: BTreeMap::new(),
             holds: HashMap::new(),
             my_holds: BTreeSet::new(),
+            taken_out: None,
             line: String::new(),
             keep_undo: false,
             kept_undo: None,
@@ -353,6 +363,7 @@ impl Default for Collab {
             facts_asked: None,
             facts_tries: BTreeMap::new(),
             last_by: HashMap::new(),
+            mine: HashSet::new(),
             link: None,
             connecting: None,
             cache: None,
@@ -378,6 +389,7 @@ impl Default for Collab {
             pinged: now,
             flushed: now,
             looked: (now, None),
+            look_sent: now,
             moved: (now, false),
             retry_at: None,
             lost_since: None,
@@ -392,6 +404,18 @@ impl Default for Collab {
 impl Collab {
     pub fn away(&self) -> bool {
         self.parked.is_some()
+    }
+
+    /// The same for this server in every editor connected to it, and nothing secret: the certificate of a server
+    /// with accounts, else the map's line the server hands everyone on entry (a new one when the map is replaced),
+    /// else names. Not the address (each editor may reach the server by another) and not the room code.
+    pub fn server_key(&self) -> String {
+        match &self.fingerprint {
+            Some(f) if !f.is_empty() => f.chars().filter(char::is_ascii_hexdigit).collect::<String>().to_ascii_lowercase(),
+            _ if !self.line.trim().is_empty() => self.line.clone(),
+            _ if !self.server_name.trim().is_empty() => self.server_name.clone(),
+            _ => self.map_name.clone(),
+        }
     }
 
     pub fn viewer(&self) -> bool {
@@ -510,6 +534,7 @@ impl Collab {
         self.peers.clear();
         self.holds.clear();
         self.my_holds.clear();
+        self.taken_out = None;
         self.journal_requests.clear();
         self.admin_requests.clear();
         self.after_password.clear();
@@ -757,19 +782,19 @@ pub fn viewer_cmd(world: &World, c: crate::cmds::Cmd) -> bool {
     use crate::cmds::Cmd::*;
     viewer(world) && match c {
         Undo | Redo => !crate::hidden::hide_step(world, c == Redo),
-        ToolMove | ToolRotate | ToolPlace | ToolLight | ToolThing | ToolScatter | ToolFoliage | ToolErase | ToolFaces | ToolTerrain |
+        ToolMove | ToolRotate | ToolPlace | ToolLight | ToolThing | ToolScatter | ToolFoliage | ToolErase | ToolFaces | FaceSync | ToolTerrain |
         ToolBuild | ToolBlock | ToolVertex | ToolClip | ToolBevel | ToolHole | ToolCutout | ToolShapeCut | ToolModelCut | ToolCut | ToolLadder | ToolDecal |
-        Hollow | MergeBrushes | SubtractBrush | JoinBrushes | ReachBrush | EdgeStrip | ToWorld | TieEntity | Ground | Align | MirrorX | MirrorY | MirrorZ |
+        Hollow | MergeBrushes | SubtractBrush | JoinBrushes | ReachBrush | EdgeStrip | Cover | Taper | ToWorld | TieEntity | Ground | Align | MirrorX | MirrorY | MirrorZ |
         GroundMaterial | GroundScale | GroundDelete | GroundLay | GroundAdd |
         AlignXMin | AlignXMid | AlignXMax | AlignYMin | AlignYMid | AlignYMax | AlignZMin | SpreadX | SpreadY | Duplicate |
-        Paste | Cut | Delete | Group | Ungroup | RandomYaw | RandomScale | Natural | Replace | WaterCreate | WaterPoints | FlatPoints |
-        FencePoints | RoadPoints | TerrainNew | TerrainImage | Cordon | FileImport | Save => true,
+        Paste | PastePlace | Cut | Delete | Group | Ungroup | RandomYaw | RandomScale | Natural | Replace | WaterCreate | WaterPoints | FlatPoints |
+        FencePoints | RoadPoints | TerrainNew | WallPaint | TerrainImage | Cordon | FileImport | Save => true,
         ToolSelect | ToolMeasure | ToolFigure | GroundSelect | Build | Focus | Hide | ShowAll | Isolate | Copy | SameModel | InRadius |
         Where | WhereNext | WherePrev | Deselect | Props | Minimap | Night | TerrainView | Sky | SkyPick | WorldPanel | LitGame |
         GroupThings | GroupBuild | GroupGround | GroupLight | GroupGame | Legend | Settings | Help | Keys | Palette | Stats |
         Heavy | Limits | OptHidden | OptOverlap | OptDetail | OptPortal | OptFade | Problems | History | Checkpoint | Bookmark | Search |
-        Tour | ViewTop | ViewFront | ViewSide | GridSmaller | GridBigger | Snap | GroundGrid | Markers | Daylight |
-        CatalogBig | FileOpen | FileSaveAs | FileClose | FileVersion | FileBackups | FileExport | Project | About | TabNext | TabPrev => false,
+        Tour | ViewTop | ViewFront | ViewSide | GridSmaller | GridBigger | Snap | GroundGrid | WorkGrid | BlockSizes | Markers | Daylight |
+        ViewLayout | CatalogBig | FileOpen | FileSaveAs | FileClose | FileVersion | FileBackups | FileExport | Project | About | TabNext | TabPrev => false,
     }
 }
 
@@ -782,6 +807,8 @@ pub fn viewer_action(world: &World, a: &crate::actions::Action) -> bool {
     }
     match a {
         Undo | Redo => !crate::hidden::hide_step(world, matches!(a, Redo)),
+        UndoBatch { .. } => true,
+        BatchBegin { .. } | BatchEnd => false,
         Run { name } => name.as_deref().and_then(crate::cmds::by_id).is_some_and(|d| viewer_cmd(world, d.cmd)),
         Move { .. } | Rotate { .. } | Scale { .. } | Set { .. } | Slot { .. } | Transform { .. } | Ground { .. } | Duplicate { .. } |
         CopyTo { .. } | Row { .. } | Delete { .. } | Place { .. } | Scatter { .. } | Erase { .. } | Foliage { .. } |
@@ -809,6 +836,7 @@ pub fn viewer_action(world: &World, a: &crate::actions::Action) -> bool {
         World(r) => !matches!(r.op.as_str(), "info" | "overview" | "skies" | "zones" | "holes" | "listen" | "zone_pick"),
         Disp(r) => !matches!(r.op.as_str(), "" | "info" | "palette" | "power" | "auto" | "shapes" | "path" | "seams") && !(r.op == "draw" && r.on == Some(false)),
         Face(r) => !matches!(r.op.as_str(), "info" | "select" | "clear" | "count" | "eyedrop" | "replace_from"),
+        Tone(r) => r.op != "info",
         House(r) => match r.op.as_str() {
             "info" | "settings" | "stale" | "select" | "rebuild_preview" | "screen" | "ray_at" | "gap" | "ground_z" | "cancel" => false,
             "wall" | "arch" | "room" | "slab" | "move_wall" | "opening" | "move_opening" | "remove_opening" | "roof" | "stair" |
@@ -834,10 +862,18 @@ pub fn viewer_action(world: &World, a: &crate::actions::Action) -> bool {
             }
         }
         Prefab(r) => matches!(r, crate::prefab::PrefabReq::Place { .. }),
+        ToModel(r) => matches!(r, crate::tomodel::ToModelReq::Make { .. } | crate::tomodel::ToModelReq::Back { .. }),
+        Cover(r) => matches!(r, crate::cover::CoverReq::Make { .. }),
+        Taper(r) => matches!(r, crate::taper::TaperReq::Make { .. }),
         Drop(r) => matches!(r, crate::drop::DropReq::Start { .. } | crate::drop::DropReq::Scatter { .. }),
         Decal(r) => !matches!(r.op.as_str(), "info" | "materials"),
         Collab(r) => edits_shared_map(r),
-        App(r) => matches!(r, AppReq::Dialog { kind: DialogKind::Import } | AppReq::DialogResult { kind: DialogKind::Import, path: Some(_) }),
+        PlaceModel(_) | PlaceModels(_) | MakeShape(_) | CutOpening(_) | Bevel(_) | SetUv(_) | MoveGroup(_) | CopyGroup(_) | Name(_) | Ungroup(_) | ApplyMany(_) => true,
+        GroupInfo(_) => false,
+        MakeBlock(_) | EditMesh(_) | PaintFaces(_) | GroundEdit(_) | OptimizeFix(_) | PlaceImported(_) | ReplaceWithModel(_) => true,
+        GetSelection(_) | GetRegion(_) | FindSpace(_) | CheckCollisions(_) | ValidateMap(_) | OptimizeReport(_) | ExportRegion(_) | ImportModel(_) | ModelInfo(_) => false,
+        FindGaps(_) | FindStretched(_) | WalkMap(_) | WalkPath(_) | FindFloating(_) | Nearby(_) | DescribeArea(_) | RegionGrid(_) | SceneUsage(_) => false,
+        App(r) => matches!(r, AppReq::Dialog { kind: DialogKind::Import } | AppReq::DialogResult { kind: DialogKind::Import, path: Some(_), .. }),
         Backups(r) => matches!(r, crate::app::history::BackupsReq::Restore { .. }),
         Assets(r) => {
             use crate::content::AssetsReq as A;
@@ -851,8 +887,9 @@ pub fn viewer_action(world: &World, a: &crate::actions::Action) -> bool {
                 A::ShareResult { .. } | A::Receive { .. } | A::PackRoot { .. } | A::Cancel { .. } | A::Reveal { .. } => false,
             }
         }
-        Status | Perf { .. } | Camera { .. } | Shot { .. } | WindowShot { .. } | Open { .. } | Build { .. } | List { .. } |
-        Select { .. } | Raycast { .. } | Hide { .. } | Show { .. } | Focus { .. } | Teleport { .. } | Layers { .. } |
+        Status | Perf { .. } | Camera { .. } | Shot { .. } | WindowShot { .. } | RenderView(_) | Pick(_) |
+        InspectObject(_) | LookAt(_) | FlyTo(_) | RenderArea(_) | TopView(_) | Walkthrough(_) | TraceRay(_) | Open { .. } | List { .. } |
+        Select { .. } | Raycast { .. } | Hide { .. } | Show { .. } | Focus { .. } | Layers { .. } |
         SelectLike { .. } | Copy { .. } | Measure { .. } | Figure { .. } | Minimap { .. } | Goto { .. } | Env { .. } |
         CrashTest { .. } | View { .. } | Catalog { .. } | Favorite { .. } | Thumbs { .. } | Settings { .. } | Tags { .. } |
         Sound { .. } | Where { .. } | Stats { .. } | Limits { .. } | Bookmark { .. } | Kit { .. } | Isolate | Ui(_) |
@@ -922,6 +959,25 @@ pub enum CollabReq {
     SaveCopy { path: PathBuf },
     /// Break the connection as a lost network would (the editor then tries to get back).
     Drop,
+    /// For checks of how the others are drawn: a pretend person standing at `pos` (map units), looking `ang`
+    /// (pitch, yaw); `busy` makes it look as if a change of theirs just came in.
+    Puppet {
+        peer: u32,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        user: String,
+        #[serde(default)]
+        color: [u8; 3],
+        #[serde(default)]
+        pos: [f32; 3],
+        #[serde(default)]
+        ang: [f32; 2],
+        #[serde(default)]
+        busy: bool,
+        #[serde(default)]
+        remove: bool,
+    },
 }
 
 // Actions can be printed for diagnostics. Login fields and invitation codes stay out of that output.
@@ -943,6 +999,7 @@ impl std::fmt::Debug for CollabReq {
             Self::Digest => "Digest",
             Self::SaveCopy { .. } => "SaveCopy",
             Self::Drop => "Drop",
+            Self::Puppet { .. } => "Puppet",
         };
         f.write_str(op)
     }
@@ -950,6 +1007,7 @@ impl std::fmt::Debug for CollabReq {
 
 pub fn add(app: &mut App) {
     app.init_resource::<Collab>().add_systems(Update, pump.after(crate::actions::run_actions)).add_systems(PostUpdate, draw_others);
+    super::heads::add(app);
 }
 
 /// `host:port`, or a host alone for the usual port.
@@ -1164,13 +1222,20 @@ pub fn request(world: &mut World, req: CollabReq) -> Result<Value, String> {
             upload_size(size)?;
             let mut body = Vec::with_capacity(size as usize);
             file.take(proto::MAX_FRAME_UP as u64).read_to_end(&mut body).map_err(|_| "Не удалось прочитать файл карты")?;
-            upload(world, &path, body)
+            let r = upload(world, &path, body)?;
+            super::content::note_upload(world, &path);
+            Ok(r)
         }
         CollabReq::UploadOpen => {
             server_session(world, true)?;
             let name = open_map_name(world).ok_or("Сначала откройте карту")?;
-            let bytes = world.resource::<Editor>().doc.render().into_bytes();
-            upload(world, std::path::Path::new(&name), bytes)
+            let (doc, bytes) = {
+                let ed = world.resource::<Editor>();
+                (ed.doc.path.clone(), ed.doc.render().into_bytes())
+            };
+            let r = upload(world, std::path::Path::new(&name), bytes)?;
+            super::content::note_upload(world, &doc);
+            Ok(r)
         }
         CollabReq::Leave => {
             let was = std::mem::take(&mut *world.resource_mut::<Collab>());
@@ -1214,6 +1279,17 @@ pub fn request(world: &mut World, req: CollabReq) -> Result<Value, String> {
             }
             sync_tab_link(world);
             Ok(json!({"dropped": true}))
+        }
+        CollabReq::Puppet { peer: id, name, user, color, pos, ang, busy, remove } => {
+            let mut c = world.resource_mut::<Collab>();
+            if remove {
+                c.peers.remove(&id);
+                return Ok(json!({"removed": id}));
+            }
+            let peer = Peer { id, name, color, user, role: Role::Editor };
+            let edited = busy.then(Instant::now).or_else(|| c.peers.get(&id).and_then(|p| p.edited));
+            c.peers.insert(id, PeerView { peer, look: Some((pos, ang)), moving: None, shown: Vec::new(), edited });
+            Ok(json!({"puppet": id}))
         }
     }
 }
@@ -1386,7 +1462,9 @@ pub fn status(world: &World) -> Value {
         "online_role_viewer": c.online_role_viewer(),
         "addr": c.addr,
         "me": c.me,
-        "peers": c.peers.values().map(|p| json!({"id": p.peer.id, "name": p.peer.name, "color": p.peer.color, "user": p.peer.user, "role": p.peer.role, "look": p.look.map(|l| json!({"pos": l.0, "ang": l.1}))})).collect::<Vec<_>>(),
+        "peers": c.peers.values().map(|p| json!({"id": p.peer.id, "name": p.peer.name, "color": p.peer.color, "user": p.peer.user, "role": p.peer.role, "look": p.look.map(|l| json!({"pos": l.0, "ang": l.1})),
+            "edited_ago": p.edited.map(|t| t.elapsed().as_secs_f32()), "head": super::heads::status(world, &p.peer)})).collect::<Vec<_>>(),
+        "heads": super::heads::summary(world),
         "held_by_others": held,
         "my_holds": c.my_holds.iter().collect::<Vec<_>>(),
         "seq": c.seq,
@@ -1485,7 +1563,10 @@ pub fn undo_refusal(world: &World, g: &editor::Group, redo: bool) -> Option<Stri
             return Some(format!("Нельзя {what} «{}»: настройку мира уже изменили после вас", g.label));
         }
     }
-    if !g.groups.is_empty() {
+    if let Some(id) = crate::assist_edit::name_conflict(&ed.doc, &g.group_names, redo, |id| c.holds.contains_key(&id)) {
+        return Some(blame(id));
+    }
+    if !g.groups.is_empty() || !g.removed_groups.is_empty() {
         let fallback;
         let groups = match world.get_resource::<crate::tools::Groups>() {
             Some(gr) => gr,
@@ -1494,13 +1575,13 @@ pub fn undo_refusal(world: &World, g: &editor::Group, redo: bool) -> Option<Stri
                 &fallback
             }
         };
-        for grp in &g.groups {
+        for (grp, creating) in g.groups.iter().map(|v| (v, redo)).chain(g.removed_groups.iter().map(|v| (v, !redo))) {
             for &id in grp {
                 if c.holds.contains_key(&id) {
                     return Some(blame(id));
                 }
             }
-            let ok = if redo { !groups.has_any_member(grp) } else { groups.has_exact(grp) };
+            let ok = if creating { !groups.has_any_member(grp) } else { groups.has_exact(grp) };
             if !ok {
                 return Some(format!("Нельзя {what} «{}»: группу уже изменили после вас", g.label));
             }
@@ -1587,6 +1668,15 @@ pub(crate) fn peer_holds_any(world: &World, ids: impl IntoIterator<Item = u64>) 
     None
 }
 
+/// The name of another editor that holds any of `ids` now: a change to them would be refused.
+pub(crate) fn peer_holding(world: &World, ids: impl IntoIterator<Item = u64>) -> Option<String> {
+    if !active(world) {
+        return None;
+    }
+    let c = world.resource::<Collab>();
+    ids.into_iter().find_map(|id| c.holds.get(&id).map(|p| c.name_of(*p)))
+}
+
 /// Validates item count, state syntax/numbers, and serialized frame size against server limits.
 pub(crate) fn validate_strict_items(items: &[Item], base: u64) -> Result<(), String> {
     if items.is_empty() {
@@ -1640,9 +1730,32 @@ pub(crate) fn flush_strict(world: &mut World, base: u64, strict_history: Option<
     c.next_op += 1;
     for it in &items {
         *c.sent_keys.entry(it.key.clone()).or_default() += 1;
+        if let Some(id) = it.key.held_id() {
+            c.mine.insert(id);
+        }
     }
     c.send(&ToServer::Op { op, items: items.clone(), base, strict_base: true });
     c.sent.push_back(Sent { op, items, base, strict_base: true, strict_history, history });
+}
+
+/// The undo steps of the change the server refused: the map is back to the server's state, so undoing them would
+/// send the old state over someone else's.
+fn forget_refused(h: &mut editor::History, op: u64) {
+    let ids = |g: &editor::Group| -> HashSet<u64> { g.changes.iter().map(|c| c.id).chain(g.solids.iter().map(|s| s.id)).chain(g.heads.iter().map(|x| x.0)).collect() };
+    let mut k = h.undo.len();
+    while k > 0 {
+        k -= 1;
+        let g = &h.undo[k];
+        if g.net_op != Some(op) || g.strict_id.is_some() || !g.world.is_empty() || g.cordons.is_some() {
+            continue;
+        }
+        // a later step of the same things was made over this one: taking it away would break that one's undo
+        let own = ids(g);
+        if h.undo[k + 1..].iter().any(|later| !ids(later).is_disjoint(&own)) {
+            continue;
+        }
+        h.undo.remove(k);
+    }
 }
 
 fn unwind_strict_history_on(h: &mut editor::History, sh: StrictHistory) {
@@ -2537,7 +2650,7 @@ pub(super) fn on_msg(world: &mut World, m: ToClient) {
                 c.caps = caps;
                 c.me = Some(you.clone());
                 c.role = you.role;
-                c.peers = peers.into_iter().filter(|p| p.id != you.id).map(clean_peer).map(|p| (p.id, PeerView { peer: p, look: None, moving: None, shown: Vec::new() })).collect();
+                c.peers = peers.into_iter().filter(|p| p.id != you.id).map(clean_peer).map(|p| (p.id, PeerView { peer: p, look: None, moving: None, shown: Vec::new(), edited: None })).collect();
                 for (p, ids) in &holds {
                     if let Some(pv) = c.peers.get_mut(p) {
                         pv.shown = ids.iter().take(SHOWN).copied().collect();
@@ -2647,11 +2760,16 @@ pub(super) fn on_msg(world: &mut World, m: ToClient) {
         }
         ToClient::Ack { op, seq } => ack(world, op, seq),
         ToClient::Reject { op, why, text, facts } => {
-            let (strict_base, strict_hist, obj_hist) = {
+            let (strict_base, strict_hist, obj_hist, keys) = {
                 let mut c = world.resource_mut::<Collab>();
                 let Some(pos) = c.sent.iter().position(|s| s.op == op) else { return };
                 let s = c.sent.remove(pos).unwrap();
                 c.untrack(&s.items);
+                // a later change of the same things still on the way, or not sent yet, keeps the steps as they are
+                let mut keys: Vec<NetKey> = s.items.iter().map(|it| it.key.clone()).collect();
+                if keys.iter().any(|k| c.sent_keys.contains_key(k)) {
+                    keys.clear();
+                }
                 c.rejected += 1;
                 // the facts that come with a refusal skip what this editor still has on the way: once nothing is,
                 // the server's state is asked again
@@ -2664,12 +2782,19 @@ pub(super) fn on_msg(world: &mut World, m: ToClient) {
                 if c.refused.len() > 50 {
                     c.refused.remove(0);
                 }
-                (s.strict_base, s.strict_history, s.history)
+                (s.strict_base, s.strict_history, s.history, keys)
             };
             if why == "role" {
                 viewer_refusal(world);
             }
+            // a change of the same things not sent yet keeps the steps as they are
+            let unsent = world.get_resource::<Editor>().is_some_and(|e| keys.iter().any(|k| e.doc.net_touched(k)));
             apply_facts(world, &facts);
+            if !strict_base && strict_hist.is_none() && !unsent && !keys.is_empty() {
+                if let Some(mut h) = world.get_resource_mut::<editor::History>() {
+                    forget_refused(&mut h, op);
+                }
+            }
             if strict_base || strict_hist.is_some() {
                 if !obj_hist.is_empty() {
                     objhist::forget_steps(world, obj_hist);
@@ -2729,7 +2854,7 @@ pub(super) fn on_msg(world: &mut World, m: ToClient) {
             let peer = clean_peer(peer);
             let mut c = world.resource_mut::<Collab>();
             c.note(format!("пришёл {}", peer.name));
-            c.peers.insert(peer.id, PeerView { peer, look: None, moving: None, shown: Vec::new() });
+            c.peers.insert(peer.id, PeerView { peer, look: None, moving: None, shown: Vec::new(), edited: None });
         }
         ToClient::Left { peer } => {
             let mut c = world.resource_mut::<Collab>();
@@ -2938,6 +3063,9 @@ fn apply_remote(world: &mut World, items: &[Item], by: u32, user: &str, at: u64)
     let done = apply_states(world, items, Source::Peer(by));
     if done.is_empty() {
         return;
+    }
+    if let Some(p) = world.resource_mut::<Collab>().peers.get_mut(&by) {
+        p.edited = Some(Instant::now());
     }
     // changes caught up after a break carry no name or time: the person's shown name and now will do
     let who = if user.trim().is_empty() { world.resource::<Collab>().name_of(by) } else { sanitize(user, 32) };
@@ -3634,10 +3762,22 @@ fn flush(world: &mut World, now: bool) {
     c.next_op += 1;
     for it in &items {
         *c.sent_keys.entry(it.key.clone()).or_default() += 1;
+        if let Some(id) = it.key.held_id() {
+            c.mine.insert(id);
+        }
     }
     let base = c.base.take().unwrap_or(c.seq);
     c.send(&ToServer::Op { op, items: items.clone(), base, strict_base: false });
     c.sent.push_back(Sent { op, items, base, strict_base: false, strict_history: None, history });
+    // the steps made since the last change went out are this one's
+    if let Some(mut h) = world.get_resource_mut::<editor::History>() {
+        for g in h.undo.iter_mut().rev() {
+            if g.net_op.is_some() {
+                break;
+            }
+            g.net_op = Some(op);
+        }
+    }
 }
 
 /// Selected things are held: others see them as taken and cannot change them.
@@ -3692,7 +3832,40 @@ fn drop_held_from_selection(world: &mut World) {
         let c = world.resource::<Collab>();
         held.iter().map(|(_, p)| c.name_of(*p)).collect()
     };
-    world.resource_mut::<Collab>().note(format!("занято: {}", names.into_iter().collect::<Vec<_>>().join(", ")));
+    let left = selection_set(world);
+    let mut c = world.resource_mut::<Collab>();
+    c.taken_out = Some((held.iter().map(|(i, _)| *i).collect(), left));
+    c.note(format!("занято: {}", names.into_iter().collect::<Vec<_>>().join(", ")));
+}
+
+fn selection_set(world: &World) -> BTreeSet<u64> {
+    let mut s: BTreeSet<u64> = world.get_resource::<Selection>().map(|s| s.ids.clone()).unwrap_or_default();
+    if let Some(b) = world.get_resource::<crate::brushes::BrushSel>() {
+        s.extend(b.ids.iter().copied());
+    }
+    s
+}
+
+/// Things and blocks someone else holds that the last refusal took out of the selection, while the selection
+/// is still what that refusal left. Copying them changes nothing of theirs, so Copy takes them too.
+pub fn held_copy(world: &World) -> Option<(Vec<u64>, Vec<u64>)> {
+    let c = world.get_resource::<Collab>()?;
+    let (ids, left) = c.taken_out.as_ref()?;
+    if !on_current_shared_doc(world) || c.phase != Phase::Live || selection_set(world) != *left {
+        return None;
+    }
+    let doc = &world.get_resource::<Editor>()?.doc;
+    let held = ids.iter().copied().filter(|i| c.holds.contains_key(i));
+    let (points, blocks): (Vec<u64>, Vec<u64>) = held.filter(|i| doc.is_point(*i) || doc.solid(*i).is_some()).partition(|i| doc.is_point(*i));
+    (!points.is_empty() || !blocks.is_empty()).then_some((points, blocks))
+}
+
+/// Who holds the things the last refusal took out, for a word when Copy finds nothing to take.
+pub fn refused_names(world: &World) -> Vec<String> {
+    let Some(c) = world.get_resource::<Collab>() else { return Vec::new() };
+    let Some((ids, _)) = c.taken_out.as_ref().filter(|_| on_current_shared_doc(world)) else { return Vec::new() };
+    let names: BTreeSet<String> = ids.iter().filter_map(|i| c.holds.get(i)).map(|p| c.name_of(*p)).collect();
+    names.into_iter().collect()
 }
 
 fn watch_look(world: &mut World) {
@@ -3706,8 +3879,9 @@ fn watch_look(world: &mut World) {
     let mut c = world.resource_mut::<Collab>();
     c.looked.0 = Instant::now();
     let moved = c.looked.1.is_none_or(|(p, a)| (0..3).any(|k| (p[k] - pos[k]).abs() > 2.0) || (0..2).any(|k| (a[k] - ang[k]).abs() > 1.0));
-    if moved {
+    if moved || c.look_sent.elapsed() >= LOOK_AGAIN {
         c.looked.1 = Some((pos, ang));
+        c.look_sent = Instant::now();
         c.send(&ToServer::Look { pos, ang });
     }
 }
@@ -3788,13 +3962,17 @@ fn color(c: [u8; 3]) -> Color {
     Color::srgb_u8(c[0], c[1], c[2])
 }
 
-/// Where the others are (a small eye with a line where it looks) and what they hold, in their colours.
-fn draw_others(mut gizmos: Gizmos, c: Res<Collab>, ents: Option<Res<editor::Ents>>, brushes: Option<Res<crate::brushes::Brushes>>) {
+/// Where the others are (a ball with a line where it looks, unless their head stands there) and what they
+/// hold, in their colours.
+fn draw_others(mut gizmos: Gizmos, c: Res<Collab>, ents: Option<Res<editor::Ents>>, brushes: Option<Res<crate::brushes::Brushes>>, heads: Option<Res<super::heads::Heads>>) {
     if c.away() || (c.phase != Phase::Live && c.phase != Phase::Lost) {
         return;
     }
     for p in c.peers.values() {
         let col = color(p.peer.color);
+        if heads.as_ref().is_some_and(|h| h.shows(p.peer.id)) {
+            continue;
+        }
         if let Some((pos, ang)) = p.look {
             let at = Vec3::from_array(crate::scene::to_bevy32(pos));
             let d = crate::scene::view_dir(ang[0], ang[1]);
@@ -3844,6 +4022,22 @@ fn test_link_duplex(w: &mut World) -> (Receiver<Vec<u8>>, Sender<In>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn everyone_in_a_room_names_it_alike_whatever_address_or_spelling_of_the_code() {
+        let room = |addr: &str, code: &str| Collab { addr: addr.into(), code: code.into(), line: "1a2b3c4d".into(), map_name: "together".into(), ..Default::default() };
+        let a = room("127.0.0.1:42120", "KQ7M3XPA").server_key();
+        assert_eq!(a, room("192.168.1.5:42120", "kq7m-3xpa").server_key());
+        assert_eq!(a, "1a2b3c4d");
+        // the room code is a secret: it never goes into what faces are dealt by
+        assert!(!a.to_lowercase().contains("kq7m"));
+        let tls = Collab { fingerprint: Some("AB:12:cd".into()), ..room("x", "") };
+        assert_eq!(tls.server_key(), "ab12cd");
+        assert_eq!(Collab { server_name: "Дача".into(), ..Default::default() }.server_key(), "Дача");
+        assert_eq!(Collab { map_name: "together".into(), ..Default::default() }.server_key(), "together");
+        let face = |c: &Collab, name: &str| crate::collab::heads::pick(name, &c.server_key(), 20);
+        assert_eq!(face(&room("127.0.0.1:1", "KQ7M3XPA"), "Аня"), face(&room("10.0.0.2:1", "KQ7M-3XPA"), "  аня "));
+    }
 
     #[test]
     fn fingerprints_for_comparison() {
@@ -3928,7 +4122,7 @@ mod tests {
         let bvh = std::sync::Arc::new(crate::pick::Bvh::new(Vec::new()));
         Editor {
             doc, world_bvh: bvh.clone(), water_bvh: bvh, revision: 0, saved_revision: 0, touched: Default::default(),
-            found: Default::default(), unrecorded: None, forget: Vec::new(), recorded: Default::default(), opened_recorded: None,
+            found: Default::default(),
         }
     }
 
@@ -3956,8 +4150,8 @@ mod tests {
 
     fn test_paths(w: &mut World) {
         w.insert_resource(crate::AppPaths(crate::scene::Paths {
-            edit_dir: std::env::temp_dir(), map_name: "rh_test_working".into(), wf: PathBuf::new(), vmf: PathBuf::new(), mount_cfg: PathBuf::new(),
-            gmod: PathBuf::new(), python: PathBuf::new(), edits_py: PathBuf::new(), shots_json: PathBuf::new(),
+            map_name: "rh_test_working".into(), vmf: PathBuf::new(), mount_cfg: PathBuf::new(),
+            gmod: PathBuf::new(), python: PathBuf::new(), palette_tools: PathBuf::new(),
         }));
     }
 
@@ -4334,6 +4528,74 @@ mod tests {
         on_msg(&mut w, ToClient::Facts { facts: vec![fact] });
         assert_eq!(w.resource::<Editor>().doc.solid(7).unwrap(), t0);
         assert!(w.resource::<Collab>().need_facts.is_empty());
+    }
+
+    #[test]
+    fn a_refused_change_leaves_no_step_to_undo() {
+        let mut w = live_editor(GROUND_MAP);
+        let _out = test_link(&mut w);
+        let t0 = w.resource::<Editor>().doc.solid(7).unwrap().to_string();
+        let mine = rows(&t0, "row1\" \"0 0 0 0 0", "row1\" \"0 0 0 0 5");
+        let step = |a: &str, b: &str| editor::Group {
+            label: "Дорога".into(),
+            solids: vec![editor::SolidChange { id: 7, before: Some(a.to_string()), after: Some(b.to_string()), owner: crate::doc::SolidOwner::World }],
+            ..Default::default()
+        };
+        // an older step of another thing stays
+        w.resource_mut::<editor::History>().undo.push(editor::Group { label: "Другое".into(), solids: vec![editor::SolidChange { id: 99, before: None, after: Some("x".into()), owner: crate::doc::SolidOwner::World }], net_op: Some(900), ..Default::default() });
+        w.resource_mut::<Editor>().doc.put_solid(7, Some(mine.clone())).unwrap();
+        w.resource_mut::<editor::History>().undo.push(step(&t0, &mine));
+        flush(&mut w, true);
+        let op = w.resource::<Collab>().sent.back().unwrap().op;
+        let fact = Fact { key: NetKey::Solid(7), state: NetState::Solid(Some(t0.clone()), crate::doc::SolidOwner::World) };
+        on_msg(&mut w, ToClient::Reject { op, why: "held".into(), text: "занято".into(), facts: vec![fact] });
+        assert_eq!(w.resource::<Editor>().doc.solid(7).unwrap(), t0);
+        let h = w.resource::<editor::History>();
+        assert_eq!(h.undo.iter().map(|g| g.label.as_str()).collect::<Vec<_>>(), ["Другое"]);
+    }
+
+    fn labels(w: &World) -> Vec<String> {
+        w.resource::<editor::History>().undo.iter().map(|g| g.label.clone()).collect()
+    }
+
+    fn own_step(w: &mut World, label: &str, from: &str, to: &str) -> u64 {
+        w.resource_mut::<Editor>().doc.put_solid(7, Some(to.to_string())).unwrap();
+        w.resource_mut::<editor::History>().undo.push(editor::Group {
+            label: label.into(),
+            solids: vec![editor::SolidChange { id: 7, before: Some(from.to_string()), after: Some(to.to_string()), owner: crate::doc::SolidOwner::World }],
+            ..Default::default()
+        });
+        flush(w, true);
+        w.resource::<Collab>().sent.back().unwrap().op
+    }
+
+    #[test]
+    fn a_refused_second_change_of_the_same_blocks_takes_only_its_own_step() {
+        let mut w = live_editor(GROUND_MAP);
+        let _out = test_link(&mut w);
+        let t0 = w.resource::<Editor>().doc.solid(7).unwrap().to_string();
+        let t1 = rows(&t0, "row1\" \"0 0 0 0 0", "row1\" \"0 0 0 0 5");
+        let t2 = rows(&t1, "row1\" \"0 0 0 0 5", "row1\" \"0 0 0 6 5");
+        let op1 = own_step(&mut w, "Первая", &t0, &t1);
+        on_msg(&mut w, ToClient::Ack { op: op1, seq: 2 });
+        let op2 = own_step(&mut w, "Вторая", &t1, &t2);
+        let fact = Fact { key: NetKey::Solid(7), state: NetState::Solid(Some(t1.clone()), crate::doc::SolidOwner::World) };
+        on_msg(&mut w, ToClient::Reject { op: op2, why: "held".into(), text: "занято".into(), facts: vec![fact] });
+        assert_eq!(labels(&w), ["Первая"]);
+    }
+
+    #[test]
+    fn a_refused_step_under_a_step_of_another_thing_goes_too() {
+        let mut w = live_editor(GROUND_MAP);
+        let _out = test_link(&mut w);
+        let t0 = w.resource::<Editor>().doc.solid(7).unwrap().to_string();
+        let t1 = rows(&t0, "row1\" \"0 0 0 0 0", "row1\" \"0 0 0 0 5");
+        let op1 = own_step(&mut w, "Дорога", &t0, &t1);
+        // a step of another thing, in a later change still on the way
+        w.resource_mut::<editor::History>().undo.push(editor::Group { label: "Другое".into(), solids: vec![editor::SolidChange { id: 99, before: None, after: Some("x".into()), owner: crate::doc::SolidOwner::World }], net_op: Some(op1 + 1), ..Default::default() });
+        let fact = Fact { key: NetKey::Solid(7), state: NetState::Solid(Some(t0.clone()), crate::doc::SolidOwner::World) };
+        on_msg(&mut w, ToClient::Reject { op: op1, why: "held".into(), text: "занято".into(), facts: vec![fact] });
+        assert_eq!(labels(&w), ["Другое"]);
     }
 
     #[test]
@@ -5741,5 +6003,37 @@ mod tests {
         assert!(crate::groundsize::resize_with_base(&mut lw, Some(llo), Some([lhi[0] + step, lhi[1]]), None, false, Some(stale_local)).is_err());
         let lres = crate::groundsize::resize_with_base(&mut lw, Some(llo), Some([lhi[0] + step, lhi[1]]), None, false, Some(local_base)).unwrap();
         assert_eq!(lres["added"], 8);
+    }
+
+    #[test]
+    fn copy_takes_what_a_partner_holds() {
+        let map = "world\n{\n\t\"id\" \"1\"\n}\nentity\n{\n\t\"id\" \"2\"\n\t\"classname\" \"info_target\"\n}\nentity\n{\n\t\"id\" \"3\"\n\t\"classname\" \"info_target\"\n}\n";
+        let mut w = live_editor(map);
+        w.resource_mut::<Collab>().cache = Some(PathBuf::from("map.vmf"));
+        w.resource_mut::<Collab>().peers.insert(2, PeerView { peer: Peer { id: 2, name: "Б".into(), color: [0; 3], user: "Б".into(), role: Role::Editor }, look: None, moving: None, shown: Vec::new(), edited: None });
+        w.resource_mut::<Selection>().ids = [2, 3].into();
+        on_msg(&mut w, ToClient::Holds { peer: 2, ids: vec![2] });
+        assert_eq!(w.resource::<Selection>().ids, [3].into());
+        assert_eq!(held_copy(&w), Some((vec![2], vec![])));
+
+        // the partner lets go: it can be selected now, so Copy no longer reaches past the selection
+        on_msg(&mut w, ToClient::Holds { peer: 2, ids: vec![] });
+        assert_eq!(held_copy(&w), None);
+        on_msg(&mut w, ToClient::Holds { peer: 2, ids: vec![2] });
+        assert_eq!(held_copy(&w), Some((vec![2], vec![])));
+
+        // another selection is another copy
+        w.resource_mut::<Selection>().ids.clear();
+        assert_eq!(held_copy(&w), None);
+        assert_eq!(refused_names(&w), vec!["Б".to_string()]);
+
+        w.resource_mut::<Selection>().ids = [2].into();
+        on_msg(&mut w, ToClient::Denied { ids: vec![(2, 2)] });
+        assert!(w.resource::<Selection>().ids.is_empty());
+        assert_eq!(held_copy(&w), Some((vec![2], vec![])));
+        // on another tab the ids are another map's
+        w.resource_mut::<Collab>().cache = Some(PathBuf::from("other.vmf"));
+        assert_eq!(held_copy(&w), None);
+        assert!(refused_names(&w).is_empty());
     }
 }

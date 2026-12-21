@@ -181,8 +181,11 @@ try:
     C.check(bool(pasted_lamps), f'Ctrl+V pasted local prop into Online ({pasted_lamps})')
     solids_after = solid_ids(a, 'after_paste')
     C.check(len(solids_after) == brushes_before + 1, f'Ctrl+V pasted local world block into Online ({len(solids_after)} vs {brushes_before})')
-    all_solid_nums = [i for grp in solids_after for i in grp]
-    C.check(len(all_solid_nums) == len(set(all_solid_nums)), 'no duplicate solid/side IDs after paste')
+    # solid and side ids are separate counters in VMF, so the room map itself may reuse a number across
+    # them (box 2's side 20 next to solid 20); only what the paste brought in must be new
+    pasted_nums = [i for grp in solids_after if grp not in solids_before for i in grp]
+    C.check(bool(pasted_nums) and len(pasted_nums) == len(set(pasted_nums)) and not set(pasted_nums) & flat_ids_before,
+            f'pasted block got fresh solid/side IDs ({pasted_nums})')
     if pasted_lamps:
         pid = pasted_lamps[0]['id']
         C.check(pid not in flat_ids_before and pid != 60, f'pasted prop got fresh non-colliding ID ({pid})')
@@ -200,9 +203,32 @@ try:
 
     # 6) Copy from Online to Local via real Ctrl+C -> tab click -> Ctrl+V, confirm Online untouched by local edit
     partner_ent = ent_by_name(a, 'from_partner')[0]['id']
+
+    def b_holds():
+        return any(partner_ent in v for v in a.st()['held_by_others'].values())
+
+    # B still has its new lamp selected: A cannot take it, yet copying it changes nothing of B's
+    C.check(bool(C.until('B holds its lamp', b_holds, 15)), 'partner B still holds the entity it placed')
+    b_digest_held = b.digest()
+    a.call(cmd='select', ids=[partner_ent])
+    C.check(bool(C.until('held lamp left A\'s selection', lambda: not [x for x in entities(a) if x.get('selected')], 15)),
+            'what B holds left A\'s selection')
+    a.ctrl('c', frames=10)
+    clip_txt = open(CLIP, encoding='utf-8').read() if os.path.exists(CLIP) else ''
+    C.check('from_partner' in clip_txt and 'own_lamp' not in clip_txt, 'Ctrl+C in Online copied the entity B still holds')
+    a.shot('copied_held')
+    time.sleep(0.5)
+    C.check(b_holds() and b.digest() == b_digest_held and a.st()['unconfirmed'] == 0, 'copying what B holds sent nothing and B still holds it')
+
+    # and once B lets it go, A selects it like any other
+    b.call(cmd='select', ids=[])
+    C.check(bool(C.until('B let go of its lamp', lambda: partner_ent not in b.st()['my_holds'] and not any(partner_ent in v for v in a.st()['held_by_others'].values()), 15)),
+            'partner B released the entity it placed')
     a.call(cmd='select', ids=[partner_ent])
     a.settle(4)
     a.ctrl('c', frames=10)
+    clip_txt = open(CLIP, encoding='utf-8').read() if os.path.exists(CLIP) else ''
+    C.check('from_partner' in clip_txt and 'own_lamp' not in clip_txt, 'Ctrl+C in Online put the partner\'s entity into the clipboard')
     b_digest_before_local = b.digest()
     i_own = tab_of(a, OWN)
     a.click(f'tab:{i_own}', frames=12)

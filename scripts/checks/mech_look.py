@@ -8,7 +8,7 @@
 usage: mech_look.py   env WF_EXE"""
 import os, struct, sys, glob
 
-SB = 'C:/rh_sandbox'
+SB = 'C:/Users/user/AppData/Local/Temp/tmp/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad'
 os.environ.setdefault('WF_EXE', SB + '/mattarget/release/rusty-hammer.exe')
 sys.path.insert(0, os.path.dirname(__file__))
 from nmlib import check, FAILS  # noqa: E402

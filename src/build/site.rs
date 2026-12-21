@@ -260,7 +260,7 @@ fn wedge_sides(a: V2, d: V2, l: f64, w: f64, z0: f64, z1: f64, top: &str, side: 
     };
     let h = w / 2.0;
     let world = |nrm: [f64; 3]| {
-        let (u, v) = if nrm[2].abs() > 1e-9 && nrm[2].abs() < 1.0 - 1e-9 { geom::face_axes(nrm) } else { geom::world_axes(nrm) };
+        let (u, v) = geom::lay_axes(nrm);
         ((u, 0.0), (v, 0.0))
     };
     let slope = geom::unit3([-d[0] * (z1 - z0) / l, -d[1] * (z1 - z0) / l, 1.0]);

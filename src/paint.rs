@@ -381,7 +381,7 @@ pub enum Plan {
 }
 
 /// Alpha below this shows only the first texture, above 255 minus it only the second.
-const SHOWS: f64 = 8.0;
+pub(crate) const SHOWS: f64 = 8.0;
 
 pub fn pair_of<'a>(pairs: &'a [Pair], mat: &str) -> Option<&'a Pair> {
     pairs.iter().find(|p| p.mat.eq_ignore_ascii_case(mat))
@@ -472,6 +472,14 @@ fn extras_of(vfs: &crate::vfs::Vfs, key: &str) -> Vec<(String, String)> {
     out
 }
 
+/// The two textures of a blend material as the palette names them, and the level of its joint mask (`heightmix`,
+/// 0 when it blends smoothly).
+pub fn blend_textures(vfs: &crate::vfs::Vfs, mat: &str) -> Option<(String, String, u8)> {
+    let d = crate::material::resolve(vfs, &crate::vfs::normalize(mat));
+    let level = d.blendmod.as_deref().and_then(crate::heightmix::level_of).unwrap_or(0);
+    Some((tex_of(d.base.as_deref()?), tex_of(d.base2.as_deref()?), level))
+}
+
 /// The picture a material shows, as a swatch texture: its first texture, a blend's included.
 pub fn texture_of(vfs: &crate::vfs::Vfs, mat: &str) -> Option<String> {
     let d = crate::material::resolve(vfs, &crate::vfs::normalize(mat));
@@ -533,6 +541,9 @@ pub struct BlendLayer {
     pub mrao: Option<String>,
     /// `$parallax` depth and center of the base's `PBR_Brush` fallback (its `pbr_bump` alpha is then a height).
     pub parallax: Option<crate::material::Dx12Parallax>,
+    /// First layer only: the `$blendmodulatetexture` made from its height (`heightmix`), so the second texture
+    /// comes into its joints first.
+    pub modulate: Option<String>,
 }
 
 impl BlendLayer {
@@ -719,6 +730,13 @@ pub fn blend_vmt_of(a: &BlendLayer, b: &BlendLayer, flat_normal: Option<&str>, p
     if let Some(sh) = blend_shine(shine_a, shine_b, bump_pair.is_some()) {
         s.push_str(&format!("\t\"$envmap\" \"env_cubemap\"\r\n\t\"$envmaptint\" \"{}\"\r\n\t\"$normalmapalphaenvmapmask\" \"1\"\r\n", fmt_tint(sh.tint)));
     }
+    // the mask is read at the untransformed base coordinates: it takes the first texture's tiling to stay on its joints
+    if let Some(m) = clean_val(&a.modulate) {
+        s.push_str(&format!("\t\"$blendmodulatetexture\" \"{m}\"\r\n"));
+        if let Some(x) = xa {
+            s.push_str(&format!("\t\"$blendmasktransform\" \"{x}\"\r\n"));
+        }
+    }
     let pbr_name = (a.has_pbr() || b.has_pbr()).then_some(pbr_mat).flatten().filter(|v| !v.trim().is_empty() && !v.contains('"'));
     let pbr = if let Some(name) = pbr_name {
         s.push_str(&format!("\t\">=DX120\"\r\n\t{{\r\n\t\t\"$fallbackmaterial\" \"{name}\"\r\n\t}}\r\n"));
@@ -889,7 +907,7 @@ fn read_layer_slot_with(
         None
     };
     let (pbr_bump, mrao, parallax) = read_pbr_slot_with(mat, second, as_written, expanded, exists);
-    Some(BlendLayer { tex, surface, transform, bump, bump_transform, ssbump, shine, pbr_bump, mrao, parallax })
+    Some(BlendLayer { tex, surface, transform, bump, bump_transform, ssbump, shine, pbr_bump, mrao, parallax, modulate: None })
 }
 
 fn read_layer_slot(vfs: &crate::vfs::Vfs, mat: &str, second: bool) -> Option<BlendLayer> {
@@ -1252,6 +1270,13 @@ pub fn make_blend(world: &mut World, keep: &str, with: &str) -> Result<String, S
 
 /// Like [`make_blend`], resolving `keep` and `with` from explicit source materials when known.
 pub fn make_blend_from(world: &mut World, keep: &str, keep_mat: Option<&str>, with: &str, with_mat: Option<&str>) -> Result<String, String> {
+    make_blend_seams(world, keep, keep_mat, with, with_mat, 0)
+}
+
+/// Like [`make_blend_from`]; with `level` 1..=[`crate::heightmix::LEVELS`] the second texture comes into the
+/// joints of the first before its stones (a modulation texture made from the first one's height is written too).
+/// Without a readable picture of the first texture the blend stays smooth.
+pub fn make_blend_seams(world: &mut World, keep: &str, keep_mat: Option<&str>, with: &str, with_mat: Option<&str>, level: u8) -> Result<String, String> {
     let unsaved = "Своя текстура ложится на землю через материал этой карты, его файл кладётся рядом с картой. Сохраните карту в файл и покрасьте снова.";
     let (root, own_dir) = crate::groundsel::map_own_dir(world, unsaved)?;
     // switch the VFS to the map's destination project folder BEFORE reading layers (e.g. after Save As)
@@ -1298,6 +1323,9 @@ pub fn make_blend_from(world: &mut World, keep: &str, keep_mat: Option<&str>, wi
     let (mut lb, src_b) = resolve_layer(&vfs, with, with_mat, &pairs, &extras, &surface(with, with_mat), Some(&own_dir));
     la.transform = xa;
     lb.transform = xb;
+    if level > 0 {
+        la.modulate = ensure_seams_tex(world, &root, &own_dir, &vfs, &la, level);
+    }
     let flat = choose_flat_normal_in(world, &root, &own_dir)?;
     let base_leaf = blend_leaf_for(&la, &lb, &src_a, &src_b, Some(&flat), true);
     let (leaf, out) = pick_free_blend_leaf(world, &root, &own_dir, &base_leaf, "", &la, &lb, &flat)?;
@@ -1314,6 +1342,46 @@ pub fn make_blend_from(world: &mut World, keep: &str, keep_mat: Option<&str>, wi
     Ok(m)
 }
 
+/// The map's modulation texture for `layer` at `level` (`heightmix`), written beside the map unless it is there:
+/// from the height in the alpha of its PBR normal map when it has one, else from its brightness. Named after the
+/// source picture's bytes, so a changed picture gets a new one.
+fn ensure_seams_tex(world: &World, root: &Path, own_dir: &str, vfs: &crate::vfs::Vfs, layer: &BlendLayer, level: u8) -> Option<String> {
+    let (tex, bytes, from_alpha) = seams_source(own_dir, vfs, layer, level)?;
+    let rel = format!("materials/{tex}.vtf");
+    if !root.join(&rel).is_file() {
+        let (w, hh, rgba) = crate::texture::load_rgba(&bytes)?;
+        let vtf = crate::heightmix::vtf(w, hh, &crate::heightmix::heights(&rgba, from_alpha), level);
+        if crate::collab::content::path_taken_with_other_bytes(world, &rel, &vtf) {
+            return None;
+        }
+        if let Err(e) = write_atomic_bytes(&root.join(&rel), &vtf) {
+            crate::wlog!("краска: {e}");
+            return None;
+        }
+        vfs.rescan_project();
+    }
+    Some(tex)
+}
+
+/// The name of the modulation texture for `layer` at `level`, with the picture it is made from and whether the
+/// height is that picture's alpha.
+fn seams_source(own_dir: &str, vfs: &crate::vfs::Vfs, layer: &BlendLayer, level: u8) -> Option<(String, Vec<u8>, bool)> {
+    let (src, from_alpha) = match layer.pbr_height().and(clean_val(&layer.pbr_bump)) {
+        Some(b) => (b.to_string(), true),
+        None => (layer.tex.clone(), false),
+    };
+    let bytes = vfs.read(&crate::material::vtf_path(&src))?;
+    let h = bytes.iter().chain(src.as_bytes()).chain(&[level, from_alpha as u8]).fold(2166136261u32, |h, c| (h ^ *c as u32).wrapping_mul(16777619));
+    let stem = crate::content::import::slug(layer.tex.rsplit('/').next().unwrap_or(&layer.tex));
+    Some((format!("{own_dir}/seams_{stem}_{level}_{:06x}", h & 0xff_ffff), bytes, from_alpha))
+}
+
+/// Whether `tex` is a modulation texture this painter writes into the map's folder `own_dir`.
+fn is_own_seams(tex: &str, own_dir: &str) -> bool {
+    let t = crate::vfs::normalize(tex);
+    t.split_once('/').is_some_and(|(d, leaf)| d.eq_ignore_ascii_case(own_dir) && !leaf.contains('/') && leaf.starts_with("seams_"))
+}
+
 struct OwnBlendParsed {
     a: String,
     sa: String,
@@ -1324,6 +1392,7 @@ struct OwnBlendParsed {
     bump_a: Option<String>,
     bump_b: Option<String>,
     fallback: Option<String>,
+    modulate: Option<String>,
 }
 
 fn exact_kv_line_indented<'a>(line: &'a str, indent: &str) -> Option<(&'a str, &'a str)> {
@@ -1372,6 +1441,7 @@ fn parse_own_blend(text: &str, expected_pbr: &str) -> Option<OwnBlendParsed> {
     let (mut bump_a, mut bump_b) = (None, None);
     let (mut bxf_a, mut bxf_b) = (None, None);
     let (mut has_env, mut env_tint, mut has_norm_alpha) = (false, None, false);
+    let (mut modulate, mut mask_xf): (Option<String>, Option<&str>) = (None, None);
     for &line in &lines[6..kv_end] {
         let (k, v) = exact_kv_line(line)?;
         if !non_empty(v) {
@@ -1393,10 +1463,16 @@ fn parse_own_blend(text: &str, expected_pbr: &str) -> Option<OwnBlendParsed> {
                 env_tint = Some(c);
             }
             "$normalmapalphaenvmapmask" if !has_norm_alpha && v == "1" => has_norm_alpha = true,
+            "$blendmodulatetexture" if modulate.is_none() => modulate = Some(v.to_string()),
+            "$blendmasktransform" if mask_xf.is_none() => mask_xf = Some(v),
             _ => return None,
         }
     }
+    if mask_xf.is_some() && (modulate.is_none() || mask_xf != xa.as_deref()) {
+        return None;
+    }
     let mut cand_a = BlendLayer::plain(a, sa);
+    cand_a.modulate = modulate.clone();
     let mut cand_b = BlendLayer::plain(b, sb);
     cand_a.transform = xa.clone();
     cand_b.transform = xb.clone();
@@ -1432,7 +1508,7 @@ fn parse_own_blend(text: &str, expected_pbr: &str) -> Option<OwnBlendParsed> {
     if regen.replace("\r\n", nl) != text {
         return None;
     }
-    Some(OwnBlendParsed { a: a.to_string(), sa: sa.to_string(), b: b.to_string(), sb: sb.to_string(), xa, xb, bump_a, bump_b, fallback })
+    Some(OwnBlendParsed { a: a.to_string(), sa: sa.to_string(), b: b.to_string(), sb: sb.to_string(), xa, xb, bump_a, bump_b, fallback, modulate })
 }
 
 struct OwnPbrBlendParsed<'a> {
@@ -1593,6 +1669,7 @@ fn resolve_existing_sources(
     let (mut lb, src_b) = resolve_layer(vfs, &parsed.b, pref_b.as_deref(), pairs, extras, &parsed.sb, Some(own_dir));
     la.transform = parsed.xa.clone();
     lb.transform = parsed.xb.clone();
+    la.modulate = parsed.modulate.clone();
     Some((la, src_a, lb, src_b))
 }
 
@@ -1718,8 +1795,8 @@ pub fn upgrade_stale_blend(world: &mut World, mat: &str) -> Result<Option<String
     Ok(Some(m.to_ascii_uppercase()))
 }
 
-/// Before a build, ensures that missing helper files named by the open map's ground blends (flat normal maps and
-/// companion `_pbr.vmt` files) exist on disk. Never modifies or deletes any existing `.vmt` or `.vtf`, and never
+/// Before a build, ensures that missing helper files named by the open map's ground blends (flat normal maps, joint
+/// masks and companion `_pbr.vmt` files) exist on disk. Never modifies or deletes any existing `.vmt` or `.vtf`, and never
 /// changes the document, revision, dirty flag, or undo/redo history.
 pub fn ensure_map_blend_files(world: &mut World) {
     let Ok((root, own_dir)) = crate::groundsel::map_own_dir(world, "") else { return };
@@ -1756,6 +1833,21 @@ pub fn ensure_map_blend_files(world: &mut World) {
         }
         let pbr_mat = format!("{mat}_pbr");
         let Some(parsed) = parse_own_blend(&text, &pbr_mat) else { continue };
+        // a joint mask gone from the folder is made again from the same picture; a changed picture would give
+        // another mask, so then nothing is written
+        if let Some(mask) = parsed.modulate.as_deref().filter(|m| is_own_seams(m, &own_dir) && !root.join(format!("materials/{m}.vtf")).exists()) {
+            let level = mask.rsplit('_').nth(1).and_then(|l| l.parse::<u8>().ok());
+            let vfs = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone());
+            if let (Some(level), Some(vfs)) = (level, vfs) {
+                let (pairs, extras) = cached_pe.get_or_insert_with(|| pairs_and_extras(world, &vfs));
+                let fb = parsed.fallback.clone().unwrap_or_else(|| pbr_mat.clone());
+                let la = resolve_existing_sources(&vfs, leaf, &text, &fb, None, &parsed, pairs, extras, &own_dir).map(|x| x.0);
+                match la.filter(|la| seams_source(&own_dir, &vfs, la, level).is_some_and(|s| s.0.eq_ignore_ascii_case(mask))) {
+                    Some(la) if ensure_seams_tex(world, &root, &own_dir, &vfs, &la, level).is_some() => wrote_any = true,
+                    _ => crate::wlog!("краска: маску переходов {mask} не сделать заново"),
+                }
+            }
+        }
         let Some(fb) = &parsed.fallback else { continue };
         let pbr_path = root.join(format!("materials/{fb}.vmt"));
         if pbr_path.is_file() {
@@ -1850,11 +1942,11 @@ fn add_extra(world: &mut World, mat: &str) -> crate::actions::ActionResult {
     Ok(json!({"texture": tex, "material": mat}))
 }
 
-/// The texture showing most at the vertex of patch `p` nearest to (x, y): the eyedropper.
-pub fn texture_at(pairs: &[Pair], p: &crate::terrain::Patch, x: f64, y: f64) -> Option<String> {
+/// The texture showing most at the vertex of patch `p` nearest to `c`: the eyedropper.
+pub fn texture_at(pairs: &[Pair], p: &crate::terrain::Patch, c: crate::brush::V3) -> Option<String> {
     let q = pair_of(pairs, &p.material)?;
     let k = (0..p.pos.len()).min_by(|&i, &j| {
-        let d = |k: usize| (p.pos[k][0] - x).powi(2) + (p.pos[k][1] - y).powi(2);
+        let d = |k: usize| (0..3).map(|a| (p.pos[k][a] - c[a]).powi(2)).sum::<f64>();
         d(i).total_cmp(&d(j))
     })?;
     Some(if p.alpha[k] < 127.5 { q.a.clone() } else { q.b.clone() })
@@ -2073,11 +2165,21 @@ pub fn card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi) {
             let g = ui.painter().layout_job(job);
             ui.painter().galley(egui::pos2(r.center().x, img.bottom() + 3.0), g, theme::TEXT);
             theme::mark(&ctx, format!("paint:swatch:{i}"), r);
-            if resp.on_hover_text(format!("Красить: {name}")).clicked() {
-                t.swatch = Some(tex.clone());
-                t.swatch_mat = sw_mat;
-                t.ask = None;
-                t.note = None;
+            let tip = if t.square_pick.is_some() { format!("Положить на квадрат: {name}") } else { format!("Красить: {name}") };
+            if resp.on_hover_text(tip).clicked() {
+                match (t.square_pick.take(), &t.square) {
+                    (Some(slot), Some(sq)) => {
+                        let old = sq.tex[slot].clone();
+                        t.square_pin = Some(sq.at);
+                        t.square_do = Some((sq.at, crate::seams::SquareOp::Replace { old, new: tex.clone(), new_mat: sw_mat }));
+                    }
+                    _ => {
+                        t.swatch = Some(tex.clone());
+                        t.swatch_mat = sw_mat;
+                        t.ask = None;
+                        t.note = None;
+                    }
+                }
             }
         }
         let (r, resp) = ui.allocate_exact_size(egui::vec2(side, side + 34.0), egui::Sense::click());
@@ -2100,8 +2202,11 @@ pub fn card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi) {
                 let r = ui.button(label);
                 theme::mark(ui.ctx(), mark, r.rect);
                 if r.clicked() {
-                    t.allow.retain(|(w, _)| *w != s);
-                    t.allow.push((s.clone(), tex.clone()));
+                    // the answer is for this square alone: its texture is replaced now, and the next square with two
+                    // textures is asked again
+                    if let Some(at) = t.ask_at {
+                        t.square_do = Some((at, crate::seams::SquareOp::Replace { old: Some(tex.clone()), new: s.clone(), new_mat: t.swatch_mat.clone() }));
+                    }
                     t.ask = None;
                 }
             }
@@ -2119,6 +2224,115 @@ pub fn card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi) {
         prop::note(ui, n);
     }
     prop::note(ui, "Alt + {mouse:left} по земле — взять её текстуру");
+    square_card(ui, t);
+    seams_card(ui, t);
+}
+
+/// The two textures of one square, each replaceable from the palette, swapped, or one kept on all of it.
+fn square_card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi) {
+    use crate::ui::{prop, theme};
+    let wall = t.square.as_ref().is_some_and(|s| s.wall);
+    // the same card for paint on a block, in words that do not call a wall the ground
+    let title = if wall { "Участок стены" } else { "Квадрат земли" };
+    prop::section(ui, title);
+    let Some(sq) = t.square.clone() else {
+        prop::note(ui, "Наведите кисть на землю или покрашенную стену — здесь появятся две текстуры участка под ней");
+        return;
+    };
+    let ctx = ui.ctx().clone();
+    let side = ((ui.available_width() - 6.0) / 2.0).floor().clamp(56.0, 96.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+        for slot in 0..2 {
+            let tex = sq.tex[slot].clone();
+            let (r, resp) = ui.allocate_exact_size(egui::vec2(side, side + 34.0), egui::Sense::click());
+            let img = egui::Rect::from_min_size(r.min, egui::vec2(side, side));
+            let picking = t.square_pick == Some(slot);
+            let hot = resp.hovered() || picking;
+            let name = match &tex {
+                Some(x) => name_of_in(t, x),
+                None => "Вторая…".to_string(),
+            };
+            match tex.as_deref().and_then(|x| t.thumbs.get(&ctx, x)) {
+                Some(id) => {
+                    ui.painter().image(id, img, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), if sq.shows[slot] { egui::Color32::WHITE } else { egui::Color32::from_gray(120) });
+                }
+                None => {
+                    ui.painter().rect_filled(img, 4.0, theme::BG);
+                    if tex.is_none() {
+                        ui.painter().text(img.center(), egui::Align2::CENTER_CENTER, "+", egui::FontId::proportional(side * 0.45), if hot { theme::ACCENT } else { theme::TEXT });
+                    }
+                }
+            }
+            let edge = if picking { egui::Stroke::new(3.0, theme::ACCENT) } else { egui::Stroke::new(1.0, if hot { theme::ACCENT } else { theme::LINE }) };
+            ui.painter().rect_stroke(img, 4.0, edge, egui::StrokeKind::Inside);
+            let mut job = egui::text::LayoutJob::simple(name.clone(), egui::FontId::proportional(12.5), if hot { theme::ACCENT } else { theme::TEXT }, side);
+            job.halign = egui::Align::Center;
+            job.wrap.max_rows = 2;
+            let g = ui.painter().layout_job(job);
+            ui.painter().galley(egui::pos2(r.center().x, img.bottom() + 3.0), g, theme::TEXT);
+            theme::mark(&ctx, format!("paint:square:{slot}"), r);
+            let tip = match &tex {
+                Some(_) if !sq.shows[slot] => crate::cmds::fill(&format!("«{name}» на этом участке сейчас не видна. {{mouse:left}} — выбрать вместо неё другую из палитры")),
+                Some(_) => crate::cmds::fill(&format!("{{mouse:left}} — выбрать в палитре текстуру вместо «{name}»: она ляжет там, где была «{name}»")),
+                None => crate::cmds::fill("{mouse:left} — выбрать в палитре вторую текстуру участка: ей можно будет красить"),
+            };
+            if resp.on_hover_text(tip).clicked() {
+                t.square_pick = if picking { None } else { Some(slot) };
+                t.square_pin = Some(sq.at);
+            }
+        }
+    });
+    if let Some(slot) = t.square_pick {
+        let what = sq.tex[slot].as_deref().map(|x| format!("Выберите в палитре выше текстуру вместо «{}»", name_of_in(t, x))).unwrap_or_else(|| "Выберите в палитре выше вторую текстуру участка".to_string());
+        prop::warn_plain(ui, what);
+    }
+    prop::buttons(ui, |ui| {
+        if let [Some(a), Some(b)] = &sq.tex {
+            let (na, nb) = (name_of_in(t, a), name_of_in(t, b));
+            let r = ui.button("Поменять местами").on_hover_text(format!("Где была «{na}», станет «{nb}», и наоборот — на всём участке"));
+            theme::mark(ui.ctx(), "paint:square:swap", r.rect);
+            if r.clicked() {
+                t.square_pin = Some(sq.at);
+                t.square_do = Some((sq.at, crate::seams::SquareOp::Swap));
+            }
+            for (x, n, mark) in [(a, &na, "paint:square:only:0"), (b, &nb, "paint:square:only:1")] {
+                let r = ui.button(format!("Только «{n}»")).on_hover_text(format!("Залить весь участок текстурой «{n}»"));
+                theme::mark(ui.ctx(), mark, r.rect);
+                if r.clicked() {
+                    t.square_pin = Some(sq.at);
+                    t.square_do = Some((sq.at, crate::seams::SquareOp::Only(x.clone())));
+                }
+            }
+        }
+        if sq.pinned {
+            let r = ui.button("Открепить").on_hover_text("Карточка снова показывает участок под кистью");
+            theme::mark(ui.ctx(), "paint:square:unpin", r.rect);
+            if r.clicked() {
+                t.square_pin = None;
+                t.square_pick = None;
+            }
+        }
+    });
+    prop::note(ui, if sq.pinned { "Участок закреплён (обведён голубым) · Ctrl + {mouse:left} по земле или стене — другой" } else { "Ctrl + {mouse:left} по земле или стене — закрепить участок, чтобы карточка не перескакивала" });
+}
+
+/// Stitching the borders between squares: on by itself after each stroke, or on request.
+fn seams_card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi) {
+    use crate::ui::{prop, theme};
+    prop::check(ui, "Швы", "Когда соседние квадраты на общей границе показывают разные текстуры, после мазка граница плавно сводится к одной текстуре", "paint:seams", &mut t.seams, "сшивать сами");
+    prop::buttons(ui, |ui| {
+        let r = ui.button("Сшить швы здесь").on_hover_text("Квадраты под кистью (или закреплённый квадрат) с их соседями");
+        theme::mark(ui.ctx(), "paint:stitch:here", r.rect);
+        if r.clicked() {
+            t.stitch_do = Some(false);
+        }
+        let r = ui.button("Сшить все швы").on_hover_text("Вся земля карты, одним шагом отмены");
+        theme::mark(ui.ctx(), "paint:stitch:all", r.rect);
+        if r.clicked() {
+            t.stitch_do = Some(true);
+        }
+    });
 }
 
 fn name_of_in(t: &crate::sculpt::SculptUi, tex: &str) -> String {
@@ -2161,7 +2375,8 @@ pub fn is_auto_blend(material: &str, read_vmt: impl FnOnce(&str) -> Option<Strin
 }
 
 /// Files of automatic blends in the map's own folder that nothing of `doc` carries: each blend and its own
-/// `_pbr` companion. Flat normals, ready grounds and anything written by hand are never among them.
+/// `_pbr` companion, and the joint masks (`seams_*.vtf`) no material left in the folder names. Flat normals, ready
+/// grounds and anything written by hand are never among them.
 fn unused_auto_blend_files(root: &Path, own_dir: &str, doc: &crate::doc::Doc) -> Vec<std::path::PathBuf> {
     let dir = root.join("materials").join(own_dir);
     let Ok(meta) = std::fs::symlink_metadata(&dir) else { return Vec::new() };
@@ -2191,7 +2406,38 @@ fn unused_auto_blend_files(root: &Path, own_dir: &str, doc: &crate::doc::Doc) ->
         }
         out.push(p);
     }
+    // joint masks no material left in the folder names
+    let mut named: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for p in files_of(&dir, "vmt").into_iter().filter(|p| !out.contains(p)) {
+        let Ok(text) = std::fs::read_to_string(&p) else { continue };
+        for line in text.lines() {
+            let mut q = line.split('"').skip(1).step_by(2);
+            if let (Some(_), Some(v)) = (q.next(), q.next()) {
+                named.insert(crate::vfs::normalize(v.trim()));
+            }
+        }
+    }
+    for p in files_of(&dir, "vtf") {
+        let Some(stem) = p.file_stem().map(|s| s.to_string_lossy().to_string()) else { continue };
+        let name = crate::vfs::normalize(&format!("{own_dir}/{stem}"));
+        if is_own_seams(&name, own_dir) && !named.contains(&name) && !used.contains(&name) {
+            out.push(p);
+        }
+    }
     out
+}
+
+/// Plain files of `dir` with extension `ext`, sorted.
+fn files_of(dir: &Path, ext: &str) -> Vec<std::path::PathBuf> {
+    let mut v: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()) && p.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)))
+        .collect();
+    v.sort();
+    v
 }
 
 /// Once per opened map, while its undo history is still empty: automatic blends of its own folder that it no longer
@@ -2972,10 +3218,6 @@ mod tests {
             saved_revision: 0,
             touched: Default::default(),
             found: Default::default(),
-            unrecorded: None,
-            forget: Vec::new(),
-            recorded: Default::default(),
-            opened_recorded: None,
         });
         world.init_resource::<crate::editor::Selection>();
         world.init_resource::<crate::editor::History>();
@@ -3405,6 +3647,67 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn joint_mask_is_written_into_the_blend_and_read_back_as_own() {
+        let mut a = BlendLayer::plain("mine/bricks", "rock");
+        a.transform = Some("center .5 .5 scale 2 2 rotate 0 translate 0 0".into());
+        a.modulate = Some("rh_m/seams_bricks_4_a1b2c3".into());
+        let b = BlendLayer::plain("mine/moss", "dirt");
+        let out = blend_vmt_of(&a, &b, None, None);
+        assert!(out.text.contains("\t\"$blendmodulatetexture\" \"rh_m/seams_bricks_4_a1b2c3\"\r\n\t\"$blendmasktransform\" \"center .5 .5 scale 2 2 rotate 0 translate 0 0\"\r\n"), "{}", out.text);
+        let parsed = parse_own_blend(&out.text, "rh_m/x_pbr").expect("own blend");
+        assert_eq!(parsed.modulate.as_deref(), Some("rh_m/seams_bricks_4_a1b2c3"));
+        // a mask tiled unlike the first texture is someone's own work
+        let odd = out.text.replace("\"$blendmasktransform\" \"center .5 .5 scale 2 2", "\"$blendmasktransform\" \"center .5 .5 scale 3 3");
+        assert!(parse_own_blend(&odd, "rh_m/x_pbr").is_none());
+        // without a mask the text is as before
+        a.modulate = None;
+        assert!(!blend_vmt_of(&a, &b, None, None).text.contains("blendm"));
+        // the name tells a masked blend apart from the smooth one
+        let mut c = BlendLayer::plain("mine/bricks", "rock");
+        let smooth = blend_leaf_for(&c, &b, "mine/bricks", "mine/moss", None, false);
+        c.modulate = Some("rh_m/seams_bricks_4_a1b2c3".into());
+        assert_ne!(smooth, blend_leaf_for(&c, &b, "mine/bricks", "mine/moss", None, false));
+    }
+
+    #[test]
+    fn joint_mask_comes_from_the_height_in_the_pbr_normal_map() {
+        let dir = std::env::temp_dir().join(format!("rh_paint_seams_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        let root = dir.join("content");
+        // 8×8 normal map whose alpha is a joint along the top two rows, stone elsewhere
+        let mut img = image::RgbaImage::from_pixel(8, 8, image::Rgba([128, 128, 255, 230]));
+        for x in 0..8 {
+            for y in 0..2 {
+                img.put_pixel(x, y, image::Rgba([128, 128, 255, 10]));
+            }
+        }
+        let p = src.join("materials/mine/a_normalh.vtf");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, crate::content::vtf::encode_same(&[img], true, 0)).unwrap();
+        let vfs = crate::vfs::Vfs::build(&[crate::vfs::Source::Folder(src.clone())]);
+        let mut layer = BlendLayer::plain("mine/a", "rock");
+        layer.pbr_bump = Some("mine/a_normalh".into());
+        layer.mrao = Some("mine/a_mrao".into());
+        layer.parallax = Some(crate::material::Dx12Parallax { depth: 0.03, center: 0.5 });
+        let world = World::new();
+        let tex = ensure_seams_tex(&world, &root, "rh_m", &vfs, &layer, crate::heightmix::LEVELS).expect("mask made");
+        assert!(tex.starts_with("rh_m/seams_a_4_"), "{tex}");
+        assert_eq!(crate::heightmix::level_of(&tex), Some(4));
+        let bytes = std::fs::read(root.join(format!("materials/{tex}.vtf"))).unwrap();
+        let (w, h, rgba) = crate::texture::load_rgba(&bytes).unwrap();
+        assert_eq!((w, h), (8, 8));
+        let px = |x: usize, y: usize| [rgba[(y * 8 + x) * 4], rgba[(y * 8 + x) * 4 + 1]];
+        assert_eq!(px(3, 0), [13, 13], "the joint turns first");
+        assert_eq!(px(3, 5), [13, 242], "the stone turns last");
+        // the same again finds the file there
+        assert_eq!(ensure_seams_tex(&world, &root, "rh_m", &vfs, &layer, crate::heightmix::LEVELS).as_deref(), Some(tex.as_str()));
+        // a level of its own gets a file of its own
+        assert_ne!(ensure_seams_tex(&world, &root, "rh_m", &vfs, &layer, 1).as_deref(), Some(tex.as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn height_layer(tex: &str, depth: f32, center: f32) -> BlendLayer {
         let mut l = BlendLayer::plain(tex, "concrete");
         l.bump = Some(format!("{tex}_normal"));
@@ -3556,6 +3859,182 @@ mod tests {
         assert_eq!(upgrade_stale_blend(&mut world, &new_norm).unwrap(), None, "the new blend is up to date");
         let _ = std::fs::remove_dir_all(&dir);
     }
+    /// Two squares of the hand-made grass + brick blend side by side with both textures showing, a rock + brick
+    /// blend in the same folder, and a plain grass square beyond them.
+    fn two_squares(tag: &str) -> (World, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("rh_paint_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let game = dir.join("game");
+        let proj = dir.join("proj");
+        let write = |p: std::path::PathBuf, data: &[u8]| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, data).unwrap();
+        };
+        let vtf = flat_normal_vtf();
+        for t in ["nature/grass", "mine/brick", "mine/rock"] {
+            write(game.join(format!("materials/{t}.vtf")), &vtf);
+            write(game.join(format!("materials/{t}.vmt")), format!("\"LightmappedGeneric\"\n{{\n\t\"$basetexture\" \"{t}\"\n}}\n").as_bytes());
+        }
+        let blend = |a: &str, b: &str| format!("\"WorldVertexTransition\"\n{{\n\t\"$basetexture\" \"{a}\"\n\t\"$basetexture2\" \"{b}\"\n}}\n");
+        write(game.join("materials/mine/field_gb.vmt"), blend("nature/grass", "mine/brick").as_bytes());
+        write(game.join("materials/mine/field_rb.vmt"), blend("mine/rock", "mine/brick").as_bytes());
+        write(proj.join("demo.rhproj"), b"{\"name\":\"demo\"}\n");
+        let sq = |id: u64, x: f64, mat: &str| {
+            let b = crate::water::box_text(id, &[id + 1, id + 2, id + 3, id + 4, id + 5, id + 6], [x, 0.0, -64.0], [x + 512.0, 512.0, 0.0], mat, "\n");
+            crate::disp_make::with_disp_rows(&b, 0, 2, None).unwrap()
+        };
+        let vmf = format!("world\n{{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n{}{}{}}}\n", sq(10, 0.0, "mine/field_gb"), sq(20, 512.0, "mine/field_gb"), sq(30, 1024.0, "nature/grass"));
+        let map_path = proj.join("test.vmf");
+        write(map_path.clone(), vmf.as_bytes());
+        let vfs = crate::vfs::Vfs::build(&[crate::vfs::Source::Folder(game)]);
+        vfs.set_project(Some(proj.join("content")));
+        let mut world = test_world(map_path, vmf, vfs);
+        let mut terrain = crate::terrain::Terrain::build(&world.resource::<crate::editor::Editor>().doc);
+        // grass on the near half of the first two squares, brick on the far half
+        for p in terrain.patches.iter_mut().filter(|p| p.solid != 30) {
+            for (k, a) in p.alpha.iter_mut().enumerate() {
+                *a = if k / p.n < p.n / 2 { 0.0 } else { 255.0 };
+            }
+        }
+        let all: BTreeSet<usize> = (0..terrain.patches.len()).collect();
+        world.insert_resource(terrain);
+        world.init_resource::<Palette>();
+        let mut ui = crate::ui::UiState::test_new();
+        ui.terrain.brush = crate::sculpt::Brush::Paint;
+        ui.terrain.radius = 128.0;
+        world.insert_resource(ui);
+        world.init_resource::<crate::sculpt::Stroke>();
+        crate::sculpt::write_as(&mut world, &all, Some(1), "test");
+        (world, dir)
+    }
+
+    fn on_map(world: &World, solid: u64) -> crate::terrain::Patch {
+        let t = crate::terrain::Terrain::build(&world.resource::<crate::editor::Editor>().doc);
+        t.patches.into_iter().find(|p| p.solid == solid).unwrap()
+    }
+
+    #[test]
+    fn an_answer_replaces_on_the_square_asked_about_and_the_next_square_is_asked_again() {
+        let (mut world, dir) = two_squares("ask_once");
+        world.resource_mut::<crate::ui::UiState>().terrain.swatch = Some("mine/rock".into());
+        let (p10, p20) = {
+            let t = world.resource::<crate::terrain::Terrain>();
+            (t.patches.iter().position(|p| p.solid == 10).unwrap(), t.patches.iter().position(|p| p.solid == 20).unwrap())
+        };
+        let undo0 = world.resource::<crate::editor::History>().undo.len();
+        world.resource_mut::<crate::sculpt::Stroke>().id = Some(42);
+        crate::sculpt::dab(&mut world, p10, [128.0, 256.0, 0.0], 0.05);
+        let at = {
+            let t = &world.resource::<crate::ui::UiState>().terrain;
+            assert_eq!(t.ask, Some(("nature/grass".to_string(), "mine/brick".to_string())));
+            t.ask_at.unwrap()
+        };
+        assert_eq!(at.0, 10);
+        assert_eq!(world.resource::<crate::editor::History>().undo.len(), undo0, "a question paints nothing");
+        // «Вместо травы»: the asked square only, at once, with the rock where the grass was
+        world.resource_mut::<crate::sculpt::Stroke>().id = None;
+        {
+            let mut u = world.resource_mut::<crate::ui::UiState>();
+            u.terrain.ask = None;
+            u.terrain.square_do = Some((at, crate::seams::SquareOp::Replace { old: Some("nature/grass".into()), new: "mine/rock".into(), new_mat: None }));
+        }
+        let (before10, before20) = (on_map(&world, 10), on_map(&world, 20));
+        crate::seams::requests(&mut world);
+        let (after10, after20) = (on_map(&world, 10), on_map(&world, 20));
+        assert!(after10.material.eq_ignore_ascii_case("mine/field_rb"), "{}", after10.material);
+        assert_eq!(after10.alpha, before10.alpha, "rock lies where the grass was");
+        assert_eq!((after20.material, after20.alpha), (before20.material, before20.alpha), "the other square is not touched");
+        assert_eq!(world.resource::<crate::editor::History>().undo.len(), undo0 + 1);
+        // the next square with both textures showing is asked about again, not changed
+        world.resource_mut::<crate::sculpt::Stroke>().id = Some(43);
+        crate::sculpt::dab(&mut world, p20, [512.0 + 256.0, 256.0, 0.0], 0.05);
+        let t = &world.resource::<crate::ui::UiState>().terrain;
+        assert_eq!(t.ask_at.map(|a| a.0), Some(20));
+        assert!(on_map(&world, 20).material.eq_ignore_ascii_case("mine/field_gb"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_square_changed_from_the_card_keeps_its_alpha_and_is_one_undo_step() {
+        let (mut world, dir) = two_squares("square_card");
+        let undo0 = world.resource::<crate::editor::History>().undo.len();
+        let before20 = on_map(&world, 20);
+        let at = (10, on_map(&world, 10).side);
+        let before = on_map(&world, 10);
+        crate::seams::apply(&mut world, at, &crate::seams::SquareOp::Replace { old: Some("mine/brick".into()), new: "mine/rock".into(), new_mat: None });
+        let after = on_map(&world, 10);
+        // grass + rock is not on the map: it is made, with the grass kept where it was and rock for the brick
+        let pal = world.resource::<Palette>().pairs.clone();
+        let q = pair_of(&pal, &after.material).expect("the new blend is in the palette");
+        let grass_first = q.a == "nature/grass";
+        assert!((q.a == "nature/grass" && q.b == "mine/rock") || (q.b == "nature/grass" && q.a == "mine/rock"), "{q:?}");
+        for (a, b) in before.alpha.iter().zip(&after.alpha) {
+            assert!((if grass_first { *a } else { 255.0 - a } - b).abs() < 0.01);
+        }
+        let a20 = on_map(&world, 20);
+        assert_eq!((a20.material, a20.alpha), (before20.material, before20.alpha));
+        assert_eq!(world.resource::<crate::editor::History>().undo.len(), undo0 + 1);
+        crate::seams::apply(&mut world, at, &crate::seams::SquareOp::Swap);
+        assert_eq!(on_map(&world, 10).alpha, after.alpha.iter().map(|a| 255.0 - a).collect::<Vec<_>>());
+        assert!(crate::editor::undo(&mut world, false).is_some());
+        assert!(crate::editor::undo(&mut world, false).is_some());
+        let back = on_map(&world, 10);
+        assert_eq!((back.material, back.alpha), (before.material, before.alpha));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stroke_ends_by_stitching_its_squares_in_its_own_undo_step() {
+        let (mut world, dir) = two_squares("stroke_stitch");
+        world.resource_mut::<crate::ui::UiState>().terrain.swatch = Some("nature/grass".into());
+        let undo0 = world.resource::<crate::editor::History>().undo.len();
+        let p20 = world.resource::<crate::terrain::Terrain>().patches.iter().position(|p| p.solid == 20).unwrap();
+        world.resource_mut::<crate::sculpt::Stroke>().id = Some(77);
+        world.resource_mut::<crate::terrain::Terrain>().busy = true;
+        crate::sculpt::dab(&mut world, p20, [768.0, 256.0, 0.0], 0.05);
+        assert_eq!(world.resource::<crate::editor::History>().undo.len(), undo0 + 1);
+        crate::sculpt::finish(&mut world);
+        // the plain square beside took the blend and the border of the painted one, in the stroke's step
+        assert!(on_map(&world, 30).material.eq_ignore_ascii_case("mine/field_gb"));
+        assert_eq!(world.resource::<crate::editor::History>().undo.len(), undo0 + 1);
+        // switched off, a stroke leaves its neighbours alone
+        assert!(crate::editor::undo(&mut world, false).is_some());
+        world.insert_resource(crate::terrain::Terrain::build(&world.resource::<crate::editor::Editor>().doc));
+        world.resource_mut::<crate::ui::UiState>().terrain.seams = false;
+        let p20 = world.resource::<crate::terrain::Terrain>().patches.iter().position(|p| p.solid == 20).unwrap();
+        world.resource_mut::<crate::sculpt::Stroke>().id = Some(78);
+        crate::sculpt::dab(&mut world, p20, [768.0, 256.0, 0.0], 0.05);
+        crate::sculpt::finish(&mut world);
+        assert!(on_map(&world, 30).material.eq_ignore_ascii_case("nature/grass"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stitch_makes_the_blend_it_needs_and_is_one_undo_step() {
+        let (mut world, dir) = two_squares("stitch");
+        let undo0 = world.resource::<crate::editor::History>().undo.len();
+        // the plain grass square beyond: its border with the second square shows brick and grass there
+        let (p20, p30) = {
+            let t = world.resource::<crate::terrain::Terrain>();
+            (t.patches.iter().position(|p| p.solid == 20).unwrap(), t.patches.iter().position(|p| p.solid == 30).unwrap())
+        };
+        let scope = BTreeSet::from([p20, p30]);
+        crate::seams::run(&mut world, &scope, &scope, Some(crate::tools::seed_now()), "Сшить швы");
+        let s30 = on_map(&world, 30);
+        let pal = world.resource::<Palette>().pairs.clone();
+        // the square had grass alone: it took the grass + brick blend, and along the border it shows what the
+        // other square shows there
+        assert!(s30.material.eq_ignore_ascii_case("mine/field_gb"), "{}", s30.material);
+        let s20 = on_map(&world, 20);
+        for k in 0..s30.n {
+            let (left, right) = (s20.alpha[k * s20.n + s20.n - 1], s30.alpha[k * s30.n]);
+            assert!((left - right).abs() < 0.01, "row {k}: {left} | {right}");
+        }
+        assert!(pair_of(&pal, &s30.material).is_some());
+        assert_eq!(world.resource::<crate::editor::History>().undo.len(), undo0 + 1);
+        assert!(world.resource::<crate::ui::UiState>().terrain.seam_open.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -3578,7 +4057,8 @@ mod auto_blend_tests {
         let used = "blend_used_111111";
         w(used, &blend_vmt("nature/grass", "grass", "mine/brick", "brick"));
         let unused = "blend_unused_222222";
-        let la = BlendLayer::plain("nature/grass", "grass");
+        let mut la = BlendLayer::plain("nature/grass", "grass");
+        la.modulate = Some("rh_demo/seams_grass_4_bbbbbb".into());
         let mut lb = BlendLayer::plain("mine/brick", "brick");
         lb.bump = Some("mine/brick_n".into());
         lb.pbr_bump = Some("mine/brick_nh".into());
@@ -3591,9 +4071,14 @@ mod auto_blend_tests {
         w(old, &blend_vmt("nature/grass", "grass", "nature/dirt", "dirt"));
         // the same text by hand, one key more: not the painter's
         let hand = "blend_hand_444444";
-        w(hand, &blend_vmt("nature/grass", "grass", "nature/dirt", "dirt").replace("}\r\n", "\t\"$detail\" \"x\"\r\n}\r\n"));
+        w(hand, &blend_vmt("nature/grass", "grass", "nature/dirt", "dirt").replace("}\r\n", "\t\"$detail\" \"x\"\r\n\t\"$blendmodulatetexture\" \"rh_demo/seams_hand_2_dddddd\"\r\n}\r\n"));
         w("ground_sand", &blend_vmt("nature/sand", "sand", "nature/dirt", "dirt"));
         std::fs::write(own.join("flat_normal.vtf"), b"flat").unwrap();
+        assert!(out.text.contains("rh_demo/seams_grass_4_bbbbbb"));
+        // joint masks: of the blend that goes, of none, of a hand-made material, and a picture of someone's own
+        for leaf in ["seams_grass_4_bbbbbb", "seams_grass_1_cccccc", "seams_hand_2_dddddd", "seamstress"] {
+            std::fs::write(own.join(format!("{leaf}.vtf")), b"mask").unwrap();
+        }
 
         let vmf = format!("world\n{{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n{}}}\n", disp_on(20, &format!("RH_DEMO/{}", used.to_ascii_uppercase())));
         let doc = crate::doc::Doc::from_text(dir.join("demo.vmf"), vmf).unwrap();
@@ -3607,10 +4092,12 @@ mod auto_blend_tests {
             std::fs::remove_file(p).unwrap();
         }
         assert!(!own.join(format!("{unused}.vmt")).exists() && !own.join(format!("{unused}_pbr.vmt")).exists() && !own.join(format!("{old}.vmt")).exists(), "{files:?}");
-        for stays in [format!("{used}.vmt"), format!("{hand}.vmt"), "ground_sand.vmt".into(), "flat_normal.vtf".into()] {
+        assert!(!own.join("seams_grass_4_bbbbbb.vtf").exists() && !own.join("seams_grass_1_cccccc.vtf").exists(), "{files:?}");
+        for stays in [format!("{used}.vmt"), format!("{hand}.vmt"), "ground_sand.vmt".into(), "flat_normal.vtf".into(), "seams_hand_2_dddddd.vtf".into(), "seamstress.vtf".into()] {
             assert!(own.join(&stays).is_file(), "{stays} must stay");
         }
         assert!(unused_auto_blend_files(&root, "rh_demo", &doc).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
 }

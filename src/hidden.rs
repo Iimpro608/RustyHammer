@@ -41,6 +41,18 @@ impl HideSteps {
         }
     }
 
+    /// Undo steps `from..to` were joined into one: hides done among them now stand after it, later ones move down.
+    pub fn squashed(&mut self, from: usize, to: usize) {
+        let gone = to.saturating_sub(from + 1);
+        for s in self.list.iter_mut().chain(self.redo.iter_mut()) {
+            if s.undo_len >= to {
+                s.undo_len -= gone;
+            } else if s.undo_len > from {
+                s.undo_len = from + 1;
+            }
+        }
+    }
+
     /// The `n` oldest undo steps are gone: hides sitting among them go too, the rest move down.
     pub fn forget_oldest(&mut self, n: usize) {
         for v in [&mut self.list, &mut self.redo] {

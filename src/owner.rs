@@ -1,5 +1,5 @@
-//! The owner-edits scripts (build_hammer/tools/edits.py) run as child processes; their output is
-//! collected line by line for the UI and the control port.
+//! Python scripts (the catalogue export among them) run as child processes; their output is collected line by
+//! line.
 
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -78,33 +78,3 @@ pub fn spawn_env(python: &Path, script: &Path, args: &[&str], env: &[(&str, &Pat
     });
     Ok(Proc(state))
 }
-
-/// Runs to completion on the calling thread.
-pub fn run(python: &Path, script: &Path, args: &[&str]) -> Result<(i32, Vec<String>), String> {
-    run_env(python, script, args, &[])
-}
-
-pub fn run_env(python: &Path, script: &Path, args: &[&str], env: &[(&str, &Path)]) -> Result<(i32, Vec<String>), String> {
-    let p = spawn_env(python, script, args, env)?;
-    while !p.done() {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    Ok((p.exit().unwrap_or(-1), p.lines()))
-}
-
-/// Summary and warnings of `edits.py save` output.
-pub fn save_summary(lines: &[String]) -> (Vec<String>, Vec<String>) {
-    let mut summary = Vec::new();
-    let mut warnings = Vec::new();
-    for l in lines {
-        if let Some(w) = l.strip_prefix("ВНИМАНИЕ:") {
-            warnings.push(w.trim().to_string());
-        } else if !l.trim().is_empty() {
-            summary.push(l.clone());
-        }
-    }
-    (summary, warnings)
-}
-
-/// Key the owner-edits script puts on entities that carry a recorded edit.
-pub const MARK: &str = "wf_edit";

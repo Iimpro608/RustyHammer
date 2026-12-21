@@ -430,7 +430,6 @@ fn merge_last_two(world: &mut World) {
     g1.solids.extend(g2.solids);
     g1.heads.extend(g2.heads);
     g1.world.extend(g2.world);
-    g1.forget.extend(g2.forget);
 }
 
 /// Seen at the start or not: the branch's InitialValue and every piece's start keys.

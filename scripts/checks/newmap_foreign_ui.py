@@ -19,6 +19,9 @@ shutil.rmtree(D, ignore_errors=True)
 os.makedirs(D)
 MAP = D + '/rp_duskfall.vmf'
 shutil.copyfile(SRC, MAP)
+# A real unsupported section keeps the note and its buttons under test on maps with editable pictures.
+with open(MAP, 'ab') as fixture:
+    fixture.write(b'\nforeign_test\n{\n\t"keep" "yes"\n}\n')
 RAW = open(MAP, 'rb').read()
 install_copy()
 
@@ -53,8 +56,9 @@ try:
     fo = e.call(cmd='foreign')
     keys = {i['key']: i['count'] for i in fo['items']}
     print('note:', keys, f'scan {fo["scan_ms"]} ms')
-    # the map's `cordons` block is empty, as Hammer writes it into every map: not listed
-    check(keys == {'overlay': 173, 'decal': 45}, f'overlays and decals listed, the empty cordons block not: {keys}')
+    pics = e.call(cmd='decal', op='info')
+    check(len(pics['overlays']) == 173 and len(pics['decals']) == 45, 'all pictures available to the decal tool')
+    check(keys == {'block:foreign_test': 1}, f'only the extra section needs the note: {keys}')
     check(not any(k.startswith('class:') for k in keys), 'entities the editor shows are not listed')
     e.click('foreign:more', frames=6)
     print(e.shot('note_more'))

@@ -19,10 +19,10 @@ own version line says it is.
 param(
     [string]$Source = (Split-Path -Parent $PSScriptRoot),
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
-    [string]$DevDir = "C:/Users/user/Desktop/RustyHammer/builds/dev",
+    [string]$DevDir = (Join-Path $Source "target\dev-builds"),
     [switch]$NoBuild,
     [switch]$Licensed,
-    [string]$LicenseConfig = "C:/Users/user/Desktop/RustyHammer/license_build.json"
+    [string]$LicenseConfig = (Join-Path $env:LOCALAPPDATA "RustyHammer\license_build.json")
 )
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "license_build.ps1")

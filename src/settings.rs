@@ -99,10 +99,19 @@ pub struct Settings {
     pub simple: bool,
     /// Command ids pinned to the tool strip from «Ещё инструменты».
     pub pinned: Vec<String>,
+    /// Card sections the owner opened or shut against their default, by the card's name for them.
+    pub card_folds: Vec<String>,
     /// Multiplier on the move and turn handles, drawn size and grab area alike.
     pub handle_size: f32,
     /// The layer switches stay on screen as a small window.
     pub layers_pinned: bool,
+    /// How the work area is shared: "3d", "top" (the 3D view and the view from above side by side) or "four".
+    pub view_layout: String,
+    /// The layout with flat views the top bar's switch brings back.
+    pub view_layout_split: String,
+    /// Width of the docked flat views' column and height of their lower row, points.
+    pub view2d_w: f32,
+    pub view2d_h: f32,
     /// Last address joined for shared editing, and the name given there.
     pub collab_addr: String,
     pub collab_name: String,
@@ -121,6 +130,10 @@ pub struct Settings {
     pub game_view_hint_seen: bool,
     /// Lines on the ground of the 3D view every few metres, with the edge of the map.
     pub ground_grid: bool,
+    /// While a block is drawn, pulled or moved: a grid of the snapping step where the work goes on, and the point it snaps to.
+    pub work_grid: bool,
+    /// Length, width and height along the edges of a block drawn, pulled or selected, and how far a move went.
+    pub block_sizes: bool,
     /// Folder of «Наборы» picked by the owner; empty — Documents/RustyHammer/packs.
     pub library_dir: String,
     /// «Клавиши сейчас» at the bottom left of the view is open; folded it is one line.
@@ -143,9 +156,17 @@ pub struct Settings {
     pub discord: bool,
     /// The status names the open map by its file name.
     pub discord_map: bool,
+    /// «Онлайн»: the others as heads where their cameras are; off — a coloured ball.
+    pub peer_heads: bool,
     /// Interface language, "ru" or "en"; unset — see `lang::initial`. Left out of the file while unset.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lang_field")]
     pub lang: Option<String>,
+    /// «Накрыть сверху»: the slab's settings last used.
+    pub cover: crate::cover::Opts,
+    /// «Сузить кверху»: the insets last used.
+    pub taper: crate::taper::Opts,
+    /// A helper program on this computer may look at and change the open map (assist.rs). Off until turned on.
+    pub assist: bool,
 }
 
 /// A hand-edited `lang` that is not a string is dropped alone instead of failing the whole file.
@@ -197,8 +218,13 @@ impl Default for Settings {
             block_turn: 15.0,
             simple: true,
             pinned: Vec::new(),
+            card_folds: Vec::new(),
             handle_size: 1.0,
             layers_pinned: false,
+            view_layout: "3d".into(),
+            view_layout_split: "top".into(),
+            view2d_w: 560.0,
+            view2d_h: 340.0,
             collab_addr: String::new(),
             collab_name: String::new(),
             server_addr: String::new(),
@@ -210,6 +236,8 @@ impl Default for Settings {
             daylight_hint_seen: false,
             game_view_hint_seen: false,
             ground_grid: false,
+            work_grid: true,
+            block_sizes: true,
             library_dir: String::new(),
             keys_panel: true,
             big_stay_closed: false,
@@ -221,7 +249,11 @@ impl Default for Settings {
             mat_show: String::new(),
             discord: true,
             discord_map: true,
+            peer_heads: true,
             lang: None,
+            cover: Default::default(),
+            taper: Default::default(),
+            assist: false,
         }
     }
 }
@@ -311,6 +343,16 @@ impl Settings {
         self.background_fps = self.background_fps.min(144);
         self.vary_yaw = self.vary_yaw.clamp(0.0, 180.0);
         self.vary_scale = self.vary_scale.clamp(0.0, 0.5);
+        self.cover = self.cover.clone().clamped();
+        self.taper = self.taper.clone().clamped();
+        if !matches!(self.view_layout.as_str(), "3d" | "top" | "four") {
+            self.view_layout = "3d".into();
+        }
+        if !matches!(self.view_layout_split.as_str(), "top" | "four") {
+            self.view_layout_split = "top".into();
+        }
+        self.view2d_w = self.view2d_w.clamp(160.0, 4000.0);
+        self.view2d_h = self.view2d_h.clamp(120.0, 3000.0);
         if self.hotkeys != "hammer" {
             self.hotkeys = "default".into();
         }
@@ -544,6 +586,17 @@ mod tests {
         m.insert("material_relief".into(), false.into());
         let s = Settings::default().merged(&m).unwrap();
         assert!(!s.material_relief);
+    }
+
+    #[test]
+    fn view_layout_is_kept_and_a_wrong_one_opens_as_3d_only() {
+        let s: Settings = serde_json::from_str(r#"{"view_layout": "four", "view2d_w": 10}"#).unwrap();
+        let s = s.clamped();
+        assert_eq!((s.view_layout.as_str(), s.view2d_w), ("four", 160.0));
+        let s: Settings = serde_json::from_str(r#"{"view_layout": "sideways", "view_layout_split": "3d"}"#).unwrap();
+        let s = s.clamped();
+        assert_eq!((s.view_layout.as_str(), s.view_layout_split.as_str()), ("3d", "top"));
+        assert_eq!(Settings::default().view_layout, "3d");
     }
 
     #[test]

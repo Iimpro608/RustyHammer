@@ -88,7 +88,9 @@ fn serve(stream: TcpStream, tx: mpsc::Sender<Pending>) {
             continue;
         }
         let reply = handle(&line, &tx);
-        if writeln!(out, "{reply}").and_then(|_| out.flush()).is_err() {
+        // one write: Display hands a big reply over in thousands of small pieces, each a send on the socket
+        if out.write_all(format!("{reply}
+").as_bytes()).and_then(|_| out.flush()).is_err() {
             return;
         }
     }
@@ -100,14 +102,28 @@ fn handle(line: &str, tx: &mpsc::Sender<Pending>) -> Value {
         Err(e) => return json!({"id": null, "ok": false, "error": format!("bad json: {e}")}),
     };
     let id = v.as_object_mut().and_then(|o| o.remove("id")).unwrap_or(Value::Null);
+    if v["cmd"] == "tools" {
+        return json!({"id": id, "ok": true, "result": {"tools": crate::assist::tools_json()}});
+    }
+    dispatch(v, id, tx, None)
+}
+
+/// One request (without its `id`) through the editor's queue; `assist` marks it as the assistant's.
+pub(crate) fn dispatch(v: Value, id: Value, tx: &mpsc::Sender<Pending>, assist: Option<crate::assist::Origin>) -> Value {
     let action: Action = match serde_json::from_value(v) {
         Ok(a) => a,
+        Err(e) if assist.is_some() => return json!({"id": id, "ok": false, "error": format!("{e}; the tools list says what each command takes")}),
         Err(e) => {
             return json!({"id": id, "ok": false, "error": format!("{e}; commands: {}", Action::NAMES.join(", "))});
         }
     };
+    if assist.is_some() {
+        if let Err(e) = crate::assist::guard(&action) {
+            return json!({"id": id, "ok": false, "error": e});
+        }
+    }
     let (rtx, rrx) = mpsc::channel();
-    if tx.send(Pending { action, reply: Some(rtx), from_view: false }).is_err() {
+    if tx.send(Pending { action, reply: Some(rtx), from_view: false, assist }).is_err() {
         return json!({"id": id, "ok": false, "error": "editor is shutting down"});
     }
     crate::idle::wake();

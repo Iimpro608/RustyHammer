@@ -456,7 +456,7 @@ fn local_needs_save(world: &World) -> bool {
         && crate::app::has_map(world)
         && world
             .get_resource::<Editor>()
-            .is_some_and(|e| e.doc.is_dirty() || e.unrecorded.is_some() || !e.forget.is_empty())
+            .is_some_and(|e| e.doc.is_dirty())
 }
 
 fn record_stop_view(world: &mut World) {
@@ -823,7 +823,7 @@ fn ended(world: &mut World, asked: bool, code: Option<i32>) {
         let reopen = on_hosted_map_now(world, &h);
         if reopen {
             if !h.quit_after {
-                world.resource_mut::<Actions>().push(Action::Open { path: Some(h.map.clone()), fresh: false, force: true });
+                world.resource_mut::<Actions>().push(Action::Open { path: h.map.clone(), force: true });
             }
         } else if let Some(cache) = &h.cache {
             let on_cache = world
@@ -986,6 +986,7 @@ fn windows(world: &mut World) {
     let map = crate::app::has_map(world) || away;
     ctx.data_mut(|d| d.insert_temp(menu_id(), MenuView { on: on || hosting, hosting, map, server, owner, online: online && !away, away }));
     held_labels(world, &ctx);
+    super::heads::name_labels(world, &ctx);
     if !away {
         banner(world, &ctx);
     }
@@ -1288,7 +1289,7 @@ fn leave_window(world: &mut World, ctx: &egui::Context) {
             if away {
                 world.resource_mut::<Actions>().push(Action::App(crate::app::AppReq::Open { path: p, force: false }));
             } else {
-                world.resource_mut::<Actions>().push(Action::Open { path: Some(p), fresh: false, force: true });
+                world.resource_mut::<Actions>().push(Action::Open { path: p, force: true });
             }
         }
     }
@@ -1388,6 +1389,8 @@ fn people_window(world: &mut World, ctx: &egui::Context) {
     let role_note = c.last_role_note.clone();
     let notes = c.notes.iter().rev().filter(|n| !n.1.starts_with("подключаюсь") && Some(&n.1) != role_note.as_ref()).take(3).map(|n| n.1.clone()).collect::<Vec<_>>();
     let lost_for = c.lost_since.map(|t| t.elapsed().as_secs());
+    let mut heads_on = super::heads::on(world);
+    let heads_was = heads_on;
     let mut open = true;
     let mut stop = false;
     let mut leave = false;
@@ -1449,6 +1452,8 @@ fn people_window(world: &mut World, ctx: &egui::Context) {
                 if peers.is_empty() && phase == Phase::Live {
                     ui.label(theme::faint("пока больше никого"));
                 }
+                let r = ui.checkbox(&mut heads_on, "Показывать головы участников").on_hover_text("Другие участники видны головой там, где их камера. Выключено — цветным шариком");
+                theme::mark(ui.ctx(), "together:heads", r.rect);
                 if let Some((port, code)) = &host {
                     theme::section(ui, "Позвать друзей");
                     ui.label(theme::dim("Передайте друзьям адрес и код. Пусть они выберут «Онлайн» → «Войти в комнату друга…»."));
@@ -1492,6 +1497,9 @@ fn people_window(world: &mut World, ctx: &egui::Context) {
             theme::mark(ctx, "together:panel", w.response.rect);
         }
     });
+    if heads_on != heads_was {
+        world.resource_mut::<crate::settings::Settings>().peer_heads = heads_on;
+    }
     let mut r = world.resource_mut::<Room>();
     if !open {
         r.panel = false;
@@ -1580,7 +1588,7 @@ fn banner(world: &mut World, ctx: &egui::Context) {
             r.ended = None;
             r.ended_on_screen = false;
             drop(r);
-            world.resource_mut::<Actions>().push(Action::Open { path: Some(p), fresh: false, force: true });
+            world.resource_mut::<Actions>().push(Action::Open { path: p, force: true });
         }
     }
     if dismiss {
@@ -1691,10 +1699,6 @@ mod tests {
             saved_revision: 0,
             touched: Default::default(),
             found: Default::default(),
-            unrecorded: None,
-            forget: Vec::new(),
-            recorded: Default::default(),
-            opened_recorded: None,
         }
     }
 
@@ -1842,7 +1846,7 @@ mod tests {
         assert!(w.resource::<Room>().host.is_none());
         let queued = w.resource::<Actions>().queued();
         assert_eq!(queued.len(), 1);
-        assert!(matches!(queued[0], Action::Open { path: Some(p), fresh: false, force: true } if crate::app::recent::same_path(p, &host_map)));
+        assert!(matches!(queued[0], Action::Open { path: p, force: true } if crate::app::recent::same_path(p, &host_map)));
 
         // 2) Switching to an unsaved local map during stop prevents ended from overwriting it with h.map.
         let mut shared_doc2 = open_doc(&shared_cache);

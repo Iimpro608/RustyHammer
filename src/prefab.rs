@@ -126,7 +126,7 @@ fn f3(v: V3) -> [f32; 3] {
     [v[0] as f32, v[1] as f32, v[2] as f32]
 }
 
-fn solid_box(text: &str) -> Option<(V3, V3)> {
+pub(crate) fn solid_box(text: &str) -> Option<(V3, V3)> {
     let flat = brushedit::plane_points(text);
     let planes: Vec<Vec<V3>> = flat.chunks(3).map(|c| c.to_vec()).collect();
     let mut lo = [f64::MAX; 3];
@@ -170,6 +170,17 @@ impl Parts {
             }
             p.solids.push((t.to_string(), owner));
             p.solid_ids.push(*id);
+        }
+        // a road or water goes with its record only when all its pieces go
+        let taken: std::collections::HashSet<u64> = p.solid_ids.iter().copied().collect();
+        let whole = crate::shape::records_within(doc, &taken);
+        p.points.retain(|(id, e)| !crate::shape::is_record(e) || whole.contains(id));
+        for rid in whole {
+            if !p.points.iter().any(|(id, _)| *id == rid) {
+                if let Some(e) = doc.get(rid) {
+                    p.points.push((rid, e.clone()));
+                }
+            }
         }
         // a built part taken in part is a plain brush in the piece: its recipe would rebuild the whole of it
         for (e, h) in p.owners.iter_mut() {
@@ -259,6 +270,7 @@ impl Parts {
                         }
                     }
                 }
+                crate::shape::carry_record(&mut e, m);
                 let mut tf = editor::ent_transform(&e);
                 let p = crate::scene::to_source(tf.translation);
                 let np = m.point([p[0] as f64, p[1] as f64, p[2] as f64]);
@@ -573,6 +585,12 @@ pub(crate) fn select_placed(world: &mut World, points: &[u64], solids: &[u64]) {
 /// `keep_names`, the piece's own where `doc` has no such name), wires between the copies aimed at the copies,
 /// room groups numbered from `next_group`. `doc` only hands out ids here.
 pub(crate) fn plan(doc: &mut Doc, src: &Doc, m: &Rigid, next_group: u64, keep_names: bool) -> Placed {
+    plan_into(doc, src, m, next_group, keep_names, &HashMap::new())
+}
+
+/// Like `plan`; the brush entities of `src` named in `into` are not copied: their blocks go into the
+/// entity of `doc` given for each, and wires aimed at them keep aiming at it.
+pub(crate) fn plan_into(doc: &mut Doc, src: &Doc, m: &Rigid, next_group: u64, keep_names: bool, into: &HashMap<u64, SolidOwner>) -> Placed {
     let mut groups = HashMap::new();
     let mut next = next_group;
     let mut parts = Parts::whole(src).moved(m, Some((&mut groups, &mut next)));
@@ -589,6 +607,12 @@ pub(crate) fn plan(doc: &mut Doc, src: &Doc, m: &Rigid, next_group: u64, keep_na
     let mut shared: HashMap<String, (String, Option<String>)> = HashMap::new();
     // the names that stay are taken first: a copy renamed early must not take a name another one keeps
     let mut kept: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // an entity joined keeps the name it has on the map: things of the piece sharing it share it too
+    for h in parts.owners.iter().filter(|(id, _)| into.contains_key(*id)).map(|(_, h)| h) {
+        if let Some(old) = h.get("targetname").filter(|n| !n.is_empty()).map(str::to_ascii_lowercase) {
+            shared.insert(old, (h.get("targetname").unwrap_or("").to_string(), h.get(crate::mech::NAME_KEY).map(str::to_string)));
+        }
+    }
     if keep_names {
         let mut tried: std::collections::HashSet<String> = std::collections::HashSet::new();
         let heads = parts.points.iter().map(|(_, e)| e).filter(|e| !crate::rope::is_node(e)).map(|e| Head { kv: e.kv.clone(), conn: String::new() }).chain(parts.owners.values().cloned());
@@ -625,7 +649,9 @@ pub(crate) fn plan(doc: &mut Doc, src: &Doc, m: &Rigid, next_group: u64, keep_na
         heads.push((*src_id, h));
     }
     for (src_id, h) in parts.owners.iter_mut() {
-        rename(h);
+        if !into.contains_key(src_id) {
+            rename(h);
+        }
         heads.push((*src_id, h.clone()));
     }
     let map = crate::mech::copied_names(src, &heads.iter().map(|(s, h)| (*s, h)).collect::<Vec<_>>());
@@ -675,6 +701,11 @@ pub(crate) fn plan(doc: &mut Doc, src: &Doc, m: &Rigid, next_group: u64, keep_na
         ents.push((id, Some(e)));
         new_points.push(id);
     }
+    for (src_id, o) in into {
+        if let Some(id) = o.entity() {
+            ids.insert(*src_id, id);
+        }
+    }
     for (src_id, h) in &parts.owners {
         let id = *ids.entry(*src_id).or_insert_with(|| doc.alloc_id());
         things.insert(*src_id, crate::rope::Copied { id, was: was(*src_id), name: h.get("targetname").map(str::to_string) });
@@ -685,6 +716,7 @@ pub(crate) fn plan(doc: &mut Doc, src: &Doc, m: &Rigid, next_group: u64, keep_na
         let (fresh, first) = brushedit::renumber(t, || doc.alloc_id());
         let owner = match o {
             None => SolidOwner::World,
+            Some(src_id) if into.contains_key(src_id) => into[src_id].clone(),
             Some(src_id) => {
                 let id = *ids.entry(*src_id).or_insert_with(|| doc.alloc_id());
                 let h = &parts.owners[src_id];
@@ -695,6 +727,17 @@ pub(crate) fn plan(doc: &mut Doc, src: &Doc, m: &Rigid, next_group: u64, keep_na
         solids.push((first, Some(fresh), owner));
         new_solids.push(first);
     }
+    // a road or water copied whole stays one, its record on the copies; otherwise the record does not go
+    let mut dropped = Vec::new();
+    for (id, e) in ents.iter_mut() {
+        if let Some(e) = e.as_mut() {
+            if !crate::shape::renumber_record(e, &ids) {
+                dropped.push(*id);
+            }
+        }
+    }
+    ents.retain(|(id, _)| !dropped.contains(id));
+    new_points.retain(|id| !dropped.contains(id));
     Placed { ents, solids, new_points, new_solids, ids, inner, missing }
 }
 
@@ -995,6 +1038,43 @@ mod tests {
         assert!(outside(&Parts::of(&doc, &[21, 22, 23, 24, 26], &[]), &doc).is_empty());
         assert!(matches("lampa*", "lampa") && matches("la*pa", "lazzz") && matches("*", "x") && !matches("lampa*", "lamp"));
     }
+    #[test]
+    fn a_road_copied_whole_stays_a_road() {
+        let rec = |id: u64, ids: &str| {
+            format!(
+                "entity
+{{
+	\"id\" \"{id}\"
+	\"classname\" \"info_null\"
+	\"origin\" \"132 168 0\"
+	\"rh_shape\" \"road closed=0 depth=96 bank=1 level=0 auto=1 margin=0 mat=0 edge=0\"
+	\"rh_pts\" \"100 168 0 64;164 168 0 64;\"
+	\"rh_ids\" \"{ids}\"
+	\"rh_road\" \"lift=9;ids={};\"
+}}
+",
+                crate::road::ids_mark(ids)
+            )
+        };
+        // 30 is the road of block 2; 31 also lists a block the copy does not take
+        let doc = Doc::from_text(PathBuf::from("r.vmf"), format!("{ROOM}{}{}", rec(30, "2;"), rec(31, "2;99;"))).unwrap();
+        let ids = |p: &Parts| p.points.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        assert!(ids(&Parts::of(&doc, &[], &[2])).contains(&30));
+        assert!(!ids(&Parts::of(&doc, &[], &[2])).contains(&31));
+        // a record taken without its blocks stays behind
+        assert!(ids(&Parts::of(&doc, &[30, 31], &[])).is_empty());
+        let piece = Doc::from_text(PathBuf::from("p.vmf"), Parts::of(&doc, &[], &[2]).text("
+")).unwrap();
+        let mut to = Doc::from_text(PathBuf::from("t.vmf"), ROOM.to_string()).unwrap();
+        let placed = plan(&mut to, &piece, &Rigid::translate([1000.0, 0.0, 0.0]), 1, false);
+        let (_, e) = placed.ents.iter().find(|(_, e)| e.as_ref().is_some_and(crate::shape::is_record)).unwrap();
+        let (s, got, _, _) = crate::shape::parse(e.as_ref().unwrap()).unwrap();
+        assert_eq!(got, placed.new_solids);
+        assert_ne!(got, vec![2]);
+        assert_eq!(s.pts[0], [1100.0, 168.0, 0.0]);
+        assert!(!s.more.stale && s.more.lift == 9.0, "the copy keeps its settings");
+    }
+
     #[test]
     fn parts_stand_on_their_bottom_middle() {
         let doc = Doc::from_text(PathBuf::from("t.vmf"), ROOM.to_string()).unwrap();

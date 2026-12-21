@@ -11,7 +11,7 @@ sys.path.insert(0, HERE)
 import ownport
 
 sys.stdout.reconfigure(encoding='utf-8', errors='replace')
-SB0 = 'C:/rh_sandbox'
+SB0 = 'C:/Users/user/AppData/Local/Temp/tmp/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad'
 SB = SB0 + '/sbcrashperf'
 EXE = sys.argv[1]
 VMF = sys.argv[2] if len(sys.argv) > 2 else SB0 + '/qa/edit0/rp_widowsfield_a1.vmf'

@@ -23,8 +23,6 @@ use crate::doc::{Doc, SolidOwner};
 use crate::editor::Editor;
 use crate::ui::{form, theme};
 
-/// Name the test build is written under (edits.py TEST_NAME).
-pub const TEST_NAME: &str = "rp_wf_edit";
 /// Grid of the "where" groups, in units.
 const CELL: f64 = 2048.0;
 const CLOSE: f64 = 0.80;
@@ -208,10 +206,10 @@ pub const DEFS: &[Def] = &[
     Def { id: "overlays", title: "Наклейки (info_overlay)", limit: Some(512), unit: Unit::Count, proof: Proof::Sdk,
         what: "info_overlay. Source SDK 2013 — 512; vbsp++ пишет до 8192, но что примет движок GMod, не проверено.",
         advice: "Объединяй соседние наклейки в одну.", est: Est::Never, attr: Attr::None },
-    Def { id: "lighting", title: "Карты освещения", limit: Some(16 * 1024 * 1024), unit: Unit::Bytes, proof: Proof::Sdk,
-        what: "Lightmap-ы граней (больший из LDR и HDR). Растут от площади и мелкого lightmapscale.",
-        advice: "Крупнее lightmapscale (32–64) на дальних, тёмных и скрытых гранях.",
-        est: Est::Delta(DocKey::DispLight), attr: Attr::BrushCells },
+    Def { id: "lighting", title: "Карты освещения", limit: None, unit: Unit::Bytes, proof: Proof::Sdk,
+        what: "Размер освещения поверхностей в сборке (большее из LDR и HDR). Ориентир 16 МБ из Source SDK 2013 можно превысить. Точный предел в Garry’s Mod неизвестен.",
+        advice: "Чтобы уменьшить размер, сделайте сетку освещения крупнее на дальних и скрытых поверхностях.",
+        est: Est::Delta(DocKey::DispLight), attr: Attr::None },
     Def { id: "visdata", title: "Данные видимости", limit: Some(16 * 1024 * 1024), unit: Unit::Bytes, proof: Proof::Sdk,
         what: "Что видно из каждого места (vvis).", advice: "Меньше мелких мировых блоков; мелочь — в func_detail.",
         est: Est::Never, attr: Attr::None },
@@ -264,42 +262,29 @@ pub struct LastBuild {
     pub error: Option<String>,
 }
 
-pub fn out_dir(paths: &crate::scene::Paths) -> PathBuf {
-    std::env::var_os("WF_OUT_DIR").map(PathBuf::from).unwrap_or_else(|| paths.wf.join("build_hammer/out"))
-}
-
 fn mtime(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
-/// Where the open map's build lands: the Widows Field working copy in the shared output under its test name,
-/// any other map in its project's output under its own name.
-pub fn target_of(world: &World) -> (PathBuf, String) {
-    if crate::app::is_plain(world) {
-        // only the output folder is wanted: the build's full setup looks for tools and game folders on disk, and
-        // this runs every frame
-        let l = world.get_resource::<crate::app::project::ProjectState>().and_then(|s| s.get());
-        if let (Some(l), Some(ed)) = (l, world.get_resource::<Editor>()) {
-            let map = &ed.doc.path;
-            return (crate::plainbuild::out_dir(&l, map), crate::mapname::of(map));
-        }
-    }
-    (out_dir(&world.resource::<crate::AppPaths>().0), TEST_NAME.to_string())
-}
-
-pub fn read_last(out: &Path) -> LastBuild {
-    read_last_named(out, TEST_NAME)
+/// Where the open map's build lands: its project's output under its own name; nothing before a map and its
+/// project are known.
+pub fn target_of(world: &World) -> Option<(PathBuf, String)> {
+    // only the output folder is wanted: the build's full setup looks for tools and game folders on disk, and
+    // this runs every frame
+    let l = world.get_resource::<crate::app::project::ProjectState>().and_then(|s| s.get())?;
+    let map = &world.get_resource::<Editor>()?.doc.path;
+    Some((crate::plainbuild::out_dir(&l, map), crate::mapname::of(map)))
 }
 
 pub fn read_last_named(out: &Path, name: &str) -> LastBuild {
     let bsp_path = out.join(format!("{name}.bsp"));
     let mut lb = LastBuild { bsp: bsp_path.clone(), when: mtime(&bsp_path), ..Default::default() };
-    match Bsp::read(&bsp_path) {
+    match Bsp::read_limits(&bsp_path, false) {
         Ok(b) => fill_from_bsp(&mut lb, &b),
         Err(e) => lb.error = Some(e),
     }
     let packed = out.join("final").join(format!("{name}.bsp"));
-    if let Ok(p) = Bsp::read(&packed) {
+    if let Ok(p) = Bsp::read_limits(&packed, true) {
         lb.values.insert("pakfile", p.lumps[40].size() as f64);
     }
     for log in ["vbsp.log", &format!("{name}.log")] {
@@ -806,6 +791,8 @@ pub fn rows(last: Option<&LastBuild>, now: Option<&DocCounts>, snap: Option<&Doc
             }
             let est = match (d.est, now) {
                 (Est::Delta(k), Some(n)) => match (l, snap) {
+                    // Terrain is only part of a build's lighting. Its absolute size cannot stand in for the total.
+                    (None, _) | (_, None) if d.id == "lighting" => None,
                     (_, Some(s)) if s.get(k) == usize::MAX => None,
                     (Some(lv), Some(s)) => Some((lv + n.get(k) as f64 - s.get(k) as f64).max(0.0)),
                     (_, None) => Some(n.get(k) as f64),
@@ -977,11 +964,11 @@ impl Default for LimitsState {
 fn track_target(world: &mut World) {
     let t = target_of(world);
     let Some(mut st) = world.get_resource_mut::<LimitsState>() else { return };
-    if st.target.as_ref() == Some(&t) {
+    if st.target == t {
         return;
     }
     let past = Instant::now() - Duration::from_secs(60);
-    st.target = Some(t);
+    st.target = t;
     st.last = None;
     st.last_job = None;
     st.bsp_seen = None;
@@ -1001,13 +988,6 @@ impl LimitsState {
 
 pub fn snapshot_path(out: &Path) -> PathBuf {
     out.join("limits_doc.json")
-}
-
-/// The document's counts at the moment a build starts, so the estimate can say "+212 since the build".
-pub fn write_snapshot(out: &Path, doc: &Doc) {
-    let c = scan(doc).counts;
-    let _ = std::fs::create_dir_all(out);
-    let _ = std::fs::write(snapshot_path(out), serde_json::to_string(&c).unwrap_or_default());
 }
 
 pub fn add(app: &mut App) {
@@ -1226,7 +1206,11 @@ fn row_ui(ui: &mut egui::Ui, st: &mut LimitsState, actions: &mut crate::actions:
             st.expanded = if open { None } else { Some(d.id) };
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let s = ui.label(egui::RichText::new(r.level.ru()).color(r.level.color()).size(12.0));
+            let s = if d.id == "lighting" {
+                ui.label(theme::faint("предел неизвестен"))
+            } else {
+                ui.label(egui::RichText::new(r.level.ru()).color(r.level.color()).size(12.0))
+            };
             theme::mark(ui.ctx(), format!("limits:status:{}", d.id), s.rect);
         });
     });
@@ -1243,6 +1227,18 @@ fn row_ui(ui: &mut egui::Ui, st: &mut LimitsState, actions: &mut crate::actions:
             (None, Some(p)) => format!("неизвестен, проверено до {}", fmt_val(p as f64, d.unit)),
             (None, None) => "без предела".into(),
         };
+        if d.id == "lighting" {
+            if let Some(last) = r.last {
+                ui.label(format!("По сборке {}", fmt_val(last, d.unit)));
+                if let Some(delta) = r.est.map(|e| e - last).filter(|x| x.abs() >= 0.5) {
+                    let sign = if delta > 0.0 { "+" } else { "−" };
+                    ui.label(theme::faint(format!("· изменение от рельефа ≈ {sign}{}", fmt_val(delta.abs(), d.unit))));
+                }
+            } else {
+                ui.label(theme::faint("Размер будет известен после сборки"));
+            }
+            return;
+        }
         match r.last {
             Some(v) => {
                 let pct = d.limit.map(|l| format!(" ({:.0}%)", v / l as f64 * 100.0)).unwrap_or_default();
@@ -1274,7 +1270,9 @@ fn row_ui(ui: &mut egui::Ui, st: &mut LimitsState, actions: &mut crate::actions:
         egui::Frame::new().fill(theme::SURFACE).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
             ui.label(egui::RichText::new(d.what).size(12.5));
             ui.label(egui::RichText::new(format!("Что делать: {}", d.advice)).size(12.5).color(theme::ACCENT));
-            ui.label(theme::faint(format!("Предел {}", d.proof.ru())));
+            if d.id != "lighting" {
+                ui.label(theme::faint(format!("Предел {}", d.proof.ru())));
+            }
             let (groups, caption) = groups_for(d, st.scan.as_ref(), st.last.as_deref());
             if !groups.is_empty() {
                 ui.label(theme::dim(format!("Больше всего едят — {caption}:")));
@@ -1302,10 +1300,9 @@ pub fn action(world: &mut World, open: Option<bool>, refresh: bool, id: Option<S
     }
     track_target(world);
     if refresh || fresh {
-        let (out, name) = target_of(world);
-        let lb = read_last_named(&out, &name);
+        let lb = target_of(world).map(|(out, name)| read_last_named(&out, &name));
         let mut st = world.resource_mut::<LimitsState>();
-        st.last = Some(Arc::new(lb));
+        st.last = lb.map(Arc::new);
         st.checked = Instant::now();
     }
     if world.get_resource::<Editor>().is_some() {
@@ -1355,6 +1352,21 @@ pub fn action(world: &mut World, open: Option<bool>, refresh: bool, id: Option<S
 mod tests {
     use super::*;
 
+    #[test]
+    fn lighting_is_a_measurement_and_terrain_is_only_a_delta() {
+        let mut last = LastBuild::default();
+        last.values.insert("lighting", 42_045_352.0);
+        let mut counts = DocCounts { disp_light: 3_639_232, ..Default::default() };
+        let row = |now: &DocCounts, snap: Option<&DocCounts>| {
+            rows(Some(&last), Some(now), snap).into_iter().find(|r| r.def.id == "lighting").unwrap()
+        };
+        let r = row(&counts, None);
+        assert_eq!((r.level, r.last, r.est, r.pct()), (Level::Ok, Some(42_045_352.0), None, None));
+        let base = counts.clone();
+        counts.disp_light += 100;
+        assert_eq!(row(&counts, Some(&base)).est, Some(42_045_452.0));
+    }
+
     /// The largest new map: wide as the engine allows, so the width is close, but the height and the budgets are
     /// not, and the status bar speaks of the budgets.
     #[test]
@@ -1374,9 +1386,9 @@ mod tests {
         assert_eq!(get("extents_z").level, Level::Ok);
         assert_eq!(get("lighting").level, Level::Ok);
         assert!(get("dispinfo").pct().unwrap() < 0.25);
-        // two more grounds of the same size fit; then the lightmaps run out
+        // Only a known limit can keep a new ground from fitting.
         let (k, by) = room_for(&r, [c.disp, c.disp_verts, c.disp_light]).unwrap();
-        assert_eq!((k, by.id), (2, "lighting"));
+        assert_eq!((k, by.id), (3, "dispinfo"));
         // «Большая» keeps the finer light
         let large = Spec::of(&NewMapReq { size: Some("large".into()), ..Default::default() }).unwrap();
         let d = Doc::from_text("x.vmf".into(), vmf_text(&large).unwrap()).unwrap();

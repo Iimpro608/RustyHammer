@@ -168,6 +168,37 @@ pub fn encode_frames(frames: &[image::RgbaImage], with_alpha: bool) -> Encoded {
     Encoded { bytes, w, h, alpha }
 }
 
+/// Sampling and clamping flags a recoloured copy keeps from its original.
+pub const KEPT_FLAGS: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x100 | 0x200 | 0x400;
+
+/// Frames of a picture into a VTF of exactly their size (faces map a texture by its pixel size, so a copy must not
+/// be rescaled): DXT5 when `alpha`, else DXT1, the full mip chain unless `flags` say NOMIP.
+pub fn encode_same(frames: &[image::RgbaImage], alpha: bool, flags: u32) -> Vec<u8> {
+    let Some(first) = frames.first() else { return encode_same(&[image::RgbaImage::new(4, 4)], alpha, flags) };
+    let (w, h) = first.dimensions();
+    let flags = flags & KEPT_FLAGS;
+    let chains: Vec<Vec<image::RgbaImage>> = frames
+        .iter()
+        .map(|f| {
+            let mut mips = vec![f.clone()];
+            while flags & 0x100 == 0 && mips.last().is_some_and(|l| l.width() > 1 || l.height() > 1) {
+                let next = half(mips.last().unwrap());
+                mips.push(next);
+            }
+            mips
+        })
+        .collect();
+    let n = chains[0].len();
+    let fmt = if alpha { FMT_DXT5 } else { FMT_DXT1 };
+    let mut bytes = header_of(w, h, flags | if alpha { FLAG_EIGHTBITALPHA } else { 0 }, fmt, n as u8, frames.len() as u16, reflectivity(&chains[0][n.saturating_sub(4).min(n - 1)]));
+    for m in (0..n).rev() {
+        for c in &chains {
+            bytes.extend(compress(&c[m], alpha));
+        }
+    }
+    bytes
+}
+
 /// Biggest side of a generated relief map: it is stored uncompressed (DXT blocks break up the slopes into steps),
 /// and at half the colour's detail nobody sees the difference in the game.
 pub const NORMAL_MAX_SIDE: u32 = 512;

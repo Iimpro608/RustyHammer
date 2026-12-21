@@ -280,23 +280,10 @@ fn forget_other_map(world: &mut World, mut seen: Local<Option<u64>>) {
     }
 }
 
-/// The newest build of any mode: draft and full compile into out/, the area build into out/area/.
+/// The map's build in its project's output under its own name; an empty path before a map and its project are
+/// known.
 fn bsp_path(world: &World) -> std::path::PathBuf {
-    // any other map builds into its project's output under its own name
-    if crate::app::is_plain(world) {
-        if let Some((l, _)) = crate::plainbuild::current(world) {
-            let map = &world.resource::<Editor>().doc.path;
-            return crate::plainbuild::out_dir(&l, map).join(format!("{}.bsp", crate::mapname::of(map)));
-        }
-    }
-    let out = crate::limits::out_dir(&world.resource::<crate::AppPaths>().0);
-    let name = format!("{}.bsp", crate::limits::TEST_NAME);
-    let all = [out.join(&name), out.join("area").join(&name), out.join("final").join(&name), out.join("area/final").join(&name)];
-    all.iter()
-        .filter_map(|p| Some((std::fs::metadata(p).and_then(|m| m.modified()).ok()?, p)))
-        .max_by_key(|(t, _)| *t)
-        .map(|(_, p)| p.clone())
-        .unwrap_or_else(|| all[0].clone())
+    crate::limits::target_of(world).map(|(out, name)| out.join(format!("{name}.bsp"))).unwrap_or_default()
 }
 
 const NO_BUILD: &str = "собранной карты нет";
@@ -476,7 +463,6 @@ fn start(world: &mut World) {
 fn finish(world: &mut World) {
     let Some(job) = world.resource::<OptState>().job.clone() else { return };
     let Some((lost, r)) = job.lock().unwrap().take() else { return };
-    let places = places(world);
     let mut st = world.resource_mut::<OptState>();
     st.job = None;
     st.busy = false;
@@ -492,7 +478,7 @@ fn finish(world: &mut World) {
                 rep.pieces.len(),
                 st.job_started.map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0)
             );
-            st.rows = rep.pieces.iter().enumerate().map(|(i, p)| Row { title: title(p), sub: sub(p, &places), piece: i }).collect();
+            st.rows = rep.pieces.iter().enumerate().map(|(i, p)| Row { title: title(p), sub: sub(p), piece: i }).collect();
             st.mrows = rep.materials.iter().enumerate().map(|(i, p)| Row { title: p.mats.first().map(|m| m.0.clone()).unwrap_or_default(), sub: format!("{} · {}", mat_words(p.mats.first().map(|m| m.0.as_str()).unwrap_or("")), names_faces(p.cost.faces)), piece: i }).collect();
             st.report = Some(Arc::new(rep));
             st.heat_built = None;
@@ -518,13 +504,6 @@ fn finish(world: &mut World) {
 
 fn names_faces(n: f64) -> String {
     crate::names::count(n.round() as usize, "грань", "грани", "граней")
-}
-
-fn places(world: &World) -> Vec<(String, [f32; 2])> {
-    world
-        .get_resource::<crate::Places>()
-        .map(|p| p.0.iter().map(|(k, at, _)| (crate::place_label(k).to_string(), [at[0], at[1]])).collect())
-        .unwrap_or_default()
 }
 
 /// A plain word for what a material looks like.
@@ -577,17 +556,9 @@ fn title(p: &Piece) -> String {
     format!("{head}: {what}")
 }
 
-fn sub(p: &Piece, places: &[(String, [f32; 2])]) -> String {
+fn sub(p: &Piece) -> String {
     let c = [(p.lo[0] + p.hi[0]) * 0.5, (p.lo[1] + p.hi[1]) * 0.5];
-    let near = places
-        .iter()
-        .map(|(n, at)| (n, ((at[0] as f64 - c[0]).powi(2) + (at[1] as f64 - c[1]).powi(2)).sqrt()))
-        .min_by(|a, b| a.1.total_cmp(&b.1));
-    // 1 unit = 1.905 cm
-    let place = match near {
-        Some((n, d)) if d < 6000.0 => format!("у «{n}», {} м", (d * 0.01905).round()),
-        _ => format!("x {} y {}", fmt_n(c[0]), fmt_n(c[1])),
-    };
+    let place = format!("x {} y {}", fmt_n(c[0]), fmt_n(c[1]));
     let mut s = format!("{} · {place}", crate::names::count(p.cost.brushes, "блок", "блока", "блоков"));
     if p.same > 0 {
         s += &format!(" · ещё {} таких же", p.same);

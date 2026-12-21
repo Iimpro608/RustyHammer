@@ -179,7 +179,7 @@ finally:
 
 
 # h_vbsp.py compiles into its own fixed folder, not under WF_HOUSE_SB
-VBSP_OUT = 'C:/rh_sandbox/sbhouse/vbsp'
+VBSP_OUT = 'C:/Users/user/AppData/Local/Temp/tmp/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad/sbhouse/vbsp'
 
 
 def compile_(path):

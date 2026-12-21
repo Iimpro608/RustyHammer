@@ -16,8 +16,6 @@ pub struct Entry {
     pub points: usize,
     pub brushes: usize,
     pub bytes: u64,
-    /// "working_copy" or "plain".
-    pub mode: String,
     /// Source eye position and [pitch, yaw] when the map was last left.
     pub view: Option<([f32; 3], [f32; 2])>,
 }
@@ -106,4 +104,18 @@ pub fn clear() -> Vec<Entry> {
 
 pub fn get(path: &Path) -> Option<Entry> {
     load().into_iter().find(|x| same_path(&x.path, path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_entry_written_with_a_mode_still_reads() {
+        let t = r#"[{"path": "C:/maps/a.vmf", "opened": 5, "points": 3, "brushes": 2, "bytes": 10, "mode": "working_copy", "view": null}]"#;
+        let list: Vec<Entry> = serde_json::from_str(t).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].path, PathBuf::from("C:/maps/a.vmf"));
+        assert!(!serde_json::to_string(&list[0]).unwrap().contains("mode"));
+    }
 }

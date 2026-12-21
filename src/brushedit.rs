@@ -384,7 +384,7 @@ pub struct SolidKey {
     pub disp: bool,
 }
 
-fn side_values<'a>(text: &'a str, key: &str) -> Vec<&'a str> {
+pub(crate) fn side_values<'a>(text: &'a str, key: &str) -> Vec<&'a str> {
     text.lines().filter_map(|l| kv_parts(l)).filter(|(_, k, _, _)| *k == key).map(|(_, _, v, _)| v).collect()
 }
 

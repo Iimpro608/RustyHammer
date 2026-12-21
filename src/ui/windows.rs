@@ -54,8 +54,10 @@ const ITEMS: &[Item] = &[
     it("general", "layers_pinned", "Слои всегда на экране", "Переключатели слоёв остаются маленьким окном над картой", "слои окно"),
     it("general", "collab_name", "Онлайн · имя в комнате", "Это имя видят участники комнаты", "онлайн править вместе общая правка имя сеть"),
     it("general", "collab_addr", "Онлайн · адрес комнаты", "Этот адрес подставляется при входе в комнату друга", "онлайн править вместе общая правка адрес сервер сеть"),
+    it("general", "peer_heads", "Показывать головы участников", "В «Онлайн» другие участники видны головой там, где их камера: она смотрит туда же, моргает и открывает рот, когда человек что-то меняет. Выключено — цветным шариком", "онлайн участники головы шарик лицо камера друзья"),
     it("general", "discord", "Показывать статус в Discord", "Друзья в Discord видят, что вы в Rusty Hammer и чем заняты. Discord должен быть открыт на этом компьютере", "discord дискорд статус профиль друзья"),
     it("general", "discord_map", "Показывать имя карты", "В статусе Discord видно имя открытой карты", "discord дискорд статус карта имя название"),
+    it("general", "assist", "Разрешить помощнику работать с картой", "Программа-помощник на этом компьютере сможет смотреть открытую карту и менять её, а вы сразу видите каждую правку. Всё, что она сделала, отменяется одной кнопкой «Отменить его правки». Выключено — никакая другая программа карту не трогает", "помощник программа доступ подключение управление автоматизация"),
     it("picture", "preset", "Качество картинки", "Сразу задаёт дальность и тени ламп; ниже можно поправить по отдельности", "пресет низко средне высоко графика"),
     it("picture", "draw_distance", "Дальность прорисовки", "", "далеко видно горизонт"),
     it("picture", "foliage_distance", "Деревья и кусты до", "0 — рисовать все", "растения лес трава"),
@@ -75,6 +77,8 @@ const ITEMS: &[Item] = &[
     it("marks", "marker_range", "Значки видны до", "", "дальность иконки"),
     it("marks", "problem_marks", "Значки проблем", "Висит, утонула, двойник, за краем карты — значок над вещью", "ошибки предупреждения"),
     it("marks", "ground_grid", "Сетка на земле", "Линии через несколько метров и край карты", "размер карты метры граница"),
+    it("marks", "work_grid", "Сетка у курсора", "Пока рисуете, ставите, тянете или двигаете — блок, стену дома, дорогу, воду, вещь, проём — сетка с шагом привязки там, где работаете, и точка, куда всё встанет", "сетка шаг привязка клетки ориентир блок дом дорога вода вещь"),
+    it("marks", "block_sizes", "Размеры при работе", "Длина, ширина и высота у краёв того, что рисуете или тянете — блока, фундамента, пола, воды, зоны, квадрата земли; на сколько сдвинули; высота вещи над полом; у выбранного блока — бледно", "размер длина ширина высота габариты сдвиг фундамент пол зона"),
     it("work", "float_bar", "Кнопки над выбранным", "Двигать, вращать, на землю, копия, заменить, удалить — рядом с вещью", "панель действия"),
     it("work", "handle_size", "Размер стрелок", "Стрелки, квадраты и кольцо у выбранного — и как близко к ним попасть мышью", "гизмо ручки"),
     it("work", "take_along", "Постройка с вещами", "Сдвинутая или скопированная постройка берёт с собой бочки, лампы, мебель", "дом здание перенос"),
@@ -281,6 +285,12 @@ fn control(ui: &mut egui::Ui, field: &str, s: &mut Settings, zoom: &mut f32, bin
         "ground_grid" => {
             prop::switch(ui, &mark, &mut s.ground_grid, "");
         }
+        "work_grid" => {
+            prop::switch(ui, &mark, &mut s.work_grid, "");
+        }
+        "block_sizes" => {
+            prop::switch(ui, &mark, &mut s.block_sizes, "");
+        }
         "float_bar" => {
             prop::switch(ui, &mark, &mut s.float_bar, "");
         }
@@ -381,6 +391,12 @@ fn control(ui: &mut egui::Ui, field: &str, s: &mut Settings, zoom: &mut f32, bin
         "discord_map" => {
             ui.add_enabled_ui(s.discord, |ui| prop::switch(ui, &mark, &mut s.discord_map, ""));
         }
+        "assist" => {
+            prop::switch(ui, &mark, &mut s.assist, "");
+        }
+        "peer_heads" => {
+            prop::switch(ui, &mark, &mut s.peer_heads, "");
+        }
         "collab_name" | "collab_addr" => {
             let v = if field == "collab_name" { &mut s.collab_name } else { &mut s.collab_addr };
             let r = ui.add(egui::TextEdit::singleline(v).desired_width(ui.available_width()));
@@ -472,6 +488,28 @@ fn page_extra(ui: &mut egui::Ui, sec: &str, s: &mut Settings, lessons: &mut bool
             if ui.data(|d| d.get_temp::<bool>(again).unwrap_or(false)) {
                 let r = prop::note(ui, "Готово: подсказки и предложения уроков покажутся снова.");
                 theme::mark(ui.ctx(), "settings:hints_again_done", r.rect);
+            }
+        }
+        "general" if s.assist => {
+            ui.add_space(4.0);
+            let r = prop::note_plain(ui, crate::assist::state_line());
+            theme::mark(ui.ctx(), "settings:assist_state", r.rect);
+            let (exe, cfg) = crate::assist::client_config();
+            prop::buttons(ui, |ui| {
+                let b = ui.button("Скопировать настройку для помощника").on_hover_text("Кладёт в буфер обмена строки, которые вставляют в настройки программы-помощника: там путь к связующей программе рядом с редактором");
+                theme::mark(ui.ctx(), "settings:assist_copy", b.rect);
+                if b.clicked() {
+                    // a check drives the editor on someone's desktop: the clipboard there is theirs
+                    if !crate::input::port_only() {
+                        ui.ctx().copy_text(cfg.clone());
+                    }
+                    crate::wlog!("настройка для помощника скопирована: {}", exe.display());
+                    ui.data_mut(|d| d.insert_temp(egui::Id::new("settings_assist_copied"), true));
+                }
+            });
+            if ui.data(|d| d.get_temp::<bool>(egui::Id::new("settings_assist_copied")).unwrap_or(false)) {
+                let r = prop::note(ui, "Скопировано. Вставьте это в настройки программы-помощника; как это сделать — в памятке docs/ASSISTANT_MCP.md.");
+                theme::mark(ui.ctx(), "settings:assist_copied", r.rect);
             }
         }
         "keys" => {

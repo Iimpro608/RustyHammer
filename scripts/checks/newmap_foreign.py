@@ -285,7 +285,9 @@ def failures(rows):
             bad.append(f"{r['key']}: правка задела чужое ({r.get('save_edit')})")
         if r.get('visgroups') and r.get('vg_editor') != r.get('visgroups'):
             bad.append(f"{r['key']}: visgroups {r.get('visgroups')} в файле, {r.get('vg_editor')} в «Слоях»")
-        unknown = (r.get('instances') or 0) + (r.get('overlays') or 0) + (r.get('decals') or 0) + (r.get('cordons') or 0) + (r.get('hidden') or 0) + (r.get('groups') or 0)
+        unknown = sum(r.get(k) or 0 for k in ('instances', 'hidden', 'groups'))
+        if set(r.get('note') or {}) & {'overlay', 'decal'}:
+            bad.append(f"{r['key']}: знакомые редактору наклейки попали в список неизвестного")
         if unknown and not r.get('note'):
             bad.append(f"{r['key']}: есть неизвестное, записки нет")
     return bad

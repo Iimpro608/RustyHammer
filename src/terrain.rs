@@ -36,9 +36,16 @@ pub struct Patch {
     pub tris: Vec<[u32; 3]>,
     pub lo: V3,
     pub hi: V3,
+    /// Paint laid over a side of a block (`wallpaint`): flat, never sculpted, joined only to other such sheets.
+    pub sheet: bool,
 }
 
 impl Patch {
+    /// Ground the height tools work on: facing up and not paint on a block.
+    pub fn floor(&self) -> bool {
+        self.normal[2] >= 0.5 && !self.sheet
+    }
+
     /// Moves vertex `k` to height `z`, straight up or down, and keeps `nrm`/`dist` in step.
     pub fn set_z(&mut self, k: usize, z: f64) {
         let b = self.base[k];
@@ -146,7 +153,7 @@ impl Patch {
         let l = (self.normal[0].powi(2) + self.normal[1].powi(2) + self.normal[2].powi(2)).sqrt().max(1e-12);
         let up = [self.normal[0] / l, self.normal[1] / l, self.normal[2] / l];
         let c = [self.flat[0], self.flat[n - 1], self.flat[n * n - 1], self.flat[(n - 1) * n]];
-        let mut q = Patch { solid: self.solid, side: self.side, power: self.power + 1, n: m, material: self.material.clone(), normal: self.normal, ..Default::default() };
+        let mut q = Patch { solid: self.solid, side: self.side, power: self.power + 1, n: m, material: self.material.clone(), normal: self.normal, sheet: self.sheet, ..Default::default() };
         let last = (m - 1) as f64;
         for rr in 0..m {
             let (left, right) = (lerp(c[0], c[3], rr as f64 / last), lerp(c[1], c[2], rr as f64 / last));
@@ -281,7 +288,9 @@ pub fn patches_of(id: u64, text: &str) -> Vec<Patch> {
             tris: d.tris,
             lo: [0.0; 3],
             hi: [0.0; 3],
+            sheet: false,
         };
+        p.sheet = crate::wallpaint::is_sheet(&solid, f.side_index, &p);
         p.bounds();
         out.push(p);
     }
@@ -362,13 +371,16 @@ impl Links {
                 continue;
             }
             let p = at(verts[i]);
+            let sheet = patches[verts[i].0 as usize].sheet;
             let mut members = vec![i];
             for j in near(p[0], p[1]) {
-                if j == i || group_id[j].is_some() || verts[j].0 == verts[i].0 {
+                if j == i || group_id[j].is_some() || verts[j].0 == verts[i].0 || patches[verts[j].0 as usize].sheet != sheet {
                     continue;
                 }
                 let q = at(verts[j]);
-                if (q[0] - p[0]).abs() <= WELD_XY && (q[1] - p[1]).abs() <= WELD_XY && (q[2] - p[2]).abs() <= WELD_Z {
+                // paint on a wall has its vertices stacked straight up: the same spot there is the same in height too
+                let dz = if sheet { WELD_XY } else { WELD_Z };
+                if (q[0] - p[0]).abs() <= WELD_XY && (q[1] - p[1]).abs() <= WELD_XY && (q[2] - p[2]).abs() <= dz {
                     members.push(j);
                 }
             }
@@ -388,6 +400,10 @@ impl Links {
                     let (a, b) = (p.pos[w[0]], p.pos[w[1]]);
                     let (lx, hx) = (a[0].min(b[0]) - 1.0, a[0].max(b[0]) + 1.0);
                     let (ly, hy) = (a[1].min(b[1]) - 1.0, a[1].max(b[1]) + 1.0);
+                    if p.sheet {
+                        sheet_tjoints(patches, &verts, &grid, pi, w, (lx, hx, ly, hy), &mut tjoints);
+                        continue;
+                    }
                     let len2 = (b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2);
                     if len2 < 1e-6 {
                         continue;
@@ -402,7 +418,7 @@ impl Links {
                     }
                     for j in cand {
                         let r = verts[j];
-                        if r.0 as usize == pi {
+                        if r.0 as usize == pi || patches[r.0 as usize].sheet {
                             continue;
                         }
                         let q = at(r);
@@ -455,12 +471,51 @@ impl Links {
     }
 }
 
+/// T-junctions on the border segment `w` of sheet `pi`: border vertices of other sheets lying on it, measured in
+/// all three axes (a wall's segments may run straight up).
+fn sheet_tjoints(patches: &[Patch], verts: &[VRef], grid: &HashMap<(i64, i64), Vec<usize>>, pi: usize, w: &[usize], (lx, hx, ly, hy): (f64, f64, f64, f64), out: &mut Vec<(VRef, VRef, VRef, f64)>) {
+    let p = &patches[pi];
+    let (a, b) = (p.pos[w[0]], p.pos[w[1]]);
+    let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let len2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+    if len2 < 1e-6 {
+        return;
+    }
+    for gx in lx.floor() as i64..=hx.floor() as i64 {
+        for gy in ly.floor() as i64..=hy.floor() as i64 {
+            for &j in grid.get(&(gx, gy)).into_iter().flatten() {
+                let r = verts[j];
+                if r.0 as usize == pi || !patches[r.0 as usize].sheet {
+                    continue;
+                }
+                let q = patches[r.0 as usize].pos[r.1 as usize];
+                let t = ((q[0] - a[0]) * d[0] + (q[1] - a[1]) * d[1] + (q[2] - a[2]) * d[2]) / len2;
+                if t <= 1e-4 || t >= 1.0 - 1e-4 {
+                    continue;
+                }
+                if (0..3).all(|k| (q[k] - (a[k] + d[k] * t)).abs() <= WELD_XY) {
+                    out.push((r, (pi as u32, w[0] as u32), (pi as u32, w[1] as u32), t));
+                }
+            }
+        }
+    }
+}
+
 impl Terrain {
     pub fn links(&mut self) -> &Links {
         if self.links.is_none() {
             self.links = Some(Links::build(&self.patches));
         }
         self.links.as_ref().unwrap()
+    }
+
+    /// `f` over the patches with the links that join them; the patches may change, their places may not.
+    pub fn with_links<R>(&mut self, f: impl FnOnce(&mut [Patch], &Links) -> R) -> R {
+        self.links();
+        let links = self.links.take().unwrap();
+        let r = f(&mut self.patches, &links);
+        self.links = Some(links);
+        r
     }
 
     /// Puts patch `i` at twice its density; false when it is already at power 4. The links are rebuilt on next use.
@@ -607,7 +662,7 @@ impl Terrain {
             for &n in &links.adj[out[i]] {
                 let n = n as usize;
                 // walls and ceilings carry the brush no further: past them lie caves and other layers
-                if seen.insert(n) && overlaps(&self.patches[n]) && self.patches[n].normal[2] >= 0.5 {
+                if seen.insert(n) && overlaps(&self.patches[n]) && self.patches[n].floor() {
                     out.push(n);
                 }
             }
@@ -616,10 +671,27 @@ impl Terrain {
         out
     }
 
+    /// The sheets of paint on blocks a brush at `c` (radius `r`) on sheet `start` reaches: those within the ball and
+    /// not turned away from the one under the brush, so the far side of a thin wall stays as it is.
+    pub fn sheet_surface(&self, start: usize, c: crate::brush::V3, r: f64) -> Vec<usize> {
+        let n0 = self.patches[start].normal;
+        let mut out = vec![start];
+        for (i, p) in self.patches.iter().enumerate() {
+            if i == start || !p.sheet || p.normal[0] * n0[0] + p.normal[1] * n0[1] + p.normal[2] * n0[2] < -0.01 {
+                continue;
+            }
+            let d2: f64 = (0..3).map(|k| (c[k] - c[k].clamp(p.lo[k], p.hi[k])).powi(2)).sum();
+            if d2 < r * r {
+                out.push(i);
+            }
+        }
+        out
+    }
+
     /// Height of the terrain at (x, y), the surface nearest to `near_z`.
     pub fn height_at(&self, x: f64, y: f64, near_z: f64) -> Option<f64> {
         let mut best: Option<f64> = None;
-        for p in &self.patches {
+        for p in self.patches.iter().filter(|p| !p.sheet) {
             if let Some(h) = p.height_at(x, y, near_z) {
                 if best.is_none_or(|b| (h - near_z).abs() < (b - near_z).abs()) {
                     best = Some(h);
@@ -691,13 +763,18 @@ impl Terrain {
         t
     }
 
-    /// Nearest patch hit by a Bevy-space ray: (patch index, distance).
+    /// Nearest ground patch hit by a Bevy-space ray: (patch index, distance). Paint on blocks is not ground.
     pub fn pick(&self, o: Vec3, d: Vec3) -> Option<(usize, f32)> {
+        self.pick_with(o, d, false)
+    }
+
+    /// [`Self::pick`], the sheets of paint on blocks too when `sheets`.
+    pub fn pick_with(&self, o: Vec3, d: Vec3, sheets: bool) -> Option<(usize, f32)> {
         let os = to_source(o);
         let ds = to_source(d);
         let (os, ds) = ([os[0] as f64, os[1] as f64, os[2] as f64], [ds[0] as f64, ds[1] as f64, ds[2] as f64]);
         let mut best: Option<(usize, f64)> = None;
-        for (i, p) in self.patches.iter().enumerate() {
+        for (i, p) in self.patches.iter().enumerate().filter(|(_, p)| sheets || !p.sheet) {
             if let Some(t) = p.ray(os, ds, best.map_or(1e7, |b| b.1)) {
                 best = Some((i, t));
             }
@@ -886,10 +963,12 @@ fn borders(view: Option<Res<TerrainView>>, t: Option<Res<Terrain>>, cam: Query<&
         }
         let col = patch_color(i);
         let color = Color::srgb(col[0] * 0.5 + 0.5, col[1] * 0.5 + 0.5, col[2] * 0.5 + 0.5);
+        // paint on a wall stands off it along its face, ground straight up
+        let up = if p.sheet { brush::normalize3(p.normal) } else { [0.0, 0.0, 1.0] };
         for e in p.edges() {
             let pts: Vec<Vec3> = e.iter().map(|&k| {
                 let v = p.pos[k];
-                Vec3::from_array(to_bevy([v[0], v[1], v[2] + 2.0]))
+                Vec3::from_array(to_bevy([v[0] + up[0] * 2.0, v[1] + up[1] * 2.0, v[2] + up[2] * 2.0]))
             }).collect();
             g.linestrip(pts, color);
         }

@@ -157,8 +157,9 @@ pub fn draw_markers(
         f if f > 0.0 => f,
         _ => 1.0,
     };
-    // pixels per unit at distance 1
-    let focal = view_rect.height() * 0.5 * fov;
+    // points per unit at distance 1: the projection spans the camera's whole picture (the window), whatever part
+    // of it the 3D view takes
+    let focal = cam.logical_viewport_size().map_or(view_rect.height(), |s| s.y / u.zoom) * 0.5 * fov;
     let range = set.marker_range;
     struct M {
         id: u64,
@@ -173,7 +174,11 @@ pub fn draw_markers(
         let Some(p) = ents.pick.get(id) else { continue };
         // a spawn's box stands on its origin: its icon goes in the middle of the box, not at the feet
         let o = p.world_from_local.transform_point3((p.local_min + p.local_max) * 0.5);
-        let dist = o.distance(eye);
+        let dist2 = o.distance_squared(eye);
+        if dist2 > 9.0 * range * range {
+            continue;
+        }
+        let dist = dist2.sqrt();
         let Ok(sp) = cam.world_to_viewport(gt, o) else { continue };
         let pos = egui::pos2(sp.x / u.zoom, sp.y / u.zoom);
         if !view_rect.expand(40.0).contains(pos) {
@@ -181,8 +186,8 @@ pub fn draw_markers(
         }
         // sprites show at their own size whatever the marker range
         if let Some(e) = ed.doc.get(*id) {
-            let c = e.class().to_ascii_lowercase();
-            if (c == "env_sprite" || c == "env_glow") && dist < range * 3.0 {
+            let c = e.class();
+            if (c.eq_ignore_ascii_case("env_sprite") || c.eq_ignore_ascii_case("env_glow")) && dist < range * 3.0 {
                 if let Some(l) = lib {
                     draw_sprite(&painter, u, l, e, pos, dist, focal);
                 }

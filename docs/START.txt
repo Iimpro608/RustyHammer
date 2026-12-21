@@ -1,0 +1,18 @@
+Rusty Hammer 0.9.2 for Windows x64
+===================================
+
+1. Extract the full ZIP to a folder you can write to.
+2. Launch RustyHammer.exe. Keep current.txt and versions next to it.
+3. To switch languages, use Settings > General > Language
+   (Настройки > Общее > Язык / Language).
+4. Choose New map or Open map. Make a backup of existing VMF files first.
+
+No Rusty Hammer account, activation key or machine registration is required.
+Install Garry's Mod through Steam to use its game content and map compilers.
+Game assets and external tools are not bundled.
+
+For optional local MCP support, see docs/ASSISTANT_MCP.md.
+Third-party notices and font licenses are in the version's assets folder.
+
+Source, documentation and issues
+https://github.com/Iimpro608/RustyHammer

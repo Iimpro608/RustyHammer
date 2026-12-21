@@ -3,6 +3,7 @@
 //! field, so counts stay right; the game lumps and the entity text of such a lump are skipped.
 
 use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 pub const HEADER_LUMPS: usize = 64;
@@ -28,6 +29,8 @@ impl Lump {
 pub struct Bsp {
     pub data: Vec<u8>,
     pub lumps: [Lump; HEADER_LUMPS],
+    // Game sub-lumps use absolute file offsets, even when only selected lumps are in memory.
+    game_offset: usize,
 }
 
 fn i32_at(b: &[u8], o: usize) -> Option<i32> {
@@ -69,6 +72,11 @@ impl Bsp {
     }
 
     pub fn parse(data: Vec<u8>) -> Result<Bsp, String> {
+        let lumps = Self::header(&data, data.len())?;
+        Ok(Bsp { data, game_offset: lumps[35].off, lumps })
+    }
+
+    fn header(data: &[u8], file_len: usize) -> Result<[Lump; HEADER_LUMPS], String> {
         if data.len() < 8 + 16 * HEADER_LUMPS || &data[0..4] != b"VBSP" {
             return Err("не файл BSP".into());
         }
@@ -80,15 +88,45 @@ impl Bsp {
             let ver = i32_at(&data, o + 8).unwrap_or(0);
             let raw = i32_at(&data, o + 12).unwrap_or(0).max(0) as usize;
             // a lump past the end of the file reads as empty
-            let (off, len) = if off.checked_add(len).is_some_and(|e| e <= data.len()) { (off, len) } else { (0, 0) };
+            let (off, len) = if off.checked_add(len).is_some_and(|e| e <= file_len) { (off, len) } else { (0, 0) };
             *l = Lump { off, len, ver, raw_len: raw };
         }
-        Ok(Bsp { data, lumps })
+        Ok(lumps)
+    }
+
+    /// The limits window needs sizes from the header, entities, model bounds and prop counts.
+    /// Packed textures and models alone can be gigabytes.
+    pub fn read_limits(path: &Path, sizes_only: bool) -> Result<Bsp, String> {
+        let err = |e: std::io::Error| format!("{}: {e}", path.display());
+        let mut file = std::fs::File::open(path).map_err(err)?;
+        let len = file.metadata().map_err(err)?.len() as usize;
+        Self::summary(&mut file, len, sizes_only)
+    }
+
+    fn summary(file: &mut (impl Read + Seek), len: usize, sizes_only: bool) -> Result<Bsp, String> {
+        let mut header = [0; 8 + 16 * HEADER_LUMPS];
+        file.read_exact(&mut header).map_err(|_| "не файл BSP")?;
+        let mut lumps = Self::header(&header, len)?;
+        let game_offset = lumps[35].off;
+        let mut data = Vec::new();
+        for (i, lump) in lumps.iter_mut().enumerate() {
+            let off = lump.off;
+            lump.off = usize::MAX;
+            if sizes_only || !matches!(i, 0 | 14 | 35) || !lump.plain() || lump.len == 0 {
+                continue;
+            }
+            file.seek(SeekFrom::Start(off as u64)).map_err(|e| e.to_string())?;
+            lump.off = data.len();
+            data.try_reserve_exact(lump.len).map_err(|e| e.to_string())?;
+            data.resize(lump.off + lump.len, 0);
+            file.read_exact(&mut data[lump.off..]).map_err(|e| e.to_string())?;
+        }
+        Ok(Bsp { data, lumps, game_offset })
     }
 
     pub fn bytes(&self, i: usize) -> &[u8] {
         let l = self.lumps[i];
-        &self.data[l.off..l.off + l.len]
+        self.data.get(l.off..l.off.saturating_add(l.len)).unwrap_or_default()
     }
 
     /// Records in a lump of fixed-size records.
@@ -204,7 +242,8 @@ impl Bsp {
                 if flags & 1 != 0 {
                     return None;
                 }
-                return self.data.get(fo..fo + fl).map(|d| (ver, d));
+                let at = fo.checked_sub(self.game_offset)?;
+                return b.get(at..at.checked_add(fl)?).map(|d| (ver, d));
             }
         }
         None
@@ -341,6 +380,7 @@ mod tests {
             sp.extend_from_slice(&r);
         }
         let mut b = header();
+        set_lump(&mut b, 40, &[0; 8192], 0);
         let dir_at = b.len();
         let mut gl = Vec::new();
         gl.extend_from_slice(&1i32.to_le_bytes());
@@ -354,6 +394,14 @@ mod tests {
         gl.extend_from_slice(&(sp.len() as i32).to_le_bytes());
         gl.extend_from_slice(&sp);
         set_lump(&mut b, 35, &gl, 0);
+        let summary = Bsp::summary(&mut std::io::Cursor::new(&b), b.len(), false).unwrap();
+        assert_eq!(summary.data.len(), gl.len());
+        assert!(summary.bytes(40).is_empty());
+        assert_eq!(summary.lumps[40].size(), 8192);
+        assert_eq!(summary.static_props().unwrap().count, 3);
+        let sizes = Bsp::summary(&mut std::io::Cursor::new(&b), b.len(), true).unwrap();
+        assert!(sizes.data.is_empty());
+        assert_eq!(sizes.lumps[40].size(), 8192);
         let bsp = Bsp::parse(b).unwrap();
         let p = bsp.static_props().unwrap();
         assert_eq!(p.count, 3);

@@ -86,6 +86,15 @@ impl FigUi {
     pub fn busy(&self) -> bool {
         self.drag.is_some()
     }
+
+    /// The face the figure goes on (the one the drag began on, else the one under the pointer; None on the
+    /// ground) and where the drag began.
+    pub fn plane_now(&self) -> (Option<Frame>, Option<V3>) {
+        match &self.drag {
+            Some(d) => (d.plane, Some(d.start)),
+            None => (self.face, None),
+        }
+    }
 }
 
 /// Esc: a height being set by Alt goes back; else the drag is given up. Returns whether Esc was taken.

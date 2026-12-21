@@ -717,8 +717,6 @@ pub struct WorldUi {
     pub zone_kind: Option<String>,
     pub listening: Option<String>,
     pub scape_names: Option<Vec<String>>,
-    /// The open map is not the generator's working copy: its zones come from the game's own soundscapes.
-    pub plain: bool,
     pub luts: Option<Vec<String>>,
     pub skies: Option<Vec<String>>,
     pub thumbs: std::collections::HashMap<String, Option<bevy_egui::egui::TextureHandle>>,
@@ -754,10 +752,6 @@ impl WorldUi {
 
 /// Leaving the «Мир» tab brings the camera and the fog back from «Весь мир».
 fn leave_overview(world: &mut World) {
-    let plain = crate::app::is_plain(world);
-    if world.resource::<WorldUi>().plain != plain {
-        world.resource_mut::<WorldUi>().plain = plain;
-    }
     let w = world.resource::<WorldUi>();
     if !w.open && w.overview.is_some() {
         let _ = overview(world, Some(false));

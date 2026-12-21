@@ -7,7 +7,6 @@
 
 use std::collections::HashMap;
 use std::io::Cursor;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use bevy::audio::{AudioPlayer, AudioSource, PlaybackSettings, Volume};
@@ -39,8 +38,6 @@ pub struct Sounds {
     /// What is playing: the wave path and the entity of the player.
     pub playing: Option<(String, Entity)>,
     pub last_error: Option<String>,
-    /// Folders outside the content roots that hold the map's own scripts (the build output).
-    pub extra_dirs: Vec<PathBuf>,
 }
 
 /// Strips the sound-character prefixes (`*`, `#`, `)`, `^` and the like) and adds `sound/`.
@@ -56,10 +53,6 @@ fn is_file_name(s: &str) -> bool {
 }
 
 impl Sounds {
-    pub fn with_dirs(extra_dirs: Vec<PathBuf>) -> Sounds {
-        Sounds { extra_dirs, ..Default::default() }
-    }
-
     fn index(&mut self, vfs: &Vfs) -> &mut Index {
         if self.index.is_none() {
             let mut idx = Index::default();
@@ -68,17 +61,6 @@ impl Sounds {
                 if f.contains("soundscape") && f.ends_with(".txt") {
                     if let Some(b) = vfs.read(&f) {
                         texts.push((f.clone(), String::from_utf8_lossy(&b).into_owned()));
-                    }
-                }
-            }
-            for d in &self.extra_dirs {
-                let Ok(rd) = std::fs::read_dir(d) else { continue };
-                for e in rd.flatten() {
-                    let name = e.file_name().to_string_lossy().to_ascii_lowercase();
-                    if name.contains("soundscape") && name.ends_with(".txt") {
-                        if let Ok(t) = std::fs::read_to_string(e.path()) {
-                            texts.push((e.path().display().to_string(), t));
-                        }
                     }
                 }
             }

@@ -28,7 +28,7 @@ def entity_lump(bsp):
 
 
 src = Path(sys.argv[1])
-SB = Path(r'C:/rh_sandbox/sbhouse/vbsp')
+SB = Path(r'C:/Users/user/AppData/Local/Temp/tmp/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad/sbhouse/vbsp')
 SB.mkdir(parents=True, exist_ok=True)
 out = SB / src.name
 shutil.copy2(src, out)

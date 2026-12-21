@@ -1,4 +1,4 @@
-//! «Настройки сборки» of a map that is not the working copy: where the game and the compilers are, what content
+//! «Настройки сборки» of the open map: where the game and the compilers are, what content
 //! the build reads, where the result goes. Each line says plainly when something is missing and has «Найти…».
 
 use std::sync::atomic::{AtomicBool, Ordering};

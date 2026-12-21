@@ -514,25 +514,11 @@ enum Ask {
     Bad,
 }
 
-/// Names a spot by the nearest named place («у «Хутор — улица», 40 м»); without places, by its distance
-/// from the camera.
+/// Names a spot by its distance from the camera.
 pub fn spot_names(world: &mut World) -> impl Fn(Vec3) -> String + use<> {
-    let places: Vec<(String, Vec3)> = world
-        .get_resource::<crate::Places>()
-        .map(|p| {
-            p.0.iter()
-                .filter(|(k, _, _)| crate::PLACE_NAMES.iter().any(|(n, _)| n == k))
-                .map(|(k, at, _)| (crate::place_label(k).to_string(), Vec3::from_array(*at)))
-                .collect()
-        })
-        .unwrap_or_default();
     let cam = world.query_filtered::<&GlobalTransform, With<crate::MainCam>>().iter(world).next().map(|t| src(t.translation()));
     move |p: Vec3| {
         let m = |d: f32| (d * 0.01905).round() as i64;
-        let flat = |a: Vec3, b: Vec3| a.truncate().distance(b.truncate());
-        if let Some((n, at)) = places.iter().min_by(|a, b| flat(a.1, p).total_cmp(&flat(b.1, p))) {
-            return format!("у «{n}», {} м", m(flat(*at, p)));
-        }
         match cam {
             Some(c) => format!("{} м от камеры", m(c.distance(p))),
             None => String::new(),

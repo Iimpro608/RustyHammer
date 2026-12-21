@@ -31,7 +31,6 @@ pub enum Act {
     Tool(&'static toolgroups::ToolDef),
     Mode(Mode),
     Online(crate::collab::room::Pick, &'static str),
-    Place(String),
     Bookmark(String),
     Structure(String),
     Model(String),
@@ -58,8 +57,6 @@ pub enum Ui {
     ShareMap,
     BuildSettings,
     Bounds,
-    WorkingCopy,
-    RebuildCopy,
     BuildLog,
     BuildResult,
     BuildError,
@@ -75,6 +72,7 @@ pub enum Ui {
     OnlyMine(bool),
     Simple(bool),
     HintsAgain,
+    ToModel,
     Grid(u8),
     Angle(u8),
 }
@@ -86,13 +84,13 @@ const ANGLES: [f32; 5] = [1.0, 5.0, 15.0, 45.0, 90.0];
 #[derive(Clone, Copy, PartialEq)]
 enum When {
     Always,
-    /// Only on the user's own map, not on the working copy.
-    Plain,
-    WorkingCopy,
+    /// With a map open.
+    Map,
     NoDialog,
     BuildLog,
     BuildJob,
     BuildError,
+    Blocks,
 }
 
 struct Extra {
@@ -112,13 +110,11 @@ const fn x(id: &'static str, label: &'static str, place: &'static str, words: &'
 const EXTRA: &[Extra] = &[
     x("new_map", "Новая карта…", "Файл", "создать пустая чистая с нуля", Ui::NewMap, When::NoDialog),
     x("clear_recent", "Очистить список недавних карт", "Файл → Недавние", "забыть убрать", Ui::ClearRecent, When::Always),
-    x("check_map", "Проверить карту…", "Файл", "проверка ошибки что помешает собрать утечка", Ui::CheckMap, When::Plain),
-    x("send_pack", "Упаковать карту для отправки…", "Файл", "упаковать модели материалы звуки шахматка игроки bsp", Ui::SendPack, When::Plain),
-    x("share_map", "Отдать карту товарищу…", "Файл", "поделиться друг один файл наборы", Ui::ShareMap, When::Plain),
-    x("build_settings", "Настройки сборки…", "Файл", "сборка компиляция vbsp vvis vrad параметры", Ui::BuildSettings, When::Plain),
+    x("check_map", "Проверить карту…", "Файл", "проверка ошибки что помешает собрать утечка", Ui::CheckMap, When::Map),
+    x("send_pack", "Упаковать карту для отправки…", "Файл", "упаковать модели материалы звуки шахматка игроки bsp", Ui::SendPack, When::Map),
+    x("share_map", "Отдать карту товарищу…", "Файл", "поделиться друг один файл наборы", Ui::ShareMap, When::Map),
+    x("build_settings", "Настройки сборки…", "Файл", "сборка компиляция vbsp vvis vrad параметры", Ui::BuildSettings, When::Map),
     x("bounds", "Границы мира…", "Файл", "границы край карты размер мира стены неба", Ui::Bounds, When::Always),
-    x("working_copy", "Рабочая копия Вдовьего поля", "Файл", "вдовье поле рабочая копия открыть", Ui::WorkingCopy, When::WorkingCopy),
-    x("rebuild_copy", "Пересобрать рабочую копию", "Файл", "вдовье поле рабочая копия испорчена заново генератор", Ui::RebuildCopy, When::WorkingCopy),
     x("build_log", "Открыть журнал последней сборки", "Сборка", "журнал лог ошибка сборки блокнот vbsp vvis vrad", Ui::BuildLog, When::BuildLog),
     x("build_result", "Окно сборки: чем кончилась последняя", "Сборка", "результат сборки ошибка готово", Ui::BuildResult, When::BuildJob),
     x("build_error", "Скопировать ошибку сборки", "Сборка", "ошибка журнал буфер сообщение", Ui::BuildError, When::BuildError),
@@ -135,6 +131,7 @@ const EXTRA: &[Extra] = &[
     x("only_mine_off", "Показать не только мои правки", "Слои", "мои правки все вещи вернуть", Ui::OnlyMine(false), When::Always),
     x("simple_on", "Простой набор инструментов", "Верхняя панель", "простой самое нужное мало кнопок новичок", Ui::Simple(true), When::Always),
     x("simple_off", "Полный набор инструментов", "Верхняя панель", "полный все инструменты панели", Ui::Simple(false), When::Always),
+    x("to_model", "Превратить блоки в модель…", "Свойства блоков", "модель из блоков проп prop static превратить одна готовая", Ui::ToModel, When::Blocks),
     x("hints_again", "Показать все подсказки снова", "Настройки → Подсказки и обучение", "подсказки уроки предложения снова сбросить", Ui::HintsAgain, When::Always),
 ];
 
@@ -179,9 +176,6 @@ pub struct Facts<'a> {
     pub sel: usize,
     pub brushes: usize,
     pub props: usize,
-    /// The open map is the user's own, not the working copy.
-    pub plain: bool,
-    pub wf: bool,
     pub dialog: bool,
     /// Path, name, whether the file is still there.
     pub recent: Vec<(PathBuf, String, bool)>,
@@ -204,8 +198,6 @@ impl<'a> Facts<'a> {
             sel: 0,
             brushes: 0,
             props: 0,
-            plain: true,
-            wf: false,
             dialog: false,
             recent: Vec::new(),
             lessons: Vec::new(),
@@ -247,7 +239,7 @@ fn cmd_place(c: Cmd) -> String {
     if VIEW_CMDS.contains(&c) {
         return "Вид".into();
     }
-    if matches!(c, Cmd::ViewTop | Cmd::ViewFront | Cmd::ViewSide) {
+    if matches!(c, Cmd::ViewTop | Cmd::ViewFront | Cmd::ViewSide | Cmd::ViewLayout) {
         return "2D".into();
     }
     if c == Cmd::Bookmark {
@@ -296,17 +288,12 @@ pub fn collect(f: &Facts) -> Vec<Entry> {
     for x in EXTRA {
         let why = match x.when {
             When::Always => None,
-            When::Plain => (!f.plain).then_some("есть только у своей карты, не у рабочей копии"),
-            When::WorkingCopy => {
-                if !f.wf {
-                    continue;
-                }
-                None
-            }
+            When::Map => (!f.ready).then_some(NEED_MAP),
             When::NoDialog => f.dialog.then_some("сначала закройте открытое окно выбора файла"),
             When::BuildLog => (!f.build.log).then_some("карта ещё не собиралась"),
             When::BuildJob => (!f.build.job).then_some("последней сборки нет: соберите карту"),
             When::BuildError => (!f.build.error).then_some("последняя сборка прошла без ошибки"),
+            When::Blocks => (f.brushes == 0).then_some("сначала выберите блоки"),
         };
         let why = why.or(match x.ui {
             Ui::Simple(on) if on == f.settings.simple => Some("уже включён"),
@@ -553,7 +540,6 @@ pub fn find(entries: &[Entry], q: &Query, docs: &mut HashMap<String, Doc>, recen
 /// The editor's state the palette reads besides [`Cx`].
 pub struct More<'a> {
     pub session: &'a mut crate::app::Session,
-    pub wf: bool,
 }
 
 const ROW_H: f32 = 36.0;
@@ -571,8 +557,6 @@ fn facts<'a>(ctx: &egui::Context, cx: &'a Cx, ready: bool, more: &More) -> Facts
         sel,
         brushes: cx.brush.map_or(0, |b| b.count),
         props,
-        plain: more.session.mode == Some(crate::app::MapMode::Plain),
-        wf: more.wf,
         dialog: more.session.dialog_open(),
         recent: more.session.recent.iter().take(12).map(|e| (e.path.clone(), e.name(), e.path.exists())).collect(),
         lessons,
@@ -595,10 +579,6 @@ pub fn palette(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, ready: bool, m
             e.why = (!enabled).then_some("сейчас недоступно");
             entries.push(e);
         });
-    }
-    for (key, _, _) in &cx.places.0 {
-        let l = crate::place_label(key);
-        entries.push(Entry::new(format!("place.{key}"), Act::Place(key.clone()), l, "Места", "место перелететь телепорт"));
     }
     for b in &u.extra.bookmarks {
         crate::lang::keep(&b.name);
@@ -758,7 +738,6 @@ fn run(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, more: &mut More, act: 
         }
         Act::Online(pick, _) => crate::collab::room::choose(ctx, pick),
         Act::Mode(m) => u.mode_req = Some(m),
-        Act::Place(key) => cx.actions.push(Action::Teleport { name: Some(key) }),
         Act::Bookmark(n) => cx.actions.push(Action::Bookmark { save: None, go: Some(n), delete: None }),
         Act::Structure(n) => cx.actions.push(Action::Brush(crate::brushes::BrushReq { op: "select_named".into(), name: Some(n), ..Default::default() })),
         Act::Model(m) => {
@@ -793,7 +772,6 @@ fn run(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, more: &mut More, act: 
 }
 
 fn run_ui(u: &mut UiState, cx: &mut Cx, more: &mut More, x: Ui) {
-    use crate::app::AppReq;
     match x {
         Ui::NewMap => {
             more.session.new_map = true;
@@ -804,9 +782,8 @@ fn run_ui(u: &mut UiState, cx: &mut Cx, more: &mut More, x: Ui) {
         Ui::SendPack => cx.actions.push(Action::SendPack(crate::content::sendpack::SendReq { op: Some("open".into()) })),
         Ui::ShareMap => cx.actions.push(Action::Assets(crate::content::AssetsReq::ShareMap { path: None, whole_mine: false })),
         Ui::BuildSettings => super::buildset::open(),
+        Ui::ToModel => crate::tomodel::ask(),
         Ui::Bounds => crate::bounds::set_open(true),
-        Ui::WorkingCopy => cx.actions.push(Action::App(AppReq::WorkingCopy { force: false, rebuild: false })),
-        Ui::RebuildCopy => cx.actions.push(Action::App(AppReq::WorkingCopy { force: false, rebuild: true })),
         Ui::BuildLog => crate::buildjob::ask(crate::buildjob::Ask::Log),
         Ui::BuildResult => crate::buildjob::ask(crate::buildjob::Ask::Result),
         Ui::BuildError => crate::buildjob::ask(crate::buildjob::Ask::CopyError),

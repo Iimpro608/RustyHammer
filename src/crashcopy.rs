@@ -97,8 +97,13 @@ fn session() -> &'static str {
     })
 }
 
+/// Where the copies go unless [`init`] was given another folder.
+pub fn default_dir() -> PathBuf {
+    std::env::var_os("WF_AUTOSAVE_DIR").map(PathBuf::from).unwrap_or_else(|| crate::catalog::cache_dir().join("autosave"))
+}
+
 fn dir() -> PathBuf {
-    DIR.get().cloned().unwrap_or_else(|| crate::catalog::cache_dir().join("autosave"))
+    DIR.get().cloned().unwrap_or_else(default_dir)
 }
 
 fn alive_file(session: &str) -> PathBuf {
@@ -458,19 +463,26 @@ fn publish(snap: &Snapshot, epoch: u64, text: &str, who: &str, full: bool) -> Re
 }
 
 /// The editor is going down (panic, lost graphics device): write what the last snapshot holds, now.
-pub fn write_now(why: &str) {
+/// True when the copy on disk holds the work as it is now.
+pub fn write_now(why: &str) -> bool {
     let (snap, epoch, written) = {
         let st = state();
         (st.snap.clone(), st.epoch, st.written)
     };
-    let Some(snap) = snap else { return };
+    let Some(snap) = snap else { return false };
     if snap.seq <= written {
         wlog!("{why}: несохранённая работа уже в копии {}", snap.file.display());
-        return;
+        return true;
     }
     match delta_text(&snap).and_then(|t| publish(&snap, epoch, &t, "c", false)) {
-        Ok(_) => wlog!("{why}: несохранённая работа записана в копию {} ({} изменений)", snap.file.display(), snap.count()),
-        Err(e) => wlog!("{why}: копия несохранённой работы НЕ записана: {e}"),
+        Ok(_) => {
+            wlog!("{why}: несохранённая работа записана в копию {} ({} изменений)", snap.file.display(), snap.count());
+            true
+        }
+        Err(e) => {
+            wlog!("{why}: копия несохранённой работы НЕ записана: {e}");
+            false
+        }
     }
 }
 

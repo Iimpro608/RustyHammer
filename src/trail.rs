@@ -158,7 +158,7 @@ fn requests(world: &mut World) {
 pub(crate) fn patch_at(t: &Terrain, x: f64, y: f64, z: f64) -> Option<usize> {
     let mut best: Option<(f64, usize)> = None;
     for (i, p) in t.patches.iter().enumerate() {
-        if p.normal[2] < 0.5 {
+        if !p.floor() {
             continue;
         }
         if let Some(h) = p.height_at(x, y, z) {
@@ -223,7 +223,7 @@ fn refine_under(world: &mut World, surf: &BTreeSet<usize>, samples: &[V3], width
         .copied()
         .filter(|&pi| {
             let p = &t.patches[pi];
-            p.power == 3 && p.normal[2] >= 0.5 && p.pos.iter().any(|v| nearest(samples, v[0], v[1]).0 < width / 2.0 + spacing(p))
+            p.power == 3 && p.floor() && p.pos.iter().any(|v| nearest(samples, v[0], v[1]).0 < width / 2.0 + spacing(p))
         })
         .collect();
     let have: usize = t.patches.iter().map(|p| p.n * p.n).sum();

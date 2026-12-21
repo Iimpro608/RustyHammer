@@ -395,7 +395,7 @@ pub fn section(text: &str, f: &Frame) -> Vec<V2> {
 }
 
 /// Counter-clockwise convex hull, corners snapped to whole units when they are within a thousandth.
-fn hull2(mut pts: Vec<V2>) -> Vec<V2> {
+pub(crate) fn hull2(mut pts: Vec<V2>) -> Vec<V2> {
     // the same corner reached from different faces differs in the last digits; left so, a straight edge of
     // the outline can come out with a dent of a trillionth that drops one of its corners
     let snap = |x: f64| if (x - x.round()).abs() < 1e-3 { x.round() } else { (x * 1e6).round() / 1e6 };
@@ -747,7 +747,7 @@ pub struct Edge {
 }
 
 impl Edge {
-    fn of(texts: &[String], f: &Frame, outline: &[V2]) -> Edge {
+    pub(crate) fn of(texts: &[String], f: &Frame, outline: &[V2]) -> Edge {
         let mut best: Option<(u8, Kv)> = None;
         let (olo, ohi) = bbox2(outline);
         for t in texts {
@@ -937,7 +937,7 @@ fn exit(sec: &[V2], c: V2, dir: V2) -> Option<V2> {
 /// between the joints from its two corners. Every joint runs from a corner of the hole to the wall's edge,
 /// so each corner of a piece is a corner of the pieces beside it too (no t-junction for vbsp to patch).
 /// Falls back to `columns` when the joints cannot be laid. Ok(None) when the brush misses the hole.
-fn cut_piece(text: &str, f: &Frame, hole: &[V2], edge: &Edge, fresh: &mut dyn FnMut() -> u64) -> Result<Option<Vec<String>>, String> {
+pub(crate) fn cut_piece(text: &str, f: &Frame, hole: &[V2], edge: &Edge, fresh: &mut dyn FnMut() -> u64) -> Result<Option<Vec<String>>, String> {
     cut_fenced(text, f, hole, edge, &[], fresh)
 }
 
@@ -1345,7 +1345,7 @@ pub(crate) fn stagger(texts: &mut [String]) {
 }
 
 /// The hole stays inside the wall with `MARGIN` of wall round it, or reaches right down to its bottom.
-fn fits(outline: &[V2], bottom: f64, h: &[V2]) -> Result<(), String> {
+pub(crate) fn fits(outline: &[V2], bottom: f64, h: &[V2]) -> Result<(), String> {
     let (lo, hi) = bbox2(h);
     let (_, ohi) = bbox2(outline);
     let low = lo[1] - bottom;

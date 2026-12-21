@@ -58,8 +58,7 @@ fn controls(heads: &[(u64, Head)], name: &str) -> Vec<(u64, String)> {
 /// The repair relay of a breakable, when it comes back.
 pub fn fix_relay(doc: &crate::doc::Doc, h: &Head) -> Option<u64> {
     let name = h.get("targetname").filter(|n| !n.is_empty())?;
-    let heads = doc.heads();
-    controls(&heads, name).into_iter().find(|c| c.1 == "fix").map(|c| c.0)
+    doc.links().repairs.get(&name.trim().to_ascii_lowercase()).copied()
 }
 
 fn to_ent(doc: &crate::doc::Doc, id: u64, h: Head) -> Result<Ent, String> {

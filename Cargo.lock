@@ -5662,6 +5662,7 @@ dependencies = [
  "source-vtf",
  "texture2ddecoder",
  "ttf-parser",
+ "windows-sys 0.61.2",
  "winit",
 ]
 

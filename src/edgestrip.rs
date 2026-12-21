@@ -204,7 +204,7 @@ pub fn pieces(e: &Edge, width: f64, height: f64, shift: f64, mat: &'static str) 
             }
             let low = poly.iter().map(|v| v[2]).fold(f64::MAX, f64::min);
             let k = poly.len();
-            out.push(Piece { uv: poly.iter().map(|v| uv(*v)).collect(), shows: vec![true; k], mat, bottom: low - height, lift: 0.0, p: poly });
+            out.push(Piece { uv: poly.iter().map(|v| uv(*v)).collect(), shows: vec![true; k], mat, bottom: low - height, lift: 0.0, p: poly, part: crate::road::Part::Road });
         }
     }
     out

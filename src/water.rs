@@ -724,6 +724,38 @@ pub fn op(world: &mut World, r: WaterReq) -> ActionResult {
     }
 }
 
+/// The step «create» puts the rectangle's corners on.
+fn rect_step(v: &ViewState) -> f64 {
+    if v.snap { v.block_grid() as f64 } else { 1.0 }
+}
+
+/// The rectangle from `s` to `c` as «create» makes it: x0, y0, x1, y1 on the grid of `st`.
+pub(crate) fn rect_on(s: [f64; 3], c: [f64; 3], st: f64) -> [f64; 4] {
+    let q = |v: f64| (v / st).round() * st;
+    [q(s[0].min(c[0])), q(s[1].min(c[1])), q(s[0].max(c[0])), q(s[1].max(c[1]))]
+}
+
+/// The grid round new water: on the ground under the pointer before the press, on the surface while the
+/// rectangle is pulled, which is measured along its sides as it will be made.
+pub(crate) fn guide(world: &World, _: &crate::ui::workgrid::Look) -> Option<crate::ui::workgrid::Guide> {
+    use crate::ui::workgrid::{Guide, Sizes};
+    let d = world.get_resource::<WaterDraw>()?;
+    if !d.armed {
+        return None;
+    }
+    let c = d.cur?;
+    let st = rect_step(world.resource::<ViewState>());
+    let q = |v: f64| (v / st).round() * st;
+    let Some(s) = d.start else {
+        return Some(Guide::level_at([q(c[0]), q(c[1]), c[2]], [0.0; 3], st, st <= 1.0));
+    };
+    let z = d.level.or(d.rim).unwrap_or(s[2]);
+    let r = rect_on(s, c, st);
+    let mut g = Guide::level_at([q(c[0]), q(c[1]), z], [0.0; 3], st, st <= 1.0);
+    g.sizes = (r[2] - r[0] >= 1.0 && r[3] - r[1] >= 1.0).then(|| Sizes::of_box([r[0], r[1], z], [r[2], r[3], z], false));
+    Some(g)
+}
+
 /// Input while «Создать воду» is armed; true when it took the input from the active tool.
 pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: bool, just_pressed: bool) -> bool {
     if !world.resource::<WaterDraw>().armed {
@@ -762,12 +794,7 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
     };
     if let (Some(s), Some(c), Some(mut level)) = (start, cur, level) {
         // the rectangle as «create» snaps it, so the dug bank lies under the water's edge
-        let st = {
-            let v = world.resource::<ViewState>();
-            if v.snap { v.block_grid() as f64 } else { 1.0 }
-        };
-        let q = |v: f64| (v / st).round() * st;
-        let rect = [q(s[0].min(c[0])), q(s[1].min(c[1])), q(s[0].max(c[0])), q(s[1].max(c[1]))];
+        let rect = rect_on(s, c, rect_step(world.resource::<ViewState>()));
         let mut stroke = None;
         if auto {
             // a surface exactly at the rim lies on the ground around the dip and flickers with it
@@ -833,7 +860,7 @@ fn dig(world: &mut World, r: [f64; 4], rim: f64, id: u64) -> usize {
     })
 }
 
-fn preview(d: Res<WaterDraw>, mut g: Gizmos<WaterGizmo>) {
+fn preview(d: Res<WaterDraw>, view: Res<ViewState>, mut g: Gizmos<WaterGizmo>) {
     if !d.armed {
         return;
     }
@@ -845,8 +872,8 @@ fn preview(d: Res<WaterDraw>, mut g: Gizmos<WaterGizmo>) {
         return;
     };
     let z = d.level.or(d.rim).unwrap_or(s[2]);
-    let (x0, x1) = (s[0].min(c[0]), s[0].max(c[0]));
-    let (y0, y1) = (s[1].min(c[1]), s[1].max(c[1]));
+    // drawn where «create» will put it
+    let [x0, y0, x1, y1] = rect_on(s, c, rect_step(&view));
     let p = |x: f64, y: f64, z: f64| Vec3::from_array(to_bevy32([x as f32, y as f32, z as f32]));
     let bottom = z - d.depth;
     for zz in [z, bottom] {

@@ -14,7 +14,7 @@ import argparse, json, os, shutil, socket, statistics, subprocess, sys, time
 import ownport
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SB0 = 'C:/rh_sandbox'
+SB0 = 'C:/Users/user/AppData/Local/Temp/tmp/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad'
 CPU_FREE = 'C:/Users/user/Desktop/RustyHammer/qa_cmp/tools/cpu_free.ps1'
 
 ap = argparse.ArgumentParser()

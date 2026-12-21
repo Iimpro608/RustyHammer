@@ -205,7 +205,8 @@ fn lock_at(lock: &Path) -> Option<std::fs::File> {
 /// a bench, headless) never does.
 pub fn claim(window: bool) {
     let _ = std::fs::create_dir_all(dir());
-    let got = if window { lock_at(&lock_file()) } else { None };
+    let early = LOCK.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let got = if window { early.or_else(|| lock_at(&lock_file())) } else { None };
     let mine = got.is_some();
     if mine {
         wlog!("вкладки: это окно ведёт список ({})", lock_file().display());
@@ -219,6 +220,41 @@ pub fn claim(window: bool) {
     st.owner = Some(mine);
     st.seen = None;
 }
+/// Takes the list in `dir` ahead of [`claim`], before the data folder is set up; false when another
+/// window has it.
+pub fn claim_early(dir: &Path) -> bool {
+    let _ = std::fs::create_dir_all(dir);
+    let got = lock_at(&dir.join("tabs.lock"));
+    let mine = got.is_some();
+    *LOCK.lock().unwrap_or_else(|e| e.into_inner()) = got;
+    mine
+}
+
+pub fn folder() -> PathBuf {
+    dir()
+}
+
+/// Another window still keeps the list. Looked at once a second: the keeper's handle lets nobody else
+/// open the lock file for writing.
+pub fn other_keeper_alive() -> bool {
+    static SEEN: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((t, alive)) = *g {
+        if t.elapsed().as_secs_f32() < 1.0 {
+            return alive;
+        }
+    }
+    #[cfg(windows)]
+    let alive = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).write(true).share_mode(0x7).open(lock_file()).is_err() && lock_file().exists()
+    };
+    #[cfg(not(windows))]
+    let alive = true;
+    *g = Some((Instant::now(), alive));
+    alive
+}
+
 /// This window keeps the tab list. One that does not works with its single map, as before tabs, and never
 /// touches the list or the parked copies.
 pub fn keeper() -> bool {
@@ -249,17 +285,19 @@ pub fn parked_file(path: &Path) -> PathBuf {
     dir().join(format!("{}.parked.vmf", crashcopy::key_of(&norm(path))))
 }
 
-fn store(st: &mut State) {
+fn store(st: &mut State) -> bool {
     if st.owner != Some(true) {
-        return;
+        return false;
     }
     let _ = std::fs::create_dir_all(dir());
     let tmp = list_file().with_extension("tmp");
     let text = serde_json::to_string_pretty(&st.saved).unwrap_or_default();
     if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, list_file()).is_ok() {
         st.seen = modified(&list_file());
+        true
     } else {
         wlog!("вкладки: список не записан в {}", list_file().display());
+        false
     }
 }
 
@@ -479,7 +517,8 @@ pub fn leaving(world: &mut World, next: &Path) -> Result<(), String> {
         });
         return Ok(());
     }
-    let park = wanted;
+    // an old copy opened for a look keeps nothing: it comes back as the copy was
+    let park = wanted && !crate::app::history::is_view_copy(&path);
     let dirty = world.resource::<Editor>().doc.is_dirty();
     let file = parked_file(&path);
     let t = Instant::now();
@@ -495,9 +534,20 @@ pub fn leaving(world: &mut World, next: &Path) -> Result<(), String> {
                 failed = true;
                 // the crash copy is brought up to this moment instead: it is offered when the map is next opened
                 crashcopy::snapshot(&world.resource::<Editor>().doc);
-                crashcopy::write_now("вкладка не отложена");
-                wlog!("вкладка {}: несохранённое не отложено: {e}", path.display());
                 let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                if !crashcopy::write_now("вкладка не отложена") {
+                    // written nowhere: the map stays on screen with its work
+                    let msg = format!("Не удалось отложить несохранённые правки карты «{name}»: {e}. Копию на случай сбоя записать тоже не удалось.");
+                    wlog!("вкладка {}: {msg}", path.display());
+                    world.resource_mut::<Actions>().report = Some(Report {
+                        title: "Вкладка не переключена".into(),
+                        lines: vec![msg.clone(), "Карта осталась открытой вместе с правками. Сохраните её или освободите место на диске и попробуйте снова.".into()],
+                        warnings: vec![],
+                        error: true,
+                    });
+                    return Err(msg);
+                }
+                wlog!("вкладка {}: несохранённое не отложено: {e}", path.display());
                 world.resource_mut::<Actions>().report = Some(Report {
                     title: "Правки не отложены".into(),
                     lines: vec![format!("Не удалось отложить несохранённые правки карты «{name}»: {e}"), "Они записаны в копию на случай сбоя: редактор предложит их, когда эта карта откроется после перезапуска.".into()],
@@ -511,13 +561,14 @@ pub fn leaving(world: &mut World, next: &Path) -> Result<(), String> {
     if !parked && !failed {
         let _ = std::fs::remove_file(&file);
     }
+    let parked_now = parked;
     let parked = parked || (failed && file.exists());
     let kept = (park && !failed).then(|| {
         let history = std::mem::take(&mut *world.resource_mut::<History>());
         let mut ed = world.resource_mut::<Editor>();
         Kept { stamp: ed.doc.disk, base_hash: ed.doc.base_hash(), dirty, history, touched: std::mem::take(&mut ed.touched), found: std::mem::take(&mut ed.found) }
     });
-    with(|st| {
+    let listed = with(|st| {
         let lesson = find(st, &path).is_some_and(|i| st.saved.tabs[i].lesson);
         let (label, shared_map) = find(st, &path).map(|i| (st.saved.tabs[i].label.clone(), st.saved.tabs[i].shared_map.clone())).unwrap_or_default();
         let tab = Tab { path: norm(&path), parked, cam, points, solids, seed, reach, lesson, label, shared_map };
@@ -529,10 +580,11 @@ pub fn leaving(world: &mut World, next: &Path) -> Result<(), String> {
         if let Some(k) = kept {
             st.kept.insert(norm(&path), k);
         }
-        store(st);
+        store(st)
     });
-    // only once the list names the parked copy: the crash copy would offer the same work twice
-    if parked {
+    // only once the work is in a parked copy the list names: the crash copy would offer the same work twice,
+    // and without the list the parked copy would be found by nothing
+    if parked_now && listed {
         crashcopy::clear(crashcopy::Clear::Saved);
     }
     Ok(())
@@ -907,8 +959,10 @@ fn pick(index: Option<usize>, path: Option<PathBuf>) -> Result<PathBuf, String> 
     }
 }
 
+pub const LESSON_HELD: &str = "Сейчас идёт урок на этой карте. Чтобы перейти на другую вкладку, сначала закончите или закройте урок.";
+
 /// Why leaving the open map is not possible now, in words for the user.
-fn held(world: &World) -> Option<&'static str> {
+pub fn held(world: &World) -> Option<&'static str> {
     if world.get_resource::<crate::collab::room::Room>().is_some_and(|r| r.stopping()) {
         return Some("Подождите, пока комната закончит сохранять карту.");
     }
@@ -916,7 +970,7 @@ fn held(world: &World) -> Option<&'static str> {
         return Some("Подождите, пока завершится подключение к общей карте.");
     }
     if world.get_resource::<crate::lessons::Lessons>().is_some_and(|l| l.active()) {
-        return Some("Сейчас идёт урок на этой карте. Чтобы перейти на другую вкладку, сначала закончите или закройте урок.");
+        return Some(LESSON_HELD);
     }
     if !world.resource::<crate::Loaded>().done {
         return Some("Карта ещё открывается.");
@@ -1077,6 +1131,10 @@ impl TabsTestGuard {
         Self { _lock: lock, dir }
     }
 
+    pub(crate) fn set_keeper(&self, keeps: bool) {
+        with(|st| st.owner = Some(keeps));
+    }
+
     pub(crate) fn set_tabs(&self, tabs: Vec<Tab>) {
         with(|st| {
             st.saved.tabs = tabs;
@@ -1095,7 +1153,7 @@ impl Drop for TabsTestGuard {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1178,13 +1236,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn vmf_with_marker(marker: &str) -> String {
+    pub(crate) fn vmf_with_marker(marker: &str) -> String {
         format!(
             "versioninfo\n{{\n}}\nworld\n{{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n}}\nentity\n{{\n\t\"id\" \"2\"\n\t\"classname\" \"info_target\"\n\t\"targetname\" \"{marker}\"\n}}\n"
         )
     }
 
-    fn editor_of(doc: doc::Doc) -> Editor {
+    pub(crate) fn editor_of(doc: doc::Doc) -> Editor {
         let bvh = std::sync::Arc::new(crate::pick::Bvh::new(Vec::new()));
         Editor {
             doc,
@@ -1194,14 +1252,10 @@ mod tests {
             saved_revision: 0,
             touched: Default::default(),
             found: Default::default(),
-            unrecorded: None,
-            forget: Vec::new(),
-            recorded: Default::default(),
-            opened_recorded: None,
         }
     }
 
-    fn test_world(doc: doc::Doc) -> World {
+    pub(crate) fn test_world(doc: doc::Doc) -> World {
         let mut w = World::new();
         w.insert_resource(editor_of(doc));
         w.init_resource::<crate::collab::client::Collab>();
@@ -1216,7 +1270,7 @@ mod tests {
         w
     }
 
-    fn open_doc(path: &Path) -> doc::Doc {
+    pub(crate) fn open_doc(path: &Path) -> doc::Doc {
         let mut d = doc::Doc::from_text(path.to_path_buf(), std::fs::read_to_string(path).unwrap()).unwrap();
         d.disk = doc::stamp(path);
         d

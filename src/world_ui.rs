@@ -326,7 +326,7 @@ fn sounds(ui: &mut egui::Ui, w: &mut WorldUi, cx: &mut SoundCx, reqs: &mut Vec<W
                             }
                         });
                     };
-                    let plain_named = zones::kinds(w.plain);
+                    let plain_named = zones::kinds();
                     let (_, rest): (Vec<&String>, Vec<&String>) = cx.names.iter().partition(|n| plain_named.iter().any(|(k, _)| k.eq_ignore_ascii_case(n)));
                     // in the list's own order: open air first, then indoors and caves
                     for (k, _) in plain_named {
@@ -368,7 +368,7 @@ fn sounds(ui: &mut egui::Ui, w: &mut WorldUi, cx: &mut SoundCx, reqs: &mut Vec<W
             }
         }
         ui.add_space(4.0);
-        let new_kind = w.zone_kind.clone().or_else(|| picked.map(|z| z.name.clone())).unwrap_or_else(|| zones::default_kind(w.plain, &cx.names));
+        let new_kind = w.zone_kind.clone().or_else(|| picked.map(|z| z.name.clone())).unwrap_or_else(|| zones::default_kind(&cx.names));
         let r = ui.add_sized([ui.available_width().min(260.0), 30.0], egui::Button::new(if w.zone_add { "Отменить: не ставить зону" } else { "Добавить зону…" }).selected(w.zone_add));
         theme::mark(ui.ctx(), "world:zone_add", r.rect);
         if r.on_hover_text(crate::cmds::fill("Следующее нажатие {mouse:left} по земле ставит туда новую зону")).clicked() {

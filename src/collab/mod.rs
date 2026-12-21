@@ -4,6 +4,7 @@
 pub mod client;
 pub mod content;
 pub mod headless;
+pub mod heads;
 pub mod history;
 pub mod proto;
 pub mod room;

@@ -17,7 +17,7 @@ from assetslib import box, WALL
 sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 sys.stderr.reconfigure(encoding='utf-8', errors='replace')
 
-SB = os.environ.get('WF_SANDBOX') or 'C:/rh_sandbox'
+SB = os.environ.get('WF_SANDBOX') or 'C:/Users/user/AppData/Local/Temp/tmp/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad'
 W = SB + '/sbcollab'
 BUILT = os.environ.get('WF_COLLAB_EXE') or SB + '/collabtarget/debug/rusty-hammer.exe'
 EXE = W + '/bin/wfcollab.exe'

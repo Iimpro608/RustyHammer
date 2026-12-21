@@ -195,7 +195,6 @@ fn one_step(world: &mut World, from: usize, label: &str) {
     for x in rest {
         g.changes.extend(x.changes);
         g.solids.extend(x.solids);
-        g.forget.extend(x.forget);
         g.world.extend(x.world);
         g.heads.extend(x.heads);
     }

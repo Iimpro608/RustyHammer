@@ -1152,7 +1152,7 @@ fn catalog_grid(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
         u.browser.tag_edit = Some(p);
     }
     if let Some(m) = where_model {
-        actions.push(Action::Where { ids: None, model: Some(m), class: None, step: Some(1), select_all: false, clear: false, exact: false, tag: None, site: None, layer: None, expr: None });
+        actions.push(Action::Where { ids: None, model: Some(m), class: None, step: Some(1), select_all: false, clear: false, exact: false, tag: None, layer: None, expr: None });
     }
     if let Some(m) = kit_new_for {
         u.browser.kit_new.clear();
@@ -1504,7 +1504,7 @@ fn map_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: &mut
         }
     }
     if let Some(ids) = where_ids {
-        actions.push(Action::Where { ids: Some(ids), model: None, class: None, step: Some(1), select_all: false, clear: false, exact: true, tag: None, site: None, layer: None, expr: None });
+        actions.push(Action::Where { ids: Some(ids), model: None, class: None, step: Some(1), select_all: false, clear: false, exact: true, tag: None, layer: None, expr: None });
     }
     if let Some((ids, add)) = select {
         if ids.len() == 1 {

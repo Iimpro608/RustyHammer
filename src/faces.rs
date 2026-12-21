@@ -25,6 +25,8 @@ use crate::vfs::Vfs;
 pub struct FaceSel {
     /// (brush id, side index)
     pub faces: BTreeSet<(u64, usize)>,
+    /// The face picked first of those picked now: «Синхронизировать» lays the rest after it.
+    first: Option<(u64, usize)>,
     pub hover: Option<(u64, usize)>,
     /// The next click takes the look of the clicked face instead of selecting it.
     pub eyedrop: bool,
@@ -37,6 +39,12 @@ pub struct FaceSel {
     strokes: u64,
     /// True while `Tool::Faces` is active so leaving it clears face selection and highlight.
     was_faces: bool,
+    /// «Синхронизировать» is on: every change of the laying on picked faces is run on over the rest of their
+    /// blocks.
+    pub wrap: bool,
+    /// Seams the last laying left, and the editor revision it made: shown until the map changes again.
+    seams: Vec<[V3; 2]>,
+    seams_rev: u64,
 }
 
 /// Texture axes of a side: texel = (p · u) / scale + shift.
@@ -65,6 +73,10 @@ pub struct FaceView {
     pub map_mats: Vec<String>,
     /// «Кисть» and its material.
     pub paint: Option<String>,
+    /// «Синхронизировать» is on.
+    pub wrap: bool,
+    /// Seams the last laying left, to be marked in the view.
+    pub seams: Vec<[Vec3; 2]>,
     /// «Заменить везде»: the material and how many faces of the map have it.
     pub replace: Option<(String, usize)>,
     seen: (u64, u64, Option<(u64, usize)>, usize),
@@ -154,10 +166,10 @@ pub fn mapping(kv: &[(String, String)]) -> Option<Mapping> {
 }
 
 fn axis_text(d: V3, shift: f64, scale: f64) -> String {
-    format!("[{} {} {} {}] {}", fmt(d[0], 6), fmt(d[1], 6), fmt(d[2], 6), fmt(shift, 3), fmt(scale, 4))
+    format!("[{} {} {} {}] {}", fmt(d[0], 6), fmt(d[1], 6), fmt(d[2], 6), fmt(shift, 3), fmt(scale, 6))
 }
 
-fn mapping_kvs(m: &Mapping) -> Vec<(&'static str, String)> {
+pub(crate) fn mapping_kvs(m: &Mapping) -> Vec<(&'static str, String)> {
     vec![
         ("uaxis", axis_text(m.u, m.shift[0], m.scale[0])),
         ("vaxis", axis_text(m.v, m.shift[1], m.scale[1])),
@@ -217,6 +229,9 @@ fn span(poly: &[V3], axis: V3) -> (f64, f64) {
 #[derive(Clone, Debug)]
 enum Edit {
     Material(String),
+    /// The material on a whole block: a side whose axes leave it is laid flat too, or the new picture shows
+    /// stretched there.
+    MaterialFlat(String),
     /// A picture made to cover a face once: the material, stretched to the face.
     MaterialFit(String),
     Set { shift: [Option<f64>; 2], scale: [Option<f64>; 2], rot: Option<f64> },
@@ -246,6 +261,14 @@ fn apply_edit(e: &Edit, m: &Mapping, poly: &[V3], n: V3, size: (u32, u32)) -> Ve
     };
     match e {
         Edit::Material(name) => return vec![("material", name.to_ascii_uppercase())],
+        Edit::MaterialFlat(name) => {
+            let mut kv = vec![("material", name.to_ascii_uppercase())];
+            if crate::texlay::stretched(m.u, m.v, n) {
+                (m.u, m.v) = crate::texlay::into_plane(m.u, m.v, n);
+                kv.extend(mapping_kvs(&m));
+            }
+            return kv;
+        }
         Edit::MaterialFit(name) => {
             let mut kv = apply_edit(&Edit::Fit, &m, poly, n, size);
             kv.insert(0, ("material", name.to_ascii_uppercase()));
@@ -325,10 +348,63 @@ fn apply_edit(e: &Edit, m: &Mapping, poly: &[V3], n: V3, size: (u32, u32)) -> Ve
     mapping_kvs(&m)
 }
 
+/// A face look asked for by a caller that names its faces itself (the assistant's `paint_faces`).
+#[derive(Clone, Debug, Default)]
+pub struct Look {
+    pub material: Option<String>,
+    /// Axes from the world planes (false) or in the face plane (true).
+    pub align: Option<bool>,
+    pub shift: Option<[f64; 2]>,
+    pub scale: Option<[f64; 2]>,
+    pub rotation: Option<f64>,
+    pub fit: bool,
+    /// 'l' / 'c' / 'r' and 't' / 'c' / 'b'.
+    pub justify: Option<(Option<char>, Option<char>)>,
+}
+
+/// Side `side` of a brush text with `look` laid on: material, axes, numbers, fit, justify, in that order. A ground
+/// side takes only the material. None when the side has no face.
+pub(crate) fn restyle(world: &World, text: &str, side: usize, look: &Look) -> Option<String> {
+    restyle_with(text, side, look, |m| brushes::tex_size(world, m))
+}
+
+pub(crate) fn restyle_with(text: &str, side: usize, look: &Look, size_of: impl Fn(&str) -> (u32, u32)) -> Option<String> {
+    let (poly, n) = face_poly(text, side)?;
+    let mut steps: Vec<Edit> = Vec::new();
+    let ground = brushedit::has_disp(text);
+    if let Some(m) = &look.material {
+        steps.push(if ground { Edit::Material(m.clone()) } else { Edit::MaterialFlat(m.clone()) });
+    }
+    if !ground {
+        if let Some(f) = look.align {
+            steps.push(Edit::Align(f));
+        }
+        if look.shift.is_some() || look.scale.is_some() || look.rotation.is_some() {
+            let two = |v: Option<[f64; 2]>| [v.map(|s| s[0]), v.map(|s| s[1])];
+            steps.push(Edit::Set { shift: two(look.shift), scale: two(look.scale), rot: look.rotation });
+        }
+        if look.fit {
+            steps.push(Edit::Fit);
+        }
+        if let Some((h, v)) = look.justify {
+            steps.push(Edit::Justify(h, v));
+        }
+    }
+    let mut t = text.to_string();
+    for e in &steps {
+        let kvs = brushedit::side_kvs(&t);
+        let kv = kvs.get(side)?;
+        let m = mapping(kv)?;
+        let size = size_of(get(kv, "material").unwrap_or(""));
+        t = brushedit::set_side(&t, side, &apply_edit(e, &m, &poly, n, size));
+    }
+    Some(t)
+}
+
 // ------------------------------------------------------------------------------------------ geometry
 
 /// Polygon and outward normal of side `side` of a brush text.
-fn face_poly(text: &str, side: usize) -> Option<(Vec<V3>, V3)> {
+pub(crate) fn face_poly(text: &str, side: usize) -> Option<(Vec<V3>, V3)> {
     let solid = brushedit::parse(text)?;
     let (faces, _) = brush::solid_faces(&solid);
     faces.into_iter().find(|f| f.side_index == side).map(|f| (f.verts, f.normal))
@@ -363,16 +439,180 @@ fn ray_of(v: [f32; 6]) -> (V3, V3) {
 
 // ------------------------------------------------------------------------------------------ edits
 
-/// Rewrites the selected faces (or every side of the selected brushes when `whole`) as one step.
-fn edit(world: &mut World, label: &str, e: &Edit, stroke: Option<u64>, whole: bool) -> ActionResult {
-    let targets: Vec<(u64, usize)> = if whole {
+/// The selected faces, or every side of the selected brushes when `whole`.
+fn targets(world: &World, whole: bool) -> Vec<(u64, usize)> {
+    if whole {
         let ids: Vec<u64> = world.resource::<brushes::BrushSel>().ids.iter().copied().collect();
         let ed = world.resource::<Editor>();
         ids.iter().flat_map(|id| (0..ed.doc.solid(*id).map(|t| brushedit::side_kvs(t).len()).unwrap_or(0)).map(move |s| (*id, s))).collect()
     } else {
         world.resource::<FaceSel>().faces.iter().copied().collect()
-    };
+    }
+}
+
+/// Rewrites the selected faces (or every side of the selected brushes when `whole`) as one step.
+fn edit(world: &mut World, label: &str, e: &Edit, stroke: Option<u64>, whole: bool) -> ActionResult {
+    let targets = targets(world, whole);
     edit_on(world, label, e, stroke, targets)
+}
+
+/// «Синхронизировать»: the faces' texture laid flat in each face and run on across shared edges, corners and
+/// planes, as one step. Of picked faces, the one picked first keeps its look and the rest follow it.
+fn wrap_on(world: &mut World, targets: Vec<(u64, usize)>) -> ActionResult {
+    if targets.is_empty() {
+        return Err("no faces selected".into());
+    }
+    let mut texts: Vec<(u64, String, crate::doc::SolidOwner)> = Vec::new();
+    {
+        let ed = world.resource::<Editor>();
+        let mut ids: Vec<u64> = targets.iter().map(|t| t.0).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        for id in ids {
+            let (Some(text), Some(owner)) = (ed.doc.solid(id), ed.doc.solid_owner(id)) else { continue };
+            texts.push((id, text.to_string(), owner.clone()));
+        }
+    }
+    let size = |m: &str| brushes::tex_size(world, m);
+    let habit = |m: &str| usual_scale(world, m);
+    let ids: Vec<u64> = texts.iter().map(|t| t.0).collect();
+    let cover = around(world, &ids);
+    let sel = world.resource::<FaceSel>();
+    let leads: HashSet<(u64, usize)> = sel.first.filter(|f| sel.faces.contains(f) && targets.contains(f)).into_iter().collect();
+    let (laid, n, seams) = wrapped(&texts.iter().map(|(id, t, _)| (*id, t.as_str())).collect::<Vec<_>>(), &targets, &leads, &size, &habit, &cover);
+    if n == 0 {
+        return Err("no faces selected".into());
+    }
+    let solids: Vec<_> = texts.into_iter().filter_map(|(id, t, o)| laid.get(&id).filter(|x| **x != t).map(|x| (id, Some(x.clone()), o))).collect();
+    if !solids.is_empty() {
+        editor::apply_mixed_stroke(world, "Синхронизировать текстуру", vec![], solids, None)?;
+    }
+    keep_seams(world, &seams);
+    if !seams.is_empty() {
+        crate::ui::modebar::say(
+            world,
+            format!("Осталось швов: {}. Стены замыкаются в кольцо, и рисунок не ложится на него целое число раз, а растянуть незаметно нельзя: шов оставлен там, где его меньше всего видно, и отмечен красным", seams.len()),
+            None,
+        );
+    }
+    let list: Vec<Value> = seams.iter().map(|s| json!({"a": s.a, "b": s.b, "texels": s.texels})).collect();
+    Ok(json!({"faces": n, "seams": seams.len(), "seam_list": list}))
+}
+
+/// Seams of the laying just done, marked in the view until the map changes.
+fn keep_seams(world: &mut World, seams: &[crate::texlay::Seam]) {
+    let rev = world.resource::<Editor>().revision;
+    let mut s = world.resource_mut::<FaceSel>();
+    s.seams = seams.iter().map(|x| [x.a, x.b]).collect();
+    s.seams_rev = rev;
+    s.rev += 1;
+}
+
+/// Blocks of the map standing close to `ids` that are not among them: they hide faces of the laid ones (a
+/// joint against them shows no seam) and stay as they are. Tool blocks, water and ground hide nothing.
+fn around(world: &World, ids: &[u64]) -> Vec<crate::texlay::Solid> {
+    let Some(b) = world.get_resource::<Brushes>() else { return Vec::new() };
+    let mut lo = [f64::MAX; 3];
+    let mut hi = [f64::MIN; 3];
+    for id in ids {
+        if let Some(i) = b.info.get(id) {
+            for k in 0..3 {
+                lo[k] = lo[k].min(i.geo.lo[k]);
+                hi[k] = hi[k].max(i.geo.hi[k]);
+            }
+        }
+    }
+    if lo[0] > hi[0] {
+        return Vec::new();
+    }
+    let picked: HashSet<u64> = ids.iter().copied().collect();
+    let mut keys: Vec<&u64> = b.info.keys().filter(|id| !picked.contains(id)).collect();
+    keys.sort_unstable();
+    keys.into_iter()
+        .filter_map(|id| b.info.get(id))
+        .map(|i| &i.geo)
+        .filter(|g| !(g.disp || g.tools || g.trigger || g.clip || g.water) && (0..3).all(|k| g.lo[k] <= hi[k] + 8.0 && g.hi[k] >= lo[k] - 8.0))
+        .map(|g| crate::texlay::Solid { planes: g.planes.clone(), lo: g.lo, hi: g.hi })
+        .collect()
+}
+
+/// The scale `material` has most often on the map's faces where its picture is neither stretched nor fitted to
+/// the face: the size the mapper chose for it.
+fn usual_scale(world: &World, material: &str) -> Option<f64> {
+    let want = crate::vfs::normalize(material);
+    let tex = brushes::tex_size(world, &want);
+    let ed = world.resource::<Editor>();
+    let b = world.get_resource::<Brushes>()?;
+    let mut count: HashMap<u64, (usize, f64)> = HashMap::new();
+    for id in b.info.keys() {
+        let Some(text) = ed.doc.solid(*id) else { continue };
+        if !text.to_ascii_lowercase().contains(&want) {
+            continue;
+        }
+        let Some(solid) = brushedit::parse(text) else { continue };
+        let (faces, _) = brush::solid_faces(&solid);
+        for (i, kv) in brushedit::side_kvs(text).iter().enumerate() {
+            if crate::vfs::normalize(get(kv, "material").unwrap_or("")) != want {
+                continue;
+            }
+            let Some(m) = mapping(kv) else { continue };
+            if faces.iter().find(|f| f.side_index == i).is_some_and(|f| crate::texlay::fitted_face(&f.verts, &m, tex)) {
+                continue;
+            }
+            // a ring of walls laid in sync may stretch one axis by a few hundredths: the other keeps the size
+            let s = m.scale[1].abs();
+            if (s - m.scale[0].abs()).abs() <= 0.045 * s.max(1e-9) {
+                count.entry((s * 1e4).round() as u64).or_insert((0, s)).0 += 1;
+            }
+        }
+    }
+    count.into_values().max_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1))).map(|(_, s)| s)
+}
+
+/// The brush texts with sides `targets` laid in sync («Синхронизировать»), how many faces took part, and the
+/// seams left. Ground patches are left out. `leads` were just laid by hand and the rest follows them; `habit`
+/// is the scale a material usually has on the map; `cover`, blocks close by that only hide faces.
+fn wrapped(texts: &[(u64, &str)], targets: &[(u64, usize)], leads: &HashSet<(u64, usize)>, size: &dyn Fn(&str) -> (u32, u32), habit: &dyn Fn(&str) -> Option<f64>, cover: &[crate::texlay::Solid]) -> (HashMap<u64, String>, usize, Vec<crate::texlay::Seam>) {
+    let mut keys: Vec<(u64, usize)> = Vec::new();
+    let mut pieces: Vec<crate::texlay::Piece> = Vec::new();
+    let mut solids: Vec<crate::texlay::Solid> = Vec::new();
+    for (id, text) in texts {
+        if brushedit::has_disp(text) {
+            continue;
+        }
+        let Some(solid) = brushedit::parse(text) else { continue };
+        let (faces, planes) = brush::solid_faces(&solid);
+        let block = solids.len();
+        let mut lo = [f64::MAX; 3];
+        let mut hi = [f64::MIN; 3];
+        for p in faces.iter().flat_map(|f| f.verts.iter()) {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        solids.push(crate::texlay::Solid { planes: planes.iter().flatten().map(|p| (p.n, p.d)).collect(), lo, hi });
+        let kvs = brushedit::side_kvs(text);
+        let mut sides: Vec<usize> = targets.iter().filter(|t| t.0 == *id).map(|t| t.1).collect();
+        sides.sort_unstable();
+        sides.dedup();
+        for s in sides {
+            let (Some(kv), Some(f)) = (kvs.get(s), faces.iter().find(|f| f.side_index == s)) else { continue };
+            let Some(m) = mapping(kv) else { continue };
+            let mat = crate::vfs::normalize(get(kv, "material").unwrap_or(""));
+            pieces.push(crate::texlay::Piece { poly: f.verts.clone(), n: f.normal, map: m, tex: size(&mat), group: mat, lead: leads.contains(&(*id, s)), block });
+            keys.push((*id, s));
+        }
+    }
+    solids.extend(cover.iter().cloned());
+    let (laid, seams) = crate::texlay::sync(&pieces, &solids, habit);
+    let mut out: HashMap<u64, String> = HashMap::new();
+    for (((id, s), mut m), p) in keys.iter().zip(laid).zip(&pieces) {
+        m.shift = [wrap(m.shift[0], p.tex.0), wrap(m.shift[1], p.tex.1)];
+        let t = out.entry(*id).or_insert_with(|| texts.iter().find(|x| x.0 == *id).map(|x| x.1.to_string()).unwrap_or_default());
+        *t = brushedit::set_side(t, *s, &mapping_kvs(&m));
+    }
+    (out, keys.len(), seams)
 }
 
 /// Rewrites the given faces as one step; a step with the same `stroke` joins the last one.
@@ -408,11 +648,96 @@ fn edit_on(world: &mut World, label: &str, e: &Edit, stroke: Option<u64>, target
             solids.push((*id, Some(t), owner.clone()));
         }
     }
+    let wrap = world.resource::<FaceSel>().wrap && !solids.is_empty();
+    if wrap {
+        solids = run_on(world, solids, &targets);
+    }
     let n = targets.len();
     editor::apply_mixed_stroke(world, label, vec![], solids, stroke)?;
+    if wrap {
+        let seams = std::mem::take(&mut world.resource_mut::<FaceSel>().seams);
+        let rev = world.resource::<Editor>().revision;
+        let mut s = world.resource_mut::<FaceSel>();
+        (s.seams, s.seams_rev) = (seams, rev);
+    }
     world.resource_mut::<FaceSel>().rev += 1;
     Ok(json!({"faces": n}))
 }
+
+/// With «Синхронизировать» on: the edited brush texts laid on from the faces just changed. Picked faces: only
+/// they are laid again, the other sides of their blocks only hide. Whole blocks picked: every side of them
+/// with a material just changed.
+fn run_on(world: &mut World, mut solids: Vec<(u64, Option<String>, crate::doc::SolidOwner)>, changed: &[(u64, usize)]) -> Vec<(u64, Option<String>, crate::doc::SolidOwner)> {
+    let marked: Vec<(u64, usize)> = world.resource::<FaceSel>().faces.iter().copied().collect();
+    if !marked.is_empty() {
+        let mut t: Vec<(u64, usize)> = marked;
+        t.extend(changed.iter().copied());
+        t.sort_unstable();
+        t.dedup();
+        return lay_on(world, solids, &t, changed);
+    }
+    // a wall of several blocks runs on as one: a face edited on one of them carries the others along
+    let picked: Vec<u64> = world.get_resource::<brushes::BrushSel>().map(|b| b.ids.iter().copied().collect()).unwrap_or_default();
+    if picked.len() <= MAX_RUN_ON {
+        let ed = world.resource::<Editor>();
+        for id in picked {
+            if solids.iter().any(|s| s.0 == id) {
+                continue;
+            }
+            if let (Some(t), Some(o)) = (ed.doc.solid(id), ed.doc.solid_owner(id)) {
+                solids.push((id, Some(t.to_string()), o.clone()));
+            }
+        }
+    }
+    let mats: HashSet<String> = solids
+        .iter()
+        .filter_map(|(id, t, _)| t.as_ref().map(|t| (*id, t)))
+        .flat_map(|(id, t)| {
+            let kvs = brushedit::side_kvs(t);
+            changed.iter().filter(move |c| c.0 == id).filter_map(move |c| kvs.get(c.1).map(|kv| crate::vfs::normalize(get(kv, "material").unwrap_or(""))))
+        })
+        .collect();
+    let all: Vec<(u64, usize)> = solids
+        .iter()
+        .filter_map(|(id, t, _)| t.as_ref().map(|t| (*id, t)))
+        .flat_map(|(id, t)| brushedit::side_kvs(t).into_iter().enumerate().filter(|(_, kv)| mats.contains(&crate::vfs::normalize(get(kv, "material").unwrap_or("")))).map(move |(s, _)| (id, s)).collect::<Vec<_>>())
+        .collect();
+    lay_on(world, solids, &all, changed)
+}
+
+/// The brush texts with sides `targets` laid on from the faces `changed` just now; the texts the laying left
+/// as they were stay out, unless changed by hand.
+fn lay_on(world: &mut World, mut solids: Vec<(u64, Option<String>, crate::doc::SolidOwner)>, targets: &[(u64, usize)], changed: &[(u64, usize)]) -> Vec<(u64, Option<String>, crate::doc::SolidOwner)> {
+    {
+        let ed = world.resource::<Editor>();
+        for (id, _) in targets {
+            if solids.iter().any(|s| s.0 == *id) {
+                continue;
+            }
+            if let (Some(t), Some(o)) = (ed.doc.solid(*id), ed.doc.solid_owner(*id)) {
+                solids.push((*id, Some(t.to_string()), o.clone()));
+            }
+        }
+    }
+    let texts: Vec<(u64, String)> = solids.iter().filter_map(|(id, t, _)| t.clone().map(|t| (*id, t))).collect();
+    let leads: HashSet<(u64, usize)> = changed.iter().copied().collect();
+    let size = |m: &str| brushes::tex_size(world, m);
+    let habit = |m: &str| usual_scale(world, m);
+    let ids: Vec<u64> = texts.iter().map(|t| t.0).collect();
+    let cover = around(world, &ids);
+    let (laid, _, seams) = wrapped(&texts.iter().map(|(id, t)| (*id, t.as_str())).collect::<Vec<_>>(), targets, &leads, &size, &habit, &cover);
+    world.resource_mut::<FaceSel>().seams = seams.iter().map(|x| [x.a, x.b]).collect();
+    let before: HashMap<u64, String> = texts.into_iter().collect();
+    // a selected block the laying did not change stays out of the step
+    solids
+        .into_iter()
+        .map(|(id, t, o)| (id, laid.get(&id).cloned().or(t), o))
+        .filter(|(id, t, _)| changed.iter().any(|c| c.0 == *id) || t.as_ref() != before.get(id))
+        .collect()
+}
+
+/// More selected blocks than this are not re-laid on every hand edit of a face.
+const MAX_RUN_ON: usize = 200;
 
 /// Every side of the selected brushes gets `name`, as one step called `label`.
 pub fn material_whole(world: &mut World, label: &str, name: &str) -> ActionResult {
@@ -420,7 +745,7 @@ pub fn material_whole(world: &mut World, label: &str, name: &str) -> ActionResul
     if !brushes::ensure_material(world, &name) {
         return Err(format!("нет материала {name}"));
     }
-    edit(world, label, &Edit::Material(name), None, true)
+    edit(world, label, &Edit::MaterialFlat(name), None, true)
 }
 
 /// With no face picked, a texture change goes to every side of the selected brushes.
@@ -456,6 +781,10 @@ pub fn op(world: &mut World, r: FaceReq) -> ActionResult {
                 } else {
                     s.faces.insert(f);
                 }
+            }
+            if s.first.is_none_or(|x| !s.faces.contains(&x)) {
+                let first = f.filter(|x| s.faces.contains(x));
+                s.first = first;
             }
             s.rev += 1;
             Ok(json!({"face": f.map(|f| json!([f.0, f.1])), "selected": s.faces.len()}))
@@ -513,7 +842,13 @@ pub fn op(world: &mut World, r: FaceReq) -> ActionResult {
                 return Err(format!("no material {name}"));
             }
             let fit = crate::content::library::note_of(&name).is_some_and(|n| n.fit);
-            let e = if fit { Edit::MaterialFit(name.clone()) } else { Edit::Material(name.clone()) };
+            let e = if fit {
+                Edit::MaterialFit(name.clone())
+            } else if whole {
+                Edit::MaterialFlat(name.clone())
+            } else {
+                Edit::Material(name.clone())
+            };
             let res = edit(world, if fit { "Материал по размеру грани" } else { "Материал" }, &e, None, whole)?;
             world.resource_mut::<FaceUi>().remember(&name);
             Ok(res)
@@ -527,6 +862,22 @@ pub fn op(world: &mut World, r: FaceReq) -> ActionResult {
             whole,
         ),
         "fit" => edit(world, "По размеру грани", &Edit::Fit, None, whole),
+        // on, or again while on: the picked faces or blocks are laid on at once; `on: false` turns it off
+        "wrap" => {
+            let on = r.on != Some(false);
+            {
+                let mut s = world.resource_mut::<FaceSel>();
+                s.wrap = on;
+                s.rev += 1;
+            }
+            let t = targets(world, whole);
+            if !on || t.is_empty() {
+                return Ok(json!({"wrap": on, "faces": 0}));
+            }
+            let mut v = wrap_on(world, t)?;
+            v["wrap"] = json!(on);
+            Ok(v)
+        }
         "align" => {
             let face = match r.mode.as_deref() {
                 Some("face") => true,
@@ -679,6 +1030,8 @@ pub fn info(world: &mut World) -> Value {
         "drawn_polys": v.polys.len(),
         "hover_drawn": v.hover.is_some(),
         "eyedrop": s.eyedrop,
+        "wrap": s.wrap,
+        "seams": v.seams.len(),
         "paint": s.paint,
         "replace": v.replace.as_ref().map(|(m, n)| json!({"material": m, "faces": n})),
     })
@@ -888,7 +1241,13 @@ fn refresh_now(world: &mut World) {
         world.resource::<FaceSel>().faces.iter().copied().filter(|(id, _)| ed.doc.solid(*id).is_some()).collect()
     };
     world.resource_mut::<FaceSel>().faces = alive.clone();
-    let mut v = FaceView { count: alive.len(), brushes, seen: (rev, srev, hover, key), eyedrop: world.resource::<FaceSel>().eyedrop, paint: world.resource::<FaceSel>().paint.clone(), replace, ..default() };
+    let mut v = FaceView { count: alive.len(), brushes, seen: (rev, srev, hover, key), eyedrop: world.resource::<FaceSel>().eyedrop, paint: world.resource::<FaceSel>().paint.clone(), wrap: world.resource::<FaceSel>().wrap, replace, ..default() };
+    {
+        let s = world.resource::<FaceSel>();
+        if s.seams_rev == rev {
+            v.seams = s.seams.iter().map(|x| to_bevy_poly(x)).filter(|p| p.len() == 2).map(|p| [p[0], p[1]]).collect();
+        }
+    }
     v.map_mats = world.resource::<FaceView>().map_mats.clone();
     if v.map_mats.is_empty() {
         if let Some(b) = world.get_resource::<Brushes>() {
@@ -948,6 +1307,19 @@ fn draw(mut g: Gizmos<FaceLines>, v: Res<FaceView>, u: Option<Res<crate::ui::UiS
     let in_faces = u.is_some_and(|u| u.tool == crate::ui::Tool::Faces);
     if !in_faces && v.polys.is_empty() {
         return;
+    }
+    if in_faces {
+        // a seam the laying left: a red line along it, with a bar across each end so a short one still shows
+        let red = Color::srgb(0.95, 0.15, 0.1);
+        for [a, b] in &v.seams {
+            let d = (*b - *a).normalize_or_zero();
+            let side = d.cross(Vec3::Y).normalize_or(d.cross(Vec3::X).normalize_or_zero()) * 4.0;
+            g.line(*a, *b, red);
+            g.line(*a + side * 0.25, *b + side * 0.25, red);
+            for p in [*a, *b] {
+                g.line(p - side, p + side, red);
+            }
+        }
     }
     let sel = Color::srgb(1.0, 0.62, 0.2);
     for p in &v.polys {
@@ -1242,10 +1614,7 @@ impl FaceUi {
         if self.loader.is_none() {
             let vfs = vfs.clone();
             let workers = (crate::bg::workers() / 4).clamp(1, 3);
-            self.loader = Some(crate::thumbq::Loader::new(workers, move |n| {
-                let d = crate::material::resolve(&vfs, n);
-                d.base.as_ref().and_then(|p| vfs.read(p)).and_then(|b| crate::texture::load_small_rgba(&b, 96)).map(|(w, h, px, _)| (w, h, px))
-            }));
+            self.loader = Some(crate::thumbq::Loader::new(workers, move |n| material_thumb(&vfs, n)));
         }
         let pass = ctx.cumulative_pass_nr();
         if pass != self.thumb_pass {
@@ -1312,6 +1681,39 @@ impl FaceUi {
     }
 }
 
+/// The picture a material shows in lists. A see-through one lies over a light checker: its own colour over the
+/// dark panel reads as black. A pane with no picture of its own (`Refract`, a mirror) shows its tint.
+fn material_thumb(vfs: &Vfs, name: &str) -> Option<(u32, u32, Vec<u8>)> {
+    let d = crate::material::resolve(vfs, name);
+    let (w, h, mut px) = match d.base.as_ref() {
+        Some(p) => crate::texture::load_small_rgba(&vfs.read(p)?, 96).map(|(w, h, px, _)| (w, h, px))?,
+        None if d.found && (d.glass || d.shader == "lightmappedreflective") => {
+            let c = d.tint.map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8);
+            (16, 16, [c[0], c[1], c[2], 255].repeat(16 * 16))
+        }
+        None => return None,
+    };
+    if d.translucent && !d.additive {
+        over_checker(&mut px, w, d.alpha, if d.glass { crate::material::GLASS_MIN_ALPHA } else { 0.0 });
+    }
+    Some((w, h, px))
+}
+
+/// Lays RGBA pixels (`w` wide) over a light checker, opacity scaled by `alpha` and kept at least `floor`.
+fn over_checker(px: &mut [u8], w: u32, alpha: f32, floor: f32) {
+    let w = w.max(1);
+    let cell = (w / 6).max(2);
+    for (i, p) in px.chunks_exact_mut(4).enumerate() {
+        let (x, y) = (i as u32 % w, i as u32 / w);
+        let back = if (x / cell + y / cell) % 2 == 0 { 236.0 } else { 196.0 };
+        let a = (f32::from(p[3]) / 255.0 * alpha).max(floor).clamp(0.0, 1.0);
+        for c in &mut p[..3] {
+            *c = (f32::from(*c) * a + back * (1.0 - a)).round() as u8;
+        }
+        p[3] = 255;
+    }
+}
+
 pub(crate) fn swatch(ui: &mut egui::Ui, tex: Option<egui::TextureId>, side: f32) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::click());
     match tex {
@@ -1348,8 +1750,13 @@ fn num(ui: &mut egui::Ui, f: &mut FaceUi, w: f32, prefix: &str, mark: &str, val:
 
 /// Buttons that each do one thing to the faces, laid as an even grid of cells.
 fn deeds(ui: &mut egui::Ui, id: &str, items: Vec<(String, String, &str, FaceReq)>, out: &mut Vec<FaceReq>) {
+    deeds_lit(ui, id, items, &|_| false, out);
+}
+
+/// `deeds` with the cells for which `lit` holds drawn as switched on.
+fn deeds_lit(ui: &mut egui::Ui, id: &str, items: Vec<(String, String, &str, FaceReq)>, lit: &dyn Fn(usize) -> bool, out: &mut Vec<FaceReq>) {
     let cells: Vec<prop::Cell> = items.iter().map(|(t, m, tip, _)| prop::Cell::new(t.clone(), m.clone()).tip(*tip)).collect();
-    if let Some(k) = prop::grid(ui, id, &cells, &|_| false) {
+    if let Some(k) = prop::grid(ui, id, &cells, lit) {
         out.push(items[k].3.clone());
     }
 }
@@ -1477,21 +1884,30 @@ fn card_rows(ui: &mut egui::Ui, set: &IconSet, actions: &mut Actions, v: &FaceVi
         actions.push(Action::Face(FaceReq { op: "replace_from".into(), ..default() }));
     }
     crate::disp_make::card(ui, actions);
+    crate::wallpaint::card(ui, actions);
     if v.map.is_none() && v.brushes == 0 {
         return;
     }
+    crate::ui::tone::section(ui, actions, v, vfs);
     let mut out: Vec<FaceReq> = Vec::new();
     prop::section(ui, "Уложить");
     let s = |t: &str| t.to_string();
-    deeds(
+    deeds_lit(
         ui,
         "face_lay",
         vec![
             (s("По размеру"), s("face:По размеру"), "Текстура ровно один раз на грань", req("fit")),
             (s("По миру"), s("face:По миру"), "Оси текстуры по осям мира, как у соседних стен", FaceReq { mode: Some("world".into()), ..req("align") }),
             (s("По грани"), s("face:По грани"), "Оси в плоскости грани — для скатов и наклонных стен", FaceReq { mode: Some("face".into()), ..req("align") }),
+            (
+                s("Синхронизировать"),
+                s("face:Синхронизировать"),
+                "Рисунок на выбранных блоках ложится как на одном куске: без разрывов на стыках и углах. Пока включено, поворот, сдвиг и масштаб одной грани сразу переходят на все выбранные блоки",
+                FaceReq { on: Some(!v.wrap), ..req("wrap") },
+            ),
             (s("Сброс"), s("face:Сброс"), "По миру, масштаб 0.25, без сдвига и поворота", req("reset")),
         ],
+        &|k| k == 3 && v.wrap,
         &mut out,
     );
     prop::row(ui, "К краю", "Прижать текстуру к краю грани", |ui| {
@@ -1928,6 +2344,7 @@ fn build_browser_list(
         shows(n)
             && vfs.exists(&r)
             && !f.auto_blends.contains(&crate::vfs::normalize(n))
+            && !crate::tone::is_variant(n)
             && (show_archived || !is_archived_mine(vfs, mine, n))
             && (for_model || !n.starts_with("models/"))
             && words.iter().enumerate().all(|(k, w)| {
@@ -2535,6 +2952,19 @@ mod tests {
     const BOX: &str = "\tsolid\n\t{\n\t\t\"id\" \"5\"\n\t\tside\n\t\t{\n\t\t\t\"id\" \"6\"\n\t\t\t\"plane\" \"(0 64 64) (128 64 64) (128 0 64)\"\n\t\t\t\"material\" \"DEV/A\"\n\t\t\t\"uaxis\" \"[1 0 0 0] 0.25\"\n\t\t\t\"vaxis\" \"[0 -1 0 0] 0.25\"\n\t\t}\n\t\tside\n\t\t{\n\t\t\t\"id\" \"7\"\n\t\t\t\"plane\" \"(0 0 0) (128 0 0) (128 64 0)\"\n\t\t\t\"material\" \"DEV/A\"\n\t\t\t\"uaxis\" \"[1 0 0 0] 0.25\"\n\t\t\t\"vaxis\" \"[0 -1 0 0] 0.25\"\n\t\t\t\"rotation\" \"0\"\n\t\t}\n\t\tside\n\t\t{\n\t\t\t\"id\" \"8\"\n\t\t\t\"plane\" \"(0 64 64) (0 0 64) (0 0 0)\"\n\t\t\t\"material\" \"DEV/A\"\n\t\t\t\"uaxis\" \"[0 1 0 0] 0.25\"\n\t\t\t\"vaxis\" \"[0 0 -1 0] 0.25\"\n\t\t}\n\t\tside\n\t\t{\n\t\t\t\"id\" \"9\"\n\t\t\t\"plane\" \"(128 64 0) (128 0 0) (128 0 64)\"\n\t\t\t\"material\" \"DEV/A\"\n\t\t\t\"uaxis\" \"[0 1 0 0] 0.25\"\n\t\t\t\"vaxis\" \"[0 0 -1 0] 0.25\"\n\t\t}\n\t\tside\n\t\t{\n\t\t\t\"id\" \"10\"\n\t\t\t\"plane\" \"(128 64 64) (0 64 64) (0 64 0)\"\n\t\t\t\"material\" \"DEV/A\"\n\t\t\t\"uaxis\" \"[1 0 0 0] 0.25\"\n\t\t\t\"vaxis\" \"[0 0 -1 0] 0.25\"\n\t\t}\n\t\tside\n\t\t{\n\t\t\t\"id\" \"11\"\n\t\t\t\"plane\" \"(128 0 0) (0 0 0) (0 0 64)\"\n\t\t\t\"material\" \"DEV/A\"\n\t\t\t\"uaxis\" \"[1 0 0 0] 0.25\"\n\t\t\t\"vaxis\" \"[0 0 -1 0] 0.25\"\n\t\t}\n\t}\n";
 
     #[test]
+    fn see_through_thumbnails_lie_over_a_light_checker() {
+        // a clear, a half and a solid pixel in one row
+        let mut px = vec![0, 0, 0, 0, 94, 99, 103, 128, 10, 20, 30, 255];
+        over_checker(&mut px, 3, 1.0, 0.0);
+        assert_eq!(&px[0..4], &[236, 236, 236, 255]);
+        assert_eq!((px[4], px[7]), (165, 255));
+        assert_eq!(&px[8..12], &[10, 20, 30, 255]);
+        let mut clear = vec![50, 60, 70, 0];
+        over_checker(&mut clear, 1, 1.0, crate::material::GLASS_MIN_ALPHA);
+        assert_eq!(clear, vec![203, 204, 206, 255]);
+    }
+
+    #[test]
     fn set_side_touches_only_that_side() {
         let t = brushedit::set_side(BOX, 0, &[("material", "BRICK/B".into()), ("rotation", "15".into())]);
         let kv = brushedit::side_kvs(&t);
@@ -2577,6 +3007,95 @@ mod tests {
         assert!(dot(u, [0.0, -0.6, 0.8]).abs() < 1e-9 && dot(v, [0.0, -0.6, 0.8]).abs() < 1e-9);
     }
 
+    /// BOX turned 30° about z with its texture axes left as they were: its long sides show the picture
+    /// stretched.
+    fn turned_box() -> String {
+        let mut m = brushedit::Rigid::rot_z(30.0, [64.0, 32.0, 0.0]);
+        m.lock = false;
+        brushedit::transform(BOX, &m)
+    }
+
+    fn texel(m: &Mapping, p: V3) -> [f64; 2] {
+        [dot(p, m.u) / m.scale[0] + m.shift[0], dot(p, m.v) / m.scale[1] + m.shift[1]]
+    }
+
+    #[test]
+    fn wrap_lays_a_turned_block_flat_upright_and_unbroken() {
+        let t = turned_box();
+        let kv = brushedit::side_kvs(&t);
+        let (_, n) = face_poly(&t, 4).unwrap();
+        let before = mapping(&kv[4]).unwrap();
+        assert!(crate::texlay::stretched(before.u, before.v, n));
+        let all: Vec<(u64, usize)> = (0..6).map(|s| (5, s)).collect();
+        let (out, n_faces, _) = wrapped(&[(5, t.as_str())], &all, &HashSet::new(), &|_| (128, 128), &|_| None, &[]);
+        assert_eq!(n_faces, 6);
+        let w = &out[&5];
+        let kv = brushedit::side_kvs(w);
+        let laid: Vec<(Mapping, Vec<V3>, V3)> = (0..6)
+            .map(|s| {
+                let (poly, n) = face_poly(w, s).unwrap();
+                (mapping(&kv[s]).unwrap(), poly, n)
+            })
+            .collect();
+        for (m, _, n) in &laid {
+            assert!(!crate::texlay::stretched(m.u, m.v, *n), "{m:?} on {n:?}");
+            assert_eq!(m.scale, [0.25, 0.25]);
+            if n[2].abs() < 0.5 {
+                assert!(dot(m.v, [0.0, 0.0, -1.0]) > 0.999, "picture upside down or tilted: {m:?}");
+            }
+        }
+        // the four sides run on into each other round the vertical edges, the top over at least one edge
+        let mut joined = 0;
+        for i in 0..6 {
+            for j in i + 1..6 {
+                let common: Vec<V3> = laid[i].1.iter().filter(|p| laid[j].1.iter().any(|q| (0..3).all(|k| (p[k] - q[k]).abs() < 1e-3))).copied().collect();
+                if common.len() != 2 {
+                    continue;
+                }
+                let same = |p: V3| {
+                    let (a, b) = (texel(&laid[i].0, p), texel(&laid[j].0, p));
+                    // shifts are kept within one tile, so a seam that runs on differs by whole tiles
+                    let d = [(a[0] - b[0]) / 128.0, (a[1] - b[1]) / 128.0];
+                    d.iter().all(|x| (x - x.round()).abs() < 1e-3)
+                };
+                if same(common[0]) && same(common[1]) {
+                    joined += 1;
+                }
+            }
+        }
+        assert!(joined >= 5, "{joined}");
+        // the rest of the text is as it was
+        assert_eq!(brushedit::key(w).hash, brushedit::key(&t).hash);
+    }
+
+    #[test]
+    fn wrap_continues_tops_of_neighbouring_blocks_and_leaves_unpicked_faces() {
+        let a = BOX.to_string();
+        let b = brushedit::set_side(&brushedit::transform(BOX, &brushedit::Rigid::translate([128.0, 0.0, 0.0])), 0, &[("uaxis", "[1 0 0 40] 0.25".into())]);
+        let (out, n, _) = wrapped(&[(5, a.as_str()), (6, b.as_str())], &[(5, 0), (6, 0)], &HashSet::new(), &|_| (256, 256), &|_| None, &[]);
+        assert_eq!(n, 2);
+        let (ma, mb) = (mapping(&brushedit::side_kvs(&out[&5])[0]).unwrap(), mapping(&brushedit::side_kvs(&out[&6])[0]).unwrap());
+        let p = [128.0, 32.0, 64.0];
+        assert_eq!(texel(&ma, p), texel(&mb, p));
+        // only the top was picked: the other sides keep their text
+        for s in 1..6 {
+            assert_eq!(brushedit::side_kvs(&out[&6])[s], brushedit::side_kvs(&b)[s]);
+        }
+    }
+
+    #[test]
+    fn material_on_a_whole_block_lays_stretched_sides_flat_only() {
+        let t = turned_box();
+        let kv = brushedit::side_kvs(&t);
+        let (poly, n) = face_poly(&t, 4).unwrap();
+        let out = apply_edit(&Edit::MaterialFlat("brick/b".into()), &mapping(&kv[4]).unwrap(), &poly, n, (128, 128));
+        let m = mapping(&out.iter().map(|(k, v)| (k.to_string(), v.clone())).collect::<Vec<_>>()).unwrap();
+        assert!(!crate::texlay::stretched(m.u, m.v, n));
+        let (poly, n) = face_poly(BOX, 0).unwrap();
+        let out = apply_edit(&Edit::MaterialFlat("brick/b".into()), &mapping(&brushedit::side_kvs(BOX)[0]).unwrap(), &poly, n, (128, 128));
+        assert_eq!(out, vec![("material", "BRICK/B".to_string())]);
+    }
+
     fn face_world() -> World {
         let vmf = format!("versioninfo\n{{\n\t\"editorversion\" \"400\"\n}}\nworld\n{{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n{BOX}}}\nentity\n{{\n\t\"id\" \"10\"\n\t\"classname\" \"prop_static\"\n\t\"model\" \"models/crate.mdl\"\n\t\"origin\" \"64 32 128\"\n}}\n");
         let doc = crate::doc::Doc::from_text(std::path::PathBuf::from("faces_test.vmf"), vmf).unwrap();
@@ -2590,10 +3109,6 @@ mod tests {
             saved_revision: 1,
             touched: Default::default(),
             found: Default::default(),
-            unrecorded: None,
-            forget: Vec::new(),
-            recorded: Default::default(),
-            opened_recorded: None,
         });
         world.insert_resource(crate::ui::UiState::new_for_test());
         world.init_resource::<FaceSel>();
@@ -2602,7 +3117,53 @@ mod tests {
         world.init_resource::<crate::editor::Selection>();
         world.init_resource::<crate::brushes::BrushSel>();
         world.init_resource::<crate::editor::ViewState>();
+        world.init_resource::<crate::editor::History>();
         world
+    }
+
+    fn sides_of(world: &World, id: u64) -> Vec<Vec<(String, String)>> {
+        brushedit::side_kvs(world.resource::<Editor>().doc.solid(id).unwrap())
+    }
+
+    #[test]
+    fn an_edit_while_syncing_lays_again_only_the_marked_faces_in_one_step() {
+        let mut world = face_world();
+        let before = sides_of(&world, 5);
+        {
+            let mut s = world.resource_mut::<FaceSel>();
+            s.wrap = true;
+            s.faces.extend([(5, 0), (5, 4), (5, 5)]);
+            s.first = Some((5, 0));
+        }
+        let e = Edit::Set { shift: [Some(37.0), Some(11.0)], scale: [None, None], rot: None };
+        edit_on(&mut world, "Сдвиг", &e, None, vec![(5, 0)]).unwrap();
+        let once = sides_of(&world, 5);
+        for k in [1, 2, 3] {
+            assert_eq!(once[k], before[k], "side {k}");
+        }
+        assert_ne!(once[0], before[0]);
+        // the same edit again leaves everything as it is
+        edit_on(&mut world, "Сдвиг", &e, None, vec![(5, 0)]).unwrap();
+        assert_eq!(sides_of(&world, 5), once);
+        // one undo per edit
+        crate::editor::undo(&mut world, false);
+        crate::editor::undo(&mut world, false);
+        assert_eq!(sides_of(&world, 5), before);
+    }
+
+    #[test]
+    fn syncing_keeps_the_face_marked_first_as_it_is() {
+        let mut world = face_world();
+        let e = Edit::Set { shift: [Some(37.0), Some(11.0)], scale: [None, None], rot: None };
+        edit_on(&mut world, "Сдвиг", &e, None, vec![(5, 4)]).unwrap();
+        let lead = sides_of(&world, 5)[4].clone();
+        {
+            let mut s = world.resource_mut::<FaceSel>();
+            s.faces.extend([(5, 0), (5, 4), (5, 5)]);
+            s.first = Some((5, 4));
+        }
+        wrap_on(&mut world, vec![(5, 0), (5, 4), (5, 5)]).unwrap();
+        assert_eq!(sides_of(&world, 5)[4], lead);
     }
 
     #[test]

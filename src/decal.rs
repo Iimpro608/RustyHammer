@@ -2,7 +2,7 @@
 //! on by side id, and those ids change whenever a block is rebuilt (an opening, a clip, a new shape): after
 //! every edit the overlays it touched are bound again to the faces under them, in the same undo step.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use bevy::prelude::*;
 use serde::Deserialize;
@@ -17,6 +17,17 @@ use crate::scene::{Acc, to_bevy32};
 type V3 = [f64; 3];
 
 pub const CLASS: &str = "info_overlay";
+pub const POINT: &str = "infodecal";
+
+pub fn material(e: &Ent) -> Option<&str> {
+    if is_overlay(e) {
+        e.get("material")
+    } else if e.class().eq_ignore_ascii_case(POINT) {
+        e.get("texture")
+    } else {
+        None
+    }.map(str::trim).filter(|m| !m.is_empty())
+}
 /// Drawn this far off the surface, so the two do not flicker into each other.
 const LIFT: f64 = 0.4;
 /// How far a terrain surface may stand off its brush face: elevation plus the tallest offset vbsp allows.
@@ -329,10 +340,10 @@ pub fn spot(world: &World, o: V3, d: V3) -> Option<Spot> {
 }
 
 /// The nearest picture a Source ray meets from its front, and how far along.
-pub fn hit_overlay(ed: &Editor, o: V3, d: V3, hidden: &HashSet<u64>) -> Option<(u64, f64)> {
+pub fn hit_overlay(world: &World, o: V3, d: V3, hidden: &HashSet<u64>) -> Option<(u64, f64)> {
     let mut best: Option<(u64, f64)> = None;
-    for (id, e) in ed.doc.points() {
-        let Some(q) = quad(e) else { continue };
+    for (&id, part) in &world.get_resource::<Drawn>()?.parts {
+        let q = &part.quad;
         if hidden.contains(&id) {
             continue;
         }
@@ -356,25 +367,21 @@ pub fn hit_overlay(ed: &Editor, o: V3, d: V3, hidden: &HashSet<u64>) -> Option<(
 
 /// The size a picture comes in: its texture's pixels times the material's `$decalscale` (a half when unset), the
 /// longest side kept between 16 and 256 units.
-pub fn natural_half(world: &mut World, material: &str) -> [f64; 2] {
-    let (w, h) = crate::brushes::tex_size(world, material);
-    let scale = {
-        let vfs = world.resource::<crate::assets::Lib>().vfs.clone();
-        vfs.read(&crate::material::vmt_path(&crate::vfs::normalize(material)))
-            .and_then(|b| {
-                let t = String::from_utf8_lossy(&b).to_ascii_lowercase();
-                let at = t.find("$decalscale")?;
-                t[at + 11..].split(|c: char| !(c.is_ascii_digit() || c == '.')).find(|s| !s.is_empty())?.parse::<f64>().ok()
-            })
-            .filter(|s| *s > 0.0)
-            .unwrap_or(0.5)
-    };
-    let (mut w, mut h) = (w.max(1) as f64 * scale / 2.0, h.max(1) as f64 * scale / 2.0);
+pub fn natural_half(world: &World, material: &str) -> [f64; 2] {
+    let [mut w, mut h] = texture_half(world, material);
     let long = w.max(h);
     let k = if long > 128.0 { 128.0 / long } else if long < 8.0 { 8.0 / long } else { 1.0 };
     w *= k;
     h *= k;
     [w.round().max(MIN_HALF), h.round().max(MIN_HALF)]
+}
+
+fn texture_half(world: &World, material: &str) -> [f64; 2] {
+    let (w, h) = crate::brushes::tex_size(world, material);
+    let vfs = &world.resource::<crate::assets::Lib>().vfs;
+    let scale = crate::material::param(vfs, &crate::vfs::normalize(material), "$decalscale")
+        .and_then(|s| s.trim().parse::<f64>().ok()).filter(|s| s.is_finite() && *s > 0.0).unwrap_or(0.5);
+    [w.max(1) as f64 * scale / 2.0, h.max(1) as f64 * scale / 2.0]
 }
 
 /// Decal and overlay materials the game and the mounted content have, sorted.
@@ -383,7 +390,7 @@ pub fn materials(vfs: &crate::vfs::Vfs) -> Vec<String> {
         .list("materials/")
         .into_iter()
         .filter_map(|p| p.strip_suffix(".vmt").map(|s| s.trim_start_matches("materials/").to_string()))
-        .filter(|n| n.starts_with("decals/") || n.starts_with("overlays/"))
+        .filter(|n| n.starts_with("decals/") || n.starts_with("overlays/") || n.contains("/decals/") || n.contains("/overlays/"))
         .filter(|n| !crate::content::import::is_pbr_part(n, |b| vfs.read(&format!("materials/{b}.vmt")).map(|d| String::from_utf8_lossy(&d).into_owned())))
         .collect();
     v.sort();
@@ -410,7 +417,16 @@ fn keep_bound(world: &mut World) {
     let (branch, epoch) = (h.branch, ed.doc.epoch);
     let have_brushes = world.contains_resource::<Brushes>();
     let fresh = world.get_resource::<Bound>().is_some_and(|st| st.branch != branch && st.epoch == epoch);
-    let touched = h.undo.last().filter(|_| fresh).map(|g| (g.changes.iter().map(|c| c.id).collect::<Vec<_>>(), g.solids.iter().map(|c| c.id).collect::<Vec<_>>()));
+    let touched = h.undo.last().filter(|_| fresh).map(|g| {
+        let moved = g.changes.iter().filter(|c| {
+            let Some(after) = c.after.as_ref().filter(|e| is_overlay(e)) else { return false };
+            c.before.as_ref().is_none_or(|before| {
+                ["origin", "BasisOrigin", "BasisNormal", "BasisU", "BasisV", "uv0", "uv1", "uv2", "uv3"]
+                    .iter().any(|k| before.get(k) != after.get(k))
+            })
+        }).map(|c| c.id).collect::<Vec<_>>();
+        (moved, g.solids.iter().map(|c| c.id).collect::<Vec<_>>())
+    });
     let mut st = world.resource_mut::<Bound>();
     if st.epoch != epoch {
         *st = Bound { branch, epoch, ..Default::default() };
@@ -512,7 +528,9 @@ pub fn op(world: &mut World, r: DecalReq) -> ActionResult {
             let ed = world.resource::<Editor>();
             let have = side_ids(ed);
             let list: Vec<Value> = ed.doc.points().filter(|(id, e)| is_overlay(e) && r.overlay.is_none_or(|x| x == *id)).map(|(id, e)| info_json(id, e, &have)).collect();
-            Ok(json!({"overlays": list}))
+            let points: Vec<Value> = ed.doc.points().filter(|(id, e)| e.class().eq_ignore_ascii_case(POINT) && r.overlay.is_none_or(|x| x == *id))
+                .map(|(id, e)| point_info(world, id, e)).collect();
+            Ok(json!({"overlays": list, "decals": points}))
         }
         "materials" => {
             let vfs = world.resource::<crate::assets::Lib>().vfs.clone();
@@ -556,6 +574,19 @@ fn place(world: &mut World, r: &DecalReq) -> ActionResult {
 fn reshape(world: &mut World, r: &DecalReq) -> ActionResult {
     let id = r.overlay.ok_or("overlay")?;
     let e = world.resource::<Editor>().doc.get(id).cloned().ok_or("нет такой наклейки")?;
+    if e.class().eq_ignore_ascii_case(POINT) {
+        if r.size.is_some() || r.angle.is_some() {
+            return Err("У этой наклейки размер задаёт картинка, а поворот — поверхность".into());
+        }
+        let m = crate::vfs::normalize(r.material.as_deref().filter(|m| !m.is_empty()).ok_or("Сначала выберите картинку")?);
+        if !crate::brushes::ensure_material(world, &m) {
+            return Err(format!("Картинки «{m}» нет"));
+        }
+        let mut ne = e;
+        ne.set("texture", m);
+        editor::apply(world, "Наклейка — сменить картинку", vec![(id, Some(ne.clone()))])?;
+        return Ok(point_info(world, id, &ne));
+    }
     let q = quad(&e).ok_or("это не наклейка")?;
     let material = match r.material.as_deref() {
         Some(m) => {
@@ -567,6 +598,12 @@ fn reshape(world: &mut World, r: &DecalReq) -> ActionResult {
         }
         None => q.material.clone(),
     };
+    if r.size.is_none() && r.angle.is_none() {
+        let mut ne = e;
+        ne.set("material", material);
+        editor::apply(world, "Наклейка — сменить картинку", vec![(id, Some(ne.clone()))])?;
+        return Ok(info_json(id, &ne, &side_ids(world.resource::<Editor>())));
+    }
     let mut nq = shaped(q.o, q.n, r.size.unwrap_or(q.half()), r.angle.unwrap_or(q.angle()), &material, q.sides.clone());
     let now = {
         let ed = world.resource::<Editor>();
@@ -607,10 +644,160 @@ pub fn reattach(world: &mut World, id: u64) -> ActionResult {
 
 // ------------------------------------------------------------------------------------------ drawing
 
+struct Part {
+    source: Ent,
+    quad: Quad,
+    mesh: Option<Entity>,
+    on_model: bool,
+}
+
 #[derive(Resource, Default)]
 struct Drawn {
-    key: Option<(u64, u64, u64)>,
-    parts: Vec<Entity>,
+    key: Option<(u64, u64, u64, u64, u64, usize)>,
+    parts: HashMap<u64, Part>,
+}
+
+pub fn preview(world: &World, id: u64) -> Option<&Quad> {
+    let p = world.get_resource::<Drawn>()?.parts.get(&id)?;
+    (world.get_resource::<Editor>()?.doc.get(id)? == &p.source).then_some(&p.quad)
+}
+
+pub fn rendered(world: &World, id: u64) -> bool {
+    world.get_resource::<Drawn>().and_then(|d| d.parts.get(&id)).is_some_and(|p| p.mesh.is_some())
+}
+
+pub fn preview_stamp(world: &World) -> u32 {
+    world.get_resource_ref::<Drawn>().map_or(0, |d| d.last_changed().get())
+}
+
+fn point_info(world: &World, id: u64, e: &Ent) -> Value {
+    let q = preview(world, id);
+    json!({"id": id, "material": material(e), "origin": e.vec3("origin"), "normal": q.map(|q| q.n),
+        "half": q.map(Quad::half), "drawn": q.is_some() && rendered(world, id)})
+}
+
+/// An infodecal stores only a point. Project it onto the nearest visible face, without
+/// changing its origin or writing overlay keys to the map.
+fn project(o: V3, face: &Hold) -> Option<(f64, V3)> {
+    let d = dot(face.n, o) - face.d;
+    if d.abs() > 8.0 || face.disp {
+        return None;
+    }
+    let p = sub(o, mul(face.n, d));
+    let mut pos = false;
+    let mut neg = false;
+    for (a, b) in face.poly.iter().zip(face.poly.iter().cycle().skip(1)) {
+        let edge = sub(*b, *a);
+        let side = dot(cross(edge, sub(p, *a)), face.n);
+        let eps = 0.05 * dot(edge, edge).sqrt();
+        pos |= side > eps;
+        neg |= side < -eps;
+        if pos && neg {
+            return None;
+        }
+    }
+    Some((d.abs(), p))
+}
+
+fn point_quad(world: &World, e: &Ent, half: [f64; 2]) -> Option<Quad> {
+    let o = vec3(e, "origin")?;
+    let material = material(e)?;
+    let ed = world.resource::<Editor>();
+    let b = world.resource::<Brushes>();
+    let mut best: Option<(f64, u32, V3, V3)> = None;
+    for (&id, i) in &b.info {
+        if i.geo.disp || (0..3).any(|k| i.geo.lo[k] > o[k] + 8.0 || i.geo.hi[k] < o[k] - 8.0) || !takes(ed, &i.owner) {
+            continue;
+        }
+        let Some(text) = ed.doc.solid(id) else { continue };
+        for face in holds(text) {
+            if let Some((d, p)) = project(o, &face) {
+                if best.is_none_or(|(old, side, ..)| (d, face.side) < (old, side)) {
+                    best = Some((d, face.side, p, face.n));
+                }
+            }
+        }
+    }
+    if let Some(terrain) = b.terrain() {
+        let at = Vec3::from_array(crate::scene::to_bevy(o));
+        for axis in [Vec3::Y, Vec3::X, Vec3::Z] {
+            if let Some(hit) = terrain.ray(at + axis * 8.01, -axis, 16.02) {
+                let d = hit.t - 8.01;
+                if best.is_none_or(|b| (d.abs() as f64) < b.0) {
+                    let src = |v| crate::scene::to_source(v).map(f64::from);
+                    best = Some((d.abs() as f64, 0, src(at - axis * d), src(hit.normal)));
+                }
+            }
+        }
+    }
+    let (_, side, p, n) = best?;
+    Some(shaped(p, n, half, 0.0, material, if side == 0 { vec![] } else { vec![side] }))
+}
+
+// Some floors are exported as static models. When there is no block or terrain under the
+// point, use the actual triangles of the model, never the box used for picking it.
+fn on_static_model(world: &World, e: &Ent, half: [f64; 2]) -> Option<(Quad, Vec<Vec<V3>>)> {
+    let at = Vec3::from_array(crate::scene::to_bevy(vec3(e, "origin")?));
+    let ents = world.get_resource::<editor::Ents>()?;
+    let ed = world.resource::<Editor>();
+    let lib = world.resource::<crate::assets::Lib>();
+    let hidden = &world.resource::<ViewState>().hidden;
+    let mut nearest = None;
+    let mut closest = (f32::INFINITY, u64::MAX);
+    let mut hits = Vec::new();
+    for (&id, p) in &ents.pick {
+        let Some(name) = &p.model else { continue };
+        if (p.lo - at).max(at - p.hi).max_element() > 2.0 || hidden.contains(&id)
+            || !ed.doc.get(id).is_some_and(|m| m.class().eq_ignore_ascii_case("prop_static")) {
+            continue;
+        }
+        let Some(model) = lib.models.get(name) else { continue };
+        let bvh = model.bvh_for(ents.poses.get(&id).copied().unwrap_or(crate::model::ModelPose::Rest));
+        for axis in [Vec3::Y, Vec3::X, Vec3::Z] {
+            hits.clear();
+            crate::pick::ray_model_all(bvh, &p.world_from_local, at + axis * 2.0, -axis, 4.0, &mut hits);
+            for h in &hits {
+                let d = h.t - 2.0;
+                let key = (d.abs(), id);
+                if h.normal.dot(axis) >= 0.5 && key < closest {
+                    closest = key;
+                    nearest = Some((at - axis * d, h.normal, bvh, p.world_from_local));
+                }
+            }
+        }
+    }
+    let (pos, normal, bvh, matrix) = nearest?;
+    let src = |v| crate::scene::to_source(v).map(f64::from);
+    let q = shaped(src(pos), src(normal), half, 0.0, material(e)?, vec![]);
+    let faces = model_faces(&q, bvh, matrix);
+    (!faces.is_empty()).then_some((q, faces))
+}
+
+fn model_faces(q: &Quad, bvh: &crate::pick::Bvh, matrix: Mat4) -> Vec<Vec<V3>> {
+    let [w, h] = q.half();
+    bvh.tris().filter_map(|tri| {
+        let f = tri.map(|p| crate::scene::to_source(matrix.transform_point3(p)).map(f64::from));
+        if f.iter().any(|&p| dot(sub(p, q.o), q.n).abs() > 0.1) {
+            return None;
+        }
+        for (axis, half) in [(q.u, w), (q.v, h)] {
+            let x = f.map(|p| dot(sub(p, q.o), axis));
+            if x.iter().all(|&v| v > half) || x.iter().all(|&v| v < -half) {
+                return None;
+            }
+        }
+        (dot(cross(sub(f[1], f[0]), sub(f[2], f[0])), q.n).abs() > 1e-6).then(|| f.to_vec())
+    }).collect()
+}
+
+fn map_uv(e: &Ent, acc: &mut Acc) {
+    let value = |k: &str, default| e.get(k).and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(default);
+    let u = (value("StartU", 0.0), value("EndU", 1.0));
+    let v = (value("StartV", 0.0), value("EndV", 1.0));
+    for uv in &mut acc.uv {
+        uv[0] = u.0 + uv[0] * (u.1 - u.0);
+        uv[1] = v.0 + uv[1] * (v.1 - v.0);
+    }
 }
 
 /// Grid steps across a picture: enough to follow terrain bumps.
@@ -658,16 +845,22 @@ fn mesh_of(q: &Quad, terrain: Option<&crate::pick::Bvh>) -> Acc {
 }
 
 /// Outlines of the flat faces the picture names. None on terrain, or when none is left: then it is drawn whole.
-fn flat_faces(b: &Brushes, ed: &Editor, q: &Quad) -> Option<Vec<Vec<V3>>> {
+fn flat_faces(b: &Brushes, ed: &Editor, q: &Quad, point: bool) -> Option<Vec<Vec<V3>>> {
+    if q.sides.is_empty() {
+        return None;
+    }
     let want: HashSet<u32> = q.sides.iter().copied().collect();
     let c = q.corners();
+    let lo = [0, 1, 2].map(|k| c.iter().fold(f64::MAX, |m, p| m.min(p[k])) - 2.0);
+    let hi = [0, 1, 2].map(|k| c.iter().fold(f64::MIN, |m, p| m.max(p[k])) + 2.0);
     let mut out = Vec::new();
     for (id, i) in &b.info {
-        if (0..3).any(|k| i.geo.lo[k] > c.iter().fold(f64::MIN, |m, p| m.max(p[k])) + 2.0 || i.geo.hi[k] < c.iter().fold(f64::MAX, |m, p| m.min(p[k])) - 2.0) {
+        if (0..3).any(|k| i.geo.lo[k] > hi[k] || i.geo.hi[k] < lo[k]) || (point && (i.geo.disp || !takes(ed, &i.owner))) {
             continue;
         }
         let Some(text) = ed.doc.solid(*id) else { continue };
-        for h in holds(text).into_iter().filter(|h| want.contains(&h.side)) {
+        for h in holds(text).into_iter().filter(|h| want.contains(&h.side)
+            || (point && dot(h.n, q.n) > 0.999 && (dot(h.n, q.o) - h.d).abs() < 0.1)) {
             if h.disp {
                 return None;
             }
@@ -735,7 +928,7 @@ fn clipped_mesh(q: &Quad, faces: &[Vec<V3>]) -> Acc {
     acc
 }
 
-fn draw_meshes(world: &mut World) {
+pub(crate) fn draw_meshes(world: &mut World) {
     // every dab of a sculpt stroke is a map change: the pictures are laid again once it ends
     if world.get_resource::<crate::sculpt::Stroke>().is_some_and(|s| s.id.is_some()) {
         return;
@@ -743,43 +936,66 @@ fn draw_meshes(world: &mut World) {
     let (Some(ed), Some(view)) = (world.get_resource::<Editor>(), world.get_resource::<ViewState>()) else { return };
     // which things are hidden, not only how many: hiding one picture and showing another keeps the count
     let shown = view.hidden.iter().fold(view.hidden.len() as u64, |h, id| h ^ id.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(17));
-    let key = Some((ed.doc.epoch, ed.revision, shown));
-    if world.resource::<Drawn>().key == key || !world.contains_resource::<Brushes>() || !world.contains_resource::<crate::assets::Lib>() {
+    let Some(b) = world.get_resource::<Brushes>() else { return };
+    let terrain = b.terrain();
+    let terrain_id = terrain.as_ref().map_or(0, |t| std::sync::Arc::as_ptr(t) as usize);
+    let key = (ed.doc.epoch, ed.doc.heads_rev(), ed.doc.solids_rev(), shown, crate::content::rev(), terrain_id);
+    let old_key = world.resource::<Drawn>().key;
+    if old_key == Some(key) || !world.contains_resource::<crate::assets::Lib>() {
         return;
     }
-    let old = std::mem::take(&mut world.resource_mut::<Drawn>().parts);
-    for e in old {
-        if let Ok(e) = world.get_entity_mut(e) {
+    let same_surface = old_key.is_some_and(|k| (k.0, k.2, k.4, k.5) == (key.0, key.2, key.4, key.5));
+    let pictures: Vec<_> = ed.doc.points().filter(|(id, e)| material(e).is_some() && !view.hidden.contains(id))
+        .map(|(id, e)| (id, e.clone())).collect();
+    let mut old = std::mem::take(&mut world.resource_mut::<Drawn>().parts);
+    let mut parts = HashMap::new();
+    let mut sizes = HashMap::new();
+    for (id, e) in pictures {
+        if same_surface && old.get(&id).is_some_and(|p| !p.on_model && p.source == e) {
+            parts.insert(id, old.remove(&id).unwrap());
+            continue;
+        }
+        let m = crate::vfs::normalize(material(&e).unwrap());
+        let point = e.class().eq_ignore_ascii_case(POINT);
+        let available = world.resource::<crate::assets::Lib>().vfs.exists(&crate::material::vmt_path(&m))
+            && crate::brushes::ensure_material(world, &m);
+        let mut support = None;
+        let q = if point {
+            let half = *sizes.entry(m.clone()).or_insert_with(|| texture_half(world, &m));
+            point_quad(world, &e, half).or_else(|| {
+                let (q, faces) = on_static_model(world, &e, half)?;
+                support = Some(faces);
+                Some(q)
+            })
+        } else {
+            quad(&e)
+        };
+        let Some(q) = q else { continue };
+        let on_model = support.is_some();
+        let mesh = available.then(|| world.resource::<crate::assets::Lib>().mats.get(&m).cloned()).flatten().and_then(|h| {
+            let flat = support.or_else(|| flat_faces(world.resource::<Brushes>(), world.resource::<Editor>(), &q, point));
+            let mut acc = match flat {
+                Some(f) => clipped_mesh(&q, &f),
+                None => mesh_of(&q, terrain.as_deref()),
+            };
+            if acc.idx.is_empty() {
+                return None;
+            }
+            map_uv(&e, &mut acc);
+            let (mesh, aabb) = crate::render::make_world_mesh(acc.into_mesh(false));
+            let mh = world.resource_mut::<Assets<Mesh>>().add(mesh);
+            Some(world.spawn((Mesh3d(mh), MeshMaterial3d::<crate::render::WfMaterial>(h), Transform::IDENTITY, aabb, WorldPart(crate::layers::of_world(&m)))).id())
+        });
+        parts.insert(id, Part { source: e, quad: q, mesh, on_model });
+    }
+    for entity in old.into_values().filter_map(|p| p.mesh) {
+        if let Ok(e) = world.get_entity_mut(entity) {
             e.despawn();
         }
     }
-    let quads: Vec<(Quad, Option<Vec<Vec<V3>>>)> = {
-        let ed = world.resource::<Editor>();
-        let b = world.resource::<Brushes>();
-        let hidden = &world.resource::<ViewState>().hidden;
-        ed.doc.points().filter(|(id, _)| !hidden.contains(id)).filter_map(|(_, e)| quad(e)).map(|q| {
-            let f = flat_faces(b, ed, &q);
-            (q, f)
-        }).collect()
-    };
-    let terrain = world.resource::<Brushes>().terrain();
-    let mut parts = Vec::new();
-    for (q, flat) in quads {
-        let m = crate::vfs::normalize(&q.material);
-        if !crate::brushes::ensure_material(world, &m) {
-            continue;
-        }
-        let Some(h) = world.resource::<crate::assets::Lib>().mats.get(&m).cloned() else { continue };
-        let (mesh, aabb) = crate::render::make_world_mesh(match &flat {
-            Some(f) => clipped_mesh(&q, f),
-            None => mesh_of(&q, terrain.as_deref()),
-        }.into_mesh(false));
-        let mh = world.resource_mut::<Assets<Mesh>>().add(mesh);
-        parts.push(world.spawn((Mesh3d(mh), MeshMaterial3d::<crate::render::WfMaterial>(h), Transform::IDENTITY, aabb, WorldPart(crate::layers::of_world(&m)))).id());
-    }
     let mut d = world.resource_mut::<Drawn>();
     d.parts = parts;
-    d.key = key;
+    d.key = Some(key);
 }
 
 pub fn add(app: &mut App) {
@@ -790,6 +1006,36 @@ pub fn add(app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_model_decal_only_covers_the_supporting_plane() {
+        let floor = [Vec3::ZERO, Vec3::X * 8.0, Vec3::Z * 8.0];
+        let mesh = crate::pick::Bvh::new(vec![floor, floor.map(|v| v + Vec3::Y), floor.map(|v| v + Vec3::X * 30.0)]);
+        let q = shaped([0.0, 0.0, 12.0], [0.0, 0.0, 1.0], [4.0, 4.0], 0.0, "rug", vec![]);
+        let faces = model_faces(&q, &mesh, Mat4::from_translation(Vec3::Y * 12.0));
+        assert_eq!(faces.len(), 1);
+        assert!(!clipped_mesh(&q, &faces).idx.is_empty());
+    }
+
+    #[test]
+    fn point_decal_uses_the_face_only_within_its_edges() {
+        let floor = Hold { side: 1, n: [0., 0., 1.], d: 5., disp: false,
+            poly: vec![[0., 0., 5.], [20., 0., 5.], [20., 20., 5.], [0., 20., 5.]] };
+        assert_eq!(project([4., 7., 5.5], &floor), Some((0.5, [4., 7., 5.])));
+        assert!(project([30., 7., 5.], &floor).is_none());
+        assert!(project([10., 7., 16.], &floor).is_none());
+    }
+
+    #[test]
+    fn imported_flipped_uvs_are_kept() {
+        let mut e = make(&shaped([0.; 3], [0., 0., 1.], [64.; 2], 0., "decals/ivy", vec![42]));
+        e.set("StartU", "1");
+        e.set("EndU", "0");
+        e.set("EndV", "2");
+        let mut acc = Acc { uv: vec![[0., 0.], [0.25, 0.5], [1., 1.]], ..Default::default() };
+        map_uv(&e, &mut acc);
+        assert_eq!(acc.uv, vec![[1., 0.], [0.75, 1.], [0., 2.]]);
+    }
 
     #[test]
     fn decal_written_and_read_back() {

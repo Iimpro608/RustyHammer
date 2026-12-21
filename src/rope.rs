@@ -1759,10 +1759,6 @@ mod tests {
             saved_revision: 0,
             touched: Default::default(),
             found: Default::default(),
-            unrecorded: None,
-            forget: Vec::new(),
-            recorded: Default::default(),
-            opened_recorded: None,
         });
         world.init_resource::<crate::editor::Selection>();
         world.init_resource::<crate::editor::Ents>();

@@ -24,7 +24,7 @@ OUT = args[args.index('--out') + 1] if '--out' in args else None
 FLY_S = 3.0
 STAND_S = 3.0
 PERF = {'fps_limit': 0, 'vsync': False, 'background_fps': 0}
-OWNER = 'C:/rh_sandbox/sbworld_water/orig'
+OWNER = 'C:/Users/user/AppData/Local/Temp/tmp/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad/sbworld_water/orig'
 # median frame, ms, a beginner's map view must stay under; standing and flying
 LIMITS = {'Ровный': 25.0, 'Быстрый': 33.0, 'Запечённый': 33.0}
 STATES = [('Ровный', 0, None), ('Быстрый', 1, 0), ('Быстрый', 1, 1), ('Быстрый', 1, 2), ('Быстрый', 1, 3), ('Запечённый', 2, None)]

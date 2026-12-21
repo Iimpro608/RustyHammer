@@ -67,11 +67,411 @@ pub fn intern(name: &str) -> &'static str {
     n
 }
 
-/// A road's own materials for its parts, where it has them: the surface and the edge.
+/// Own materials put on a road's part this run, newest first: the road card offers them again.
+static RECENT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+const RECENT_KEEP: usize = 4;
+
+pub fn remember(name: &str) {
+    let mut v = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    v.retain(|x| !x.eq_ignore_ascii_case(name));
+    v.insert(0, name.to_string());
+    v.truncate(RECENT_KEEP);
+}
+
+pub fn recent() -> Vec<String> {
+    RECENT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// A road's own materials for its parts, where it has them: the surface, the edge (both sides, or the left
+/// one when the sides differ) and the right edge.
 #[derive(Clone, Copy, Default)]
 pub struct Own<'a> {
     pub road: Option<&'a str>,
     pub edge: Option<&'a str>,
+    pub edge_r: Option<&'a str>,
+}
+
+/// How a part's texture lies on it. A zero size and `None` take the part's own way: a texture with painted
+/// lines spans the width and runs along the road, an own one runs along it at the floors' scale, a ready one
+/// with no direction lies on the map's grid.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Lay {
+    /// One tile, along the road and across it, in units.
+    pub size: [f64; 2],
+    /// Degrees.
+    pub turn: f64,
+    /// Along the road and across it, in units.
+    pub shift: [f64; 2],
+    /// One tile spans the part's width (only where the texture runs along the road).
+    pub fit: Option<bool>,
+    /// The texture runs along the road and turns with its bends; otherwise it lies on the map's grid.
+    pub along: Option<bool>,
+}
+
+pub const TILE: std::ops::RangeInclusive<f64> = 4.0..=4096.0;
+pub const SHIFT: std::ops::RangeInclusive<f64> = -2048.0..=2048.0;
+pub const LIFT_RANGE: std::ops::RangeInclusive<f64> = 1.0..=48.0;
+pub const EASE: std::ops::RangeInclusive<f64> = 32.0..=1024.0;
+pub const RIM_WIDTH: std::ops::RangeInclusive<f64> = 4.0..=256.0;
+pub const KERB_RISE: std::ops::RangeInclusive<f64> = 1.0..=48.0;
+/// How far a shoulder's outer edge sits under its inner one.
+pub const SHOULDER_DROP: std::ops::RangeInclusive<f64> = 0.0..=32.0;
+pub const BAND_GAP: std::ops::RangeInclusive<f64> = 0.0..=512.0;
+
+impl Lay {
+    fn text(&self) -> String {
+        let b = |x: Option<bool>| match x {
+            None => "-",
+            Some(true) => "1",
+            Some(false) => "0",
+        };
+        format!("{} {} {} {} {} {} {}", num(self.size[0]), num(self.size[1]), num(self.turn), num(self.shift[0]), num(self.shift[1]), b(self.fit), b(self.along))
+    }
+
+    fn parse(s: &str) -> Option<Lay> {
+        let v: Vec<&str> = s.split_whitespace().collect();
+        if v.len() < 7 {
+            return None;
+        }
+        let f = |i: usize| v[i].parse::<f64>().ok().filter(|x| x.is_finite());
+        let b = |i: usize| match v[i] {
+            "1" => Some(true),
+            "0" => Some(false),
+            _ => None,
+        };
+        Some(Lay { size: [f(0)?, f(1)?], turn: f(2)?, shift: [f(3)?, f(4)?], fit: b(5), along: b(6) }.clamped())
+    }
+
+    /// Inside the ranges the panel offers; a size under the smallest tile is «the part's own».
+    pub fn clamped(mut self) -> Lay {
+        for s in &mut self.size {
+            *s = if *s <= 0.0 { 0.0 } else { s.clamp(*TILE.start(), *TILE.end()) };
+        }
+        self.turn = self.turn.rem_euclid(360.0);
+        for s in &mut self.shift {
+            *s = s.clamp(*SHIFT.start(), *SHIFT.end());
+        }
+        self
+    }
+}
+
+/// One side's kerb or shoulder size where it is not the kind's own: width, and the kerb's height over the road
+/// or how far the shoulder's outer edge drops.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Rim {
+    pub width: Option<f64>,
+    pub height: Option<f64>,
+}
+
+/// A road's settings past its surface, edge kind and own materials. The defaults lay a road as it always was,
+/// so an old record reads back to the same road.
+#[derive(Clone, Debug, PartialEq)]
+pub struct More {
+    /// The top over the ground.
+    pub lift: f64,
+    /// How far beside the road the levelled ground eases back into the slope; None: from the ground's grid.
+    pub ease: Option<f64>,
+    /// The right side's edge kind; None: the right side is the left one in everything (kind, size, material,
+    /// texture).
+    pub right: Option<usize>,
+    /// Left and right.
+    pub rim: [Rim; 2],
+    /// By part: `road`, `edge`, `edge_r`.
+    pub lay: std::collections::BTreeMap<String, Lay>,
+    /// Which part each of the record's pieces is, in the record's order of pieces: runs of (part, how many).
+    pub parts: Vec<(Part, usize)>,
+    /// Entries a newer editor wrote that this one does not know: carried over unchanged.
+    pub extra: Vec<(String, String)>,
+    /// Parts drawn in on the inside of a bend too tight for their width at the last build.
+    pub tight: Vec<Part>,
+    /// The settings were written for other pieces than the record now lists: an editor that does not know them
+    /// laid the road again, so they are not what is in the map and were left at their defaults.
+    pub stale: bool,
+}
+
+impl Default for More {
+    fn default() -> Self {
+        More { lift: LIFT, ease: None, right: None, rim: [Rim::default(); 2], lay: Default::default(), parts: Vec::new(), extra: Vec::new(), tight: Vec::new(), stale: false }
+    }
+}
+
+/// What part of its road a piece is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Part {
+    Road,
+    /// Both sides, or the left one when the sides differ.
+    Edge,
+    EdgeR,
+    /// By the band's id.
+    Band(u32),
+}
+
+impl Part {
+    fn code(self) -> String {
+        match self {
+            Part::Road => "r".into(),
+            Part::Edge => "e".into(),
+            Part::EdgeR => "E".into(),
+            Part::Band(id) => format!("b{id}"),
+        }
+    }
+
+    fn parse(s: &str) -> Option<Part> {
+        match s {
+            "r" => Some(Part::Road),
+            "e" => Some(Part::Edge),
+            "E" => Some(Part::EdgeR),
+            _ => s.strip_prefix('b')?.parse().ok().map(Part::Band),
+        }
+    }
+}
+
+/// A short check of the record's piece list: settings written with one list and read with another were not laid by
+/// this editor. FNV-1a.
+pub fn ids_mark(ids_text: &str) -> String {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in ids_text.bytes().filter(|b| !b.is_ascii_whitespace()) {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    format!("{h:08x}")
+}
+
+/// A material's name in a record value: the characters that split the record (`; : = % ,`) are written as `%XX`.
+pub fn enc(name: &str) -> String {
+    let mut o = String::with_capacity(name.len());
+    for c in name.chars() {
+        match c {
+            ';' | ':' | '=' | '%' | ',' => o.push_str(&format!("%{:02X}", c as u32)),
+            _ => o.push(c),
+        }
+    }
+    o
+}
+
+/// [`enc`] read back; an older record has no `%` codes and reads as it is.
+pub fn dec(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    let mut it = s.char_indices();
+    while let Some((i, c)) = it.next() {
+        if c == '%' {
+            if let Some(ch) = s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok()).map(char::from).filter(|ch| matches!(ch, ';' | ':' | '=' | '%' | ',')) {
+                o.push(ch);
+                it.next();
+                it.next();
+                continue;
+            }
+        }
+        o.push(c);
+    }
+    o
+}
+
+impl More {
+    pub fn lay(&self, part: &str) -> Lay {
+        self.lay.get(part).copied().unwrap_or_default()
+    }
+
+    pub fn set_lay(&mut self, part: &str, l: Lay) {
+        let l = l.clamped();
+        if l == Lay::default() {
+            self.lay.remove(part);
+        } else {
+            self.lay.insert(part.to_string(), l);
+        }
+    }
+}
+
+/// The record's text of `more` and of the bands' gaps and textures: `lift=6;lay.road=…;b3=L:48:8:;b3.gap=8;…`.
+/// Only what differs from the defaults is written, with `ids=` the check of `ids_text`, the record's piece list it
+/// was laid with; a road laid the old way writes nothing. A band is named by its id and its entry in `rh_bands`, so
+/// a band taken away by an editor that does not know the ids leaves the others their settings.
+pub fn more_text(m: &More, bands: &[Band], ids_text: &str) -> String {
+    let mut v: Vec<String> = Vec::new();
+    if (m.lift - LIFT).abs() > 1e-6 {
+        v.push(format!("lift={}", num(m.lift)));
+    }
+    if let Some(e) = m.ease {
+        v.push(format!("ease={}", num(e)));
+    }
+    if let Some(r) = m.right {
+        v.push(format!("right={r}"));
+    }
+    for (k, side) in ["l", "r"].iter().enumerate() {
+        if let Some(w) = m.rim[k].width {
+            v.push(format!("{side}w={}", num(w)));
+        }
+        if let Some(h) = m.rim[k].height {
+            v.push(format!("{side}h={}", num(h)));
+        }
+    }
+    for (part, l) in &m.lay {
+        v.push(format!("lay.{part}={}", l.text()));
+    }
+    // the bands' ids in their order, unless they are simply 1, 2, 3…
+    if bands.iter().enumerate().any(|(k, b)| b.id != 0 && b.id != k as u32 + 1) || bands.iter().any(|b| b.gap > 0.0 || b.lay != Lay::default()) {
+        v.push(format!("bands={}", bands.iter().map(|b| b.id.to_string()).collect::<Vec<_>>().join(",")));
+    }
+    for b in bands.iter().filter(|b| b.gap > 0.0 || b.lay != Lay::default()) {
+        if b.gap > 0.0 {
+            v.push(format!("b{}.gap={}", b.id, num(b.gap)));
+        }
+        if b.lay != Lay::default() {
+            v.push(format!("b{}.lay={}", b.id, b.lay.text()));
+        }
+    }
+    if !m.tight.is_empty() {
+        v.push(format!("tight={}", m.tight.iter().map(|p| p.code()).collect::<Vec<_>>().join(",")));
+    }
+    for (k, x) in &m.extra {
+        v.push(format!("{k}={x}"));
+    }
+    // a road of only the surface needs no list of parts
+    if v.is_empty() && m.parts.iter().all(|(p, _)| *p == Part::Road) {
+        return String::new();
+    }
+    if !m.parts.is_empty() {
+        v.push(format!("parts={}", m.parts.iter().map(|(p, n)| format!("{}:{n}", p.code())).collect::<Vec<_>>().join(",")));
+    }
+    v.push(format!("ids={}", ids_mark(ids_text)));
+    v.iter().map(|x| format!("{x};")).collect()
+}
+
+/// [`more_text`] read back for the record whose piece list is `ids_text`; the bands get their ids and their gaps
+/// and textures. Anything not understood is left at its default; an entry this editor does not know is kept.
+pub fn parse_more(s: &str, bands: &mut [Band], ids_text: &str) -> More {
+    let mut m = More::default();
+    let kv: Vec<(&str, &str)> = s.split(';').filter_map(|x| x.split_once('=')).map(|(k, v)| (k.trim(), v.trim())).collect();
+    if kv.iter().any(|(k, v)| *k == "ids" && *v != ids_mark(ids_text)) {
+        m.stale = true;
+        for (k, b) in bands.iter_mut().enumerate() {
+            b.id = k as u32 + 1;
+        }
+        return m;
+    }
+    // the bands' ids by their order; a list that does not fit the bands (another editor added or took one) is
+    // not trusted, and neither are the settings under those ids
+    let listed: Option<Vec<u32>> = kv.iter().find(|(k, _)| *k == "bands").map(|(_, v)| v.split(',').filter_map(|x| x.trim().parse().ok()).collect());
+    let fits = listed.as_ref().is_some_and(|l| l.len() == bands.len() && l.iter().collect::<std::collections::BTreeSet<_>>().len() == l.len() && !l.contains(&0));
+    for (k, b) in bands.iter_mut().enumerate() {
+        b.id = if fits { listed.as_ref().unwrap()[k] } else { k as u32 + 1 };
+    }
+    let mixed = listed.is_some() && !fits;
+    // before the list the first version named bands by their place
+    let old_style = listed.is_none();
+    for (k, v) in kv {
+        let f = || v.parse::<f64>().ok().filter(|x| x.is_finite());
+        match k {
+            "lift" => m.lift = f().map_or(LIFT, |x| x.clamp(*LIFT_RANGE.start(), *LIFT_RANGE.end())),
+            "ease" => m.ease = f().map(|x| x.clamp(*EASE.start(), *EASE.end())),
+            "right" => m.right = v.parse::<usize>().ok().map(|x| x.min(EDGES.len() - 1)),
+            "lw" => m.rim[0].width = f(),
+            "lh" => m.rim[0].height = f(),
+            "rw" => m.rim[1].width = f(),
+            "rh" => m.rim[1].height = f(),
+            "ids" | "bands" => {}
+            "tight" => m.tight = v.split(',').filter_map(Part::parse).collect(),
+            "parts" => m.parts = v.split(',').filter_map(|x| x.split_once(':')).filter_map(|(p, n)| Some((Part::parse(p)?, n.parse().ok()?))).collect(),
+            _ => {
+                if let Some(part) = k.strip_prefix("lay.") {
+                    if !matches!(part, "road" | "edge" | "edge_r") {
+                        m.extra.push((k.to_string(), v.to_string()));
+                    } else if let Some(l) = Lay::parse(v) {
+                        m.set_lay(part, l);
+                    }
+                } else if let Some((b, what)) = k.strip_prefix('b').and_then(|x| x.split_once('.')) {
+                    // the first version named bands by their place in the list
+                    let band = match b.parse::<u32>() {
+                        _ if mixed => None,
+                        Ok(i) if old_style => bands.get_mut(i as usize),
+                        Ok(id) => bands.iter_mut().find(|x| x.id == id),
+                        Err(_) => None,
+                    };
+                    let Some(band) = band else { continue };
+                    match what {
+                        "gap" => band.gap = f().map_or(0.0, |x| x.clamp(*BAND_GAP.start(), *BAND_GAP.end())),
+                        "lay" => band.lay = Lay::parse(v).unwrap_or_default(),
+                        _ => {}
+                    }
+                } else if !k.strip_prefix('b').is_some_and(|x| x.parse::<u32>().is_ok()) {
+                    m.extra.push((k.to_string(), v.to_string()));
+                }
+            }
+        }
+    }
+    m
+}
+
+/// A kerb or shoulder as it is laid: its kind, width, the top's rise over the road at its inner and outer edge,
+/// its material (`None`: the kind's ready one) and how its texture lies.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SideOf<'a> {
+    pub kind: usize,
+    pub width: f64,
+    pub rise: [f64; 2],
+    pub mat: Option<&'a str>,
+    pub lay: Lay,
+    /// The part's name in the record: `edge` or `edge_r`.
+    pub part: &'static str,
+}
+
+/// Everything a road is laid from.
+#[derive(Clone, Copy)]
+pub struct Cfg<'a> {
+    pub surface: usize,
+    pub edge: usize,
+    pub own: Own<'a>,
+    pub more: &'a More,
+    pub bands: &'a [Band],
+}
+
+impl<'a> Cfg<'a> {
+    /// Both sides alike: the right side reads the left one's settings.
+    pub fn same(&self) -> bool {
+        self.more.right.is_none()
+    }
+
+    /// The left or right kerb or shoulder, if that side has one.
+    pub fn side(&self, right: bool) -> Option<SideOf<'a>> {
+        let apart = right && !self.same();
+        let kind = if right { self.more.right.unwrap_or(self.edge) } else { self.edge }.min(EDGES.len() - 1);
+        let e = &EDGES[kind];
+        if e.width <= 0.0 {
+            return None;
+        }
+        let rim = self.more.rim[apart as usize];
+        let width = rim.width.unwrap_or(e.width).clamp(*RIM_WIDTH.start(), *RIM_WIDTH.end());
+        let rise = if e.rise > 0.0 {
+            let h = rim.height.unwrap_or(e.rise).clamp(*KERB_RISE.start(), *KERB_RISE.end());
+            [h, h]
+        } else {
+            let d = rim.height.unwrap_or(0.0).clamp(*SHOULDER_DROP.start(), *SHOULDER_DROP.end());
+            [e.rise, e.rise - d]
+        };
+        let part = if apart { "edge_r" } else { "edge" };
+        Some(SideOf { kind, width, rise, mat: if apart { self.own.edge_r } else { self.own.edge }, lay: self.more.lay(part), part })
+    }
+
+    /// How far the wider kerb or shoulder reaches past the surface: the levelled ground takes it in.
+    pub fn reach(&self) -> f64 {
+        [false, true].iter().filter_map(|r| self.side(*r)).map(|s| s.width).fold(0.0, f64::max)
+    }
+
+    /// The surface's material, whether one tile spans the width by default and whether it runs along the road.
+    pub fn surface_look(&self) -> (&'static str, bool, bool) {
+        match self.own.road {
+            Some(m) => (intern(m), crate::content::library::note_of(m).is_some_and(|x| x.fit), true),
+            None => {
+                let s = &SURFACES[self.surface.min(SURFACES.len() - 1)];
+                (s.mat, s.fit, s.fit)
+            }
+        }
+    }
+
+    /// A side's material: its own, or the ready one of its kind.
+    pub fn side_mat(&self, s: &SideOf) -> &'static str {
+        s.mat.map_or_else(|| edge_default(self.surface, s.kind), intern)
+    }
 }
 
 pub const WIDTH: std::ops::RangeInclusive<f64> = 96.0..=1024.0;
@@ -80,10 +480,8 @@ pub const DEFAULT_WIDTH: f64 = 192.0;
 pub const LIFT: f64 = 3.0;
 /// On terrain the brushes reach this far under the ground, so no gap opens over a crest.
 pub const BURY: f64 = 16.0;
-/// Texels across a fitted texture (the asphalt is 512 wide).
-const TEX: f64 = 512.0;
-/// Units per texel for the other textures, as the game's floors are made.
-const SCALE: f64 = 0.25;
+/// Units per texel for the textures that are not stretched, as the game's floors are made.
+pub const SCALE: f64 = 0.25;
 /// A straight piece may leave the curve by this much in plan and in height, and be this long at most.
 const TOL_XY: f64 = 3.0;
 const TOL_Z: f64 = 0.75;
@@ -239,8 +637,9 @@ pub struct Piece {
     pub shows: Vec<bool>,
     pub mat: &'static str,
     pub bottom: f64,
-    /// The top over the ground it is laid on.
+    /// The top over the ground it is laid on, at its inner edge: the ground under a sloped shoulder slopes with it.
     pub lift: f64,
+    pub part: Part,
 }
 
 /// Corners land on quarter units: two pieces meeting at a corner then name it with the same numbers.
@@ -295,7 +694,7 @@ fn plane(p: [V3; 3]) -> Option<[f64; 3]> {
 
 /// The polygon `corners` (counter-clockwise, with texture coordinates and edge flags) as one piece, when it is
 /// convex, flat within `fit.flat` and mapped within [`MERGE_UV`]; corners in a straight line are dropped.
-fn merged(corners: &[(V3, [f64; 2], bool)], mat: &'static str, bottom_off: f64, lift: f64, fit: Fit) -> Option<Piece> {
+fn merged(corners: &[(V3, [f64; 2], bool)], mat: &'static str, bottom_off: f64, lift: f64, fit: Fit, part: Part) -> Option<Piece> {
     let mut c: Vec<(V3, [f64; 2], bool)> = Vec::with_capacity(corners.len());
     for x in corners {
         if c.last().is_none_or(|l: &(V3, [f64; 2], bool)| (l.0[0] - x.0[0]).abs() > 0.01 || (l.0[1] - x.0[1]).abs() > 0.01) {
@@ -352,25 +751,56 @@ fn merged(corners: &[(V3, [f64; 2], bool)], mat: &'static str, bottom_off: f64, 
     // the top is the plane through the spine; the other corners are where it passes over them
     let p: Vec<V3> = p.iter().map(|v| [v[0], v[1], pl[0] * v[0] + pl[1] * v[1] + pl[2]]).collect();
     let low = p.iter().map(|v| v[2]).fold(f64::MAX, f64::min);
-    Some(Piece { p, uv: c.iter().map(|x| x.1).collect(), shows: c.iter().map(|x| x.2).collect(), mat, bottom: low - bottom_off, lift })
+    Some(Piece { p, uv: c.iter().map(|x| x.1).collect(), shows: c.iter().map(|x| x.2).collect(), mat, bottom: low - bottom_off, lift, part })
+}
+
+/// How far a line may lie from the middle on each side of every cross-section, left then right: on the inside of
+/// a bend no further than most of its radius, or the line would run backwards.
+fn room(st: &[Station]) -> Vec<[f64; 2]> {
+    let n = st.len();
+    let mut out = vec![[f64::MAX; 2]; n];
+    for i in 0..n.saturating_sub(1) {
+        let (a, b) = (&st[i], &st[i + 1]);
+        let turn = (a.t[0] * b.t[1] - a.t[1] * b.t[0]).atan2(a.t[0] * b.t[0] + a.t[1] * b.t[1]);
+        if turn.abs() < 1e-4 {
+            continue;
+        }
+        let chord = ((b.c[0] - a.c[0]).powi(2) + (b.c[1] - a.c[1]).powi(2)).sqrt();
+        let r = chord / (2.0 * (turn.abs() / 2.0).sin()) * 0.95;
+        let side = if turn > 0.0 { 0 } else { 1 };
+        out[i][side] = out[i][side].min(r);
+        out[i + 1][side] = out[i + 1][side].min(r);
+    }
+    out
 }
 
 /// The band between offsets `a` and `b` from the middle (each `f` half widths plus `k` units, left
-/// positive; `a` right of `b`), its top `rise` over the road's top: triangles, joined into longer pieces where
-/// they lie in one plane. `uv` maps a corner from its offset, its cross-section, its place and how far its own
-/// line has run from the start.
-fn strip(st: &[Station], a: (f64, f64), b: (f64, f64), rise: f64, mat: &'static str, uv: &dyn Fn(f64, &Station, V3, f64) -> [f64; 2], fit: Fit, out: &mut Vec<Piece>) {
+/// positive; `a` right of `b`), its top `base` over the ground and `rise` over the road's top at `a` and at `b`:
+/// triangles, joined into longer pieces where they lie in one plane. `uv` maps a corner from its offset, its
+/// cross-section, its place and how far its own line has run from the start. `tight` is set where the inside of a
+/// bend is too tight for the band and it was drawn in there.
+#[allow(clippy::too_many_arguments)]
+fn strip(st: &[Station], a: (f64, f64), b: (f64, f64), rise: [f64; 2], base: f64, mat: &'static str, uv: &dyn Fn(f64, &Station, V3, f64) -> [f64; 2], fit: Fit, part: Part, tight: &mut bool, out: &mut Vec<Piece>) {
     let n = st.len();
     if n < 2 {
         return;
     }
-    // a line beside the middle; on the inside of a bend tighter than the offset it would run backwards, so
-    // it stops there until the bend lets it go on
-    let line = |f: f64, k: f64| -> Vec<(V3, f64, f64)> {
+    // over the ground by as much at every corner: the ground under a sloped top slopes with it, and the brush
+    // reaches down to it
+    let lift = base + rise[0].max(rise[1]);
+    let thick = lift.max(2.0);
+    let room = room(st);
+    // a line beside the middle; on the inside of a bend it is drawn in to the bend's radius, and should it still
+    // run backwards it stops there until the bend lets it go on
+    let line = |f: f64, k: f64, rise: f64, tight: &mut bool| -> Vec<(V3, f64, f64)> {
         let mut out: Vec<(V3, f64, f64)> = Vec::with_capacity(n);
         for (i, x) in st.iter().enumerate() {
-            let off = f * x.half + k;
-            let p = [q(x.c[0] - x.t[1] * off), q(x.c[1] + x.t[0] * off), q(x.c[2] + LIFT + rise)];
+            let want = f * x.half + k;
+            let off = want.clamp(-room[i][1], room[i][0]);
+            if (off - want).abs() > 1.0 {
+                *tight = true;
+            }
+            let p = [q(x.c[0] - x.t[1] * off), q(x.c[1] + x.t[0] * off), q(x.c[2] + base + rise)];
             match out.last() {
                 Some(&(l, _, run)) if i > 0 && (p[0] - l[0]) * x.t[0] + (p[1] - l[1]) * x.t[1] <= 0.5 => out.push((l, off, run)),
                 Some(&(l, _, run)) => out.push((p, off, run + ((p[0] - l[0]).powi(2) + (p[1] - l[1]).powi(2)).sqrt())),
@@ -379,26 +809,42 @@ fn strip(st: &[Station], a: (f64, f64), b: (f64, f64), rise: f64, mat: &'static 
         }
         out
     };
-    let (la, lb) = (line(a.0, a.1), line(b.0, b.1));
+    let (la, lb) = (line(a.0, a.1, rise[0], tight), line(b.0, b.1, rise[1], tight));
     let area = |t: [V3; 3]| cross2(t[0], t[1], t[2]) / 2.0;
     let bury = |i: usize| if st[i].soft || st[i + 1].soft { BURY } else { 0.0 };
     let corner = |p: (V3, f64, f64), x: &Station| (p.0, uv(p.1, x, p.0, p.2));
     // each segment's two triangles; None where the segment folds and is left out
     let mut segs: Vec<Option<Vec<Piece>>> = Vec::with_capacity(n - 1);
-    for i in 0..n - 1 {
+    // an edge or band the bend leaves almost no room for would only be a sliver bunched up there: it is left out,
+    // and the pieces on either side show their ends. The surface is never left out.
+    let lost = |k: usize| {
+        let want = ((a.0 - b.0) * st[k].half + (a.1 - b.1)).abs();
+        let have = ((la[k].0[0] - lb[k].0[0]).powi(2) + (la[k].0[1] - lb[k].0[1]).powi(2)).sqrt();
+        part != Part::Road && want > 1.0 && have < (want * 0.1).max(2.0)
+    };
+    let ok = |w: &[([(V3, [f64; 2]); 3], [bool; 3]); 2]| {
+        let ar: Vec<f64> = w.iter().map(|(t, _)| area([t[0].0, t[1].0, t[2].0])).collect();
+        ar.iter().all(|x| *x > 4.0 || x.abs() <= 4.0) && ar.iter().any(|x| *x > 4.0)
+    };
+    let quad = |i: usize, start: bool, end: bool| {
         let (x0, x1) = (&st[i], &st[i + 1]);
         let (pa, pb, pc, pd) = (corner(la[i], x0), corner(la[i + 1], x1), corner(lb[i + 1], x1), corner(lb[i], x0));
-        let (start, end) = (i == 0, i + 2 == n);
         // two ways to split the quad: the diagonal a–c, or b–d when that one folds
         let ways: [[([(V3, [f64; 2]); 3], [bool; 3]); 2]; 2] = [
             [([pa, pb, pc], [true, end, false]), ([pa, pc, pd], [false, true, start])],
             [([pa, pb, pd], [true, false, start]), ([pb, pc, pd], [end, true, false])],
         ];
-        let ok = |w: &[([(V3, [f64; 2]); 3], [bool; 3]); 2]| {
-            let ar: Vec<f64> = w.iter().map(|(t, _)| area([t[0].0, t[1].0, t[2].0])).collect();
-            ar.iter().all(|x| *x > 4.0 || x.abs() <= 4.0) && ar.iter().any(|x| *x > 4.0)
-        };
-        let Some(way) = ways.iter().find(|w| ok(w)) else {
+        ways.into_iter().find(|w| ok(w))
+    };
+    let gone: Vec<bool> = (0..n - 1).map(|i| lost(i) || lost(i + 1) || quad(i, false, false).is_none()).collect();
+    let open_start = |i: usize| i == 0 || gone[i - 1];
+    let open_end = |i: usize| i + 2 == n || gone[i + 1];
+    for i in 0..n - 1 {
+        if gone[i] {
+            segs.push(None);
+            continue;
+        }
+        let Some(way) = quad(i, open_start(i), open_end(i)) else {
             segs.push(None);
             continue;
         };
@@ -409,7 +855,7 @@ fn strip(st: &[Station], a: (f64, f64), b: (f64, f64), rise: f64, mat: &'static 
                 continue;
             }
             let low = p.iter().map(|v| v[2]).fold(f64::MAX, f64::min);
-            two.push(Piece { p: p.to_vec(), uv: vec![t[0].1, t[1].1, t[2].1], shows: shows.to_vec(), mat, bottom: low - LIFT - rise - bury(i), lift: LIFT + rise });
+            two.push(Piece { p: p.to_vec(), uv: vec![t[0].1, t[1].1, t[2].1], shows: shows.to_vec(), mat, bottom: low - thick - bury(i), lift, part });
         }
         segs.push(Some(two));
     }
@@ -421,17 +867,17 @@ fn strip(st: &[Station], a: (f64, f64), b: (f64, f64), rise: f64, mat: &'static 
         let mut c: Vec<(V3, [f64; 2], bool)> = Vec::with_capacity(2 * (j - i + 2));
         for k in i..=j + 1 {
             // the edge from this corner on: along the side, or across the end
-            let shows = if k <= j { true } else { j + 2 == n };
+            let shows = if k <= j { true } else { open_end(j) };
             let x = corner(la[k], &st[k]);
             c.push((x.0, x.1, shows));
         }
         for k in (i..=j + 1).rev() {
-            let shows = if k > i { true } else { i == 0 };
+            let shows = if k > i { true } else { open_start(i) };
             let x = corner(lb[k], &st[k]);
             c.push((x.0, x.1, shows));
         }
         let b = (i..=j).map(bury).fold(0.0, f64::max);
-        merged(&c, mat, LIFT + rise + b, LIFT + rise, fit)
+        merged(&c, mat, thick + b, lift, fit, part)
     };
     let mut i = 0;
     while i < n - 1 {
@@ -459,59 +905,194 @@ fn strip(st: &[Station], a: (f64, f64), b: (f64, f64), rise: f64, mat: &'static 
     }
 }
 
-/// The road's brushes: the surface `surface` across the road and, when `edge` asks, a kerb or shoulder strip
-/// on each side.
-pub fn tris(st: &[Station], surface: usize, edge: usize) -> Vec<Piece> {
-    tris_own(st, surface, edge, Own::default())
+/// Whether the surface runs whole from end to end: the middle line lies on it all the way.
+pub fn surface_whole(st: &[Station], pieces: &[Piece]) -> bool {
+    let road: Vec<&Piece> = pieces.iter().filter(|t| t.part == Part::Road).collect();
+    st.windows(2).all(|w| {
+        let m = [(w[0].c[0] + w[1].c[0]) / 2.0, (w[0].c[1] + w[1].c[1]) / 2.0];
+        road.iter().any(|t| covers(&t.p, m))
+    })
 }
 
-/// The same with the road's own materials. An own material is laid along the road at the floors' scale, so
-/// it turns with every bend as the painted asphalt does; one marked to fit a whole face spans the width.
-pub fn tris_own(st: &[Station], surface: usize, edge: usize, own: Own) -> Vec<Piece> {
-    let preset = &SURFACES[surface.min(SURFACES.len() - 1)];
-    let own_fit = own.road.is_some_and(|m| crate::content::library::note_of(m).is_some_and(|x| x.fit));
-    let own_sf = own.road.map(|m| Surface { code: "own", name: "", mat: intern(m), fit: own_fit });
-    let sf = own_sf.as_ref().unwrap_or(preset);
-    let along_own = |off: f64, _: &Station, _: V3, run: f64| [off / SCALE, run / SCALE];
-    let mut out = Vec::new();
-    let mean_half = st.iter().map(|x| x.half).sum::<f64>() / st.len().max(1) as f64;
-    // a texture with no painted lines is laid on the map's grid: it shows no direction, and a mapping that is
-    // the same for every piece lets a piece join its neighbours across a bend
-    let world = |_: f64, _: &Station, p: V3, _: f64| [p[0] / SCALE, -p[1] / SCALE];
-    if sf.fit {
-        // the painted lines sit at the same place across the texture whatever the width: across is a share of
-        // the width; along keeps the tile square at the mean width. Along goes by each edge's own length, so in
-        // a bend the outer edge runs ahead of the inner one: a segment's two edges are then parallel and its four
-        // corners lie on one mapping, the segment is one piece and not two triangles, and every dash keeps its
-        // spacing along its own line
-        let along = TEX / (2.0 * mean_half.max(1.0));
-        out.reserve(st.len() * 2);
-        strip(st, (-1.0, 0.0), (1.0, 0.0), 0.0, sf.mat, &|off, x, _, run| [(off / x.half.max(1.0) + 1.0) / 2.0 * TEX, run * along], ROAD_FIT, &mut out);
-    } else if own.road.is_some() {
-        strip(st, (-1.0, 0.0), (1.0, 0.0), 0.0, sf.mat, &along_own, ROAD_FIT, &mut out);
-    } else {
-        strip(st, (-1.0, 0.0), (1.0, 0.0), 0.0, sf.mat, &world, ROAD_FIT, &mut out);
+/// Whether the convex outline `p` (from above, either way round) holds `q`.
+fn covers(p: &[V3], q: [f64; 2]) -> bool {
+    let n = p.len();
+    let (mut pos, mut neg) = (false, false);
+    for i in 0..n {
+        let (a, b) = (p[i], p[(i + 1) % n]);
+        let c = (b[0] - a[0]) * (q[1] - a[1]) - (b[1] - a[1]) * (q[0] - a[0]);
+        pos |= c > 1e-6;
+        neg |= c < -1e-6;
     }
-    if let Some(e) = EDGES.get(edge).filter(|e| e.width > 0.0) {
-        let (mat, uv): (&'static str, &dyn Fn(f64, &Station, V3, f64) -> [f64; 2]) = match own.edge {
-            Some(m) => (intern(m), &along_own),
-            None => (edge_default(surface, edge), &world),
+    !(pos && neg)
+}
+
+/// The road's brushes with the ready materials and nothing set: the surface `surface` across the road and,
+/// when `edge` asks, a kerb or shoulder strip on each side.
+#[cfg(test)]
+pub fn tris(st: &[Station], surface: usize, edge: usize) -> Vec<Piece> {
+    let more = More::default();
+    build(st, &Cfg { surface, edge, own: Own::default(), more: &more, bands: &[] }, &|_| [512.0, 512.0]).0
+}
+
+/// Where a corner's texture coordinate (texels) comes from, for a part laid between offsets `a` and `b`, as wide
+/// as `wide` on the mean, its texture `tex` texels.
+///
+/// Along the road the coordinate goes by how far the corner's own line has run, so in a bend the outer edge
+/// runs ahead of the inner one: a segment's two edges are then parallel and its four corners lie on one
+/// mapping, and painted dashes keep their spacing along their line. Stretched over the width, across is a share
+/// of the width wherever the road widens. On the map's grid every piece has the same mapping, so a piece joins
+/// its neighbours across a bend: the cheapest way for a texture that shows no direction.
+fn mapper(lay: Lay, fit: bool, along: bool, tex: [f64; 2], wide: f64, a: (f64, f64), b: (f64, f64)) -> impl Fn(f64, &Station, V3, f64) -> [f64; 2] {
+    let fit = fit && along;
+    let wide = wide.max(1.0);
+    let tex = tex_for(lay, fit, tex);
+    let turn = turn_for(lay, fit);
+    let [length, across] = tile(lay, fit, tex, wide);
+    let (sin, cos) = turn.to_radians().sin_cos();
+    move |off, x, p, run| {
+        let (l, c) = if along {
+            let c = if fit {
+                let (oa, ob) = (a.0 * x.half + a.1, b.0 * x.half + b.1);
+                (off - oa) / (ob - oa).max(1e-9) * wide
+            } else {
+                off
+            };
+            (run, c)
+        } else {
+            (-p[1], p[0])
         };
-        strip(st, (-1.0, -e.width), (-1.0, 0.0), e.rise, mat, uv, EDGE_FIT, &mut out);
-        strip(st, (1.0, 0.0), (1.0, e.width), e.rise, mat, uv, EDGE_FIT, &mut out);
+        let (l, c) = (l + lay.shift[0], c + lay.shift[1]);
+        let (u, v) = (c * cos - l * sin, c * sin + l * cos);
+        [u / across * tex[0], v / length * tex[1]]
     }
-    out
+}
+
+/// The texture size a part is laid by. One stretched over the width and never laid by hand keeps the size every
+/// road had before textures could be laid: 512 square, so an old road looks as it did.
+pub fn tex_for(lay: Lay, fit: bool, tex: [f64; 2]) -> [f64; 2] {
+    if fit && lay == Lay::default() { [512.0, 512.0] } else { tex }
+}
+
+/// The turn a part is laid at: stretched over the width only a quarter turn keeps one tile across.
+pub fn turn_for(lay: Lay, fit: bool) -> f64 {
+    if fit { (lay.turn / 90.0).round().rem_euclid(4.0) * 90.0 } else { lay.turn }
+}
+
+/// One tile's size, as the texture's own length (its v) and width (its u), in units, of a part `wide` units wide
+/// whose texture is `tex` texels: as set, or stretched over the width, or at the floors' scale. Stretched over the
+/// width and turned a quarter, the texture's length lies across and fills the width.
+pub fn tile(lay: Lay, fit: bool, tex: [f64; 2], wide: f64) -> [f64; 2] {
+    let wide = wide.max(1.0);
+    if fit {
+        let aspect = tex[1] / tex[0].max(1.0);
+        let set = (lay.size[0] > 0.0).then_some(lay.size[0]);
+        return if (turn_for(lay, fit) / 90.0) as i64 % 2 == 1 { [wide, set.unwrap_or(wide / aspect.max(1e-6))] } else { [set.unwrap_or(wide * aspect), wide] };
+    }
+    let across = if lay.size[1] > 0.0 { lay.size[1] } else { tex[0] * SCALE };
+    let length = if lay.size[0] > 0.0 { lay.size[0] } else { tex[1] * SCALE };
+    [length, across]
+}
+
+/// One tile's size along the road and across it, as the card shows it.
+pub fn tile_on_road(lay: Lay, fit: bool, tex: [f64; 2], wide: f64) -> [f64; 2] {
+    let t = tile(lay, fit, tex_for(lay, fit, tex), wide);
+    if fit && (turn_for(lay, fit) / 90.0) as i64 % 2 == 1 { [t[1], t[0]] } else { t }
+}
+
+/// One part: the band between `a` and `b`, laid with `lay` over the part's own way (`fit`, `along`).
+#[allow(clippy::too_many_arguments)]
+fn part(st: &[Station], a: (f64, f64), b: (f64, f64), rise: [f64; 2], base: f64, mat: &'static str, lay: Lay, fit: bool, along: bool, tex: [f64; 2], how: Fit, which: Part, tight: &mut bool, out: &mut Vec<Piece>) {
+    if st.len() < 2 {
+        return;
+    }
+    let wide = st.iter().map(|x| (b.0 - a.0) * x.half + (b.1 - a.1)).sum::<f64>() / st.len() as f64;
+    let uv = mapper(lay, lay.fit.unwrap_or(fit), lay.along.unwrap_or(along), tex, wide, a, b);
+    strip(st, a, b, rise, base, mat, &uv, how, which, tight, out);
+}
+
+/// The road's brushes: the surface, a kerb or shoulder on each side that has one, and the bands outward from
+/// them. `tex` gives a material's texture size in texels. Also the parts drawn in on the inside of a bend too tight
+/// for them.
+pub fn build(st: &[Station], c: &Cfg, tex: &dyn Fn(&str) -> [f64; 2]) -> (Vec<Piece>, Vec<Part>) {
+    let mut out = Vec::with_capacity(st.len() * 2);
+    let mut tight: Vec<Part> = Vec::new();
+    let base = c.more.lift.clamp(*LIFT_RANGE.start(), *LIFT_RANGE.end());
+    let (mat, fit, along) = c.surface_look();
+    let mut t = false;
+    part(st, (-1.0, 0.0), (1.0, 0.0), [0.0, 0.0], base, mat, c.more.lay("road"), fit, along, tex(mat), ROAD_FIT, Part::Road, &mut t, &mut out);
+    if t {
+        tight.push(Part::Road);
+    }
+    let mut reach = [0.0; 2];
+    for right in [true, false] {
+        let Some(s) = c.side(right) else { continue };
+        let mat = c.side_mat(&s);
+        let w = s.width;
+        // `rise` is inner then outer; the band goes from its right line to its left one
+        let (a, b, rise) = if right { ((-1.0, -w), (-1.0, 0.0), [s.rise[1], s.rise[0]]) } else { ((1.0, 0.0), (1.0, w), s.rise) };
+        let which = if s.part == "edge_r" { Part::EdgeR } else { Part::Edge };
+        let mut t = false;
+        part(st, a, b, rise, base, mat, s.lay, false, s.mat.is_some(), tex(mat), EDGE_FIT, which, &mut t, &mut out);
+        if t && !tight.contains(&which) {
+            tight.push(which);
+        }
+        reach[right as usize] = w;
+    }
+    let (mut l, mut r) = (reach[0], reach[1]);
+    for band in c.bands {
+        let w = band.width.clamp(*BAND_WIDTH.start(), *BAND_WIDTH.end());
+        let rise = band.rise.clamp(*BAND_RISE.start(), *BAND_RISE.end());
+        let gap = band.gap.clamp(*BAND_GAP.start(), *BAND_GAP.end());
+        let mat = band.mat.as_deref().map_or_else(|| band_default(rise), intern);
+        let along = band.mat.is_some();
+        let mut t = false;
+        if band.left {
+            part(st, (1.0, l + gap), (1.0, l + gap + w), [rise, rise], base, mat, band.lay, false, along, tex(mat), EDGE_FIT, Part::Band(band.id), &mut t, &mut out);
+            l += gap + w;
+        } else {
+            part(st, (-1.0, -(r + gap + w)), (-1.0, -(r + gap)), [rise, rise], base, mat, band.lay, false, along, tex(mat), EDGE_FIT, Part::Band(band.id), &mut t, &mut out);
+            r += gap + w;
+        }
+        if t {
+            tight.push(Part::Band(band.id));
+        }
+    }
+    (out, tight)
+}
+
+/// The pieces' parts as runs, the way the record keeps them.
+pub fn runs(pieces: &[Piece]) -> Vec<(Part, usize)> {
+    let mut v: Vec<(Part, usize)> = Vec::new();
+    for p in pieces {
+        match v.last_mut() {
+            Some((q, n)) if *q == p.part => *n += 1,
+            _ => v.push((p.part, 1)),
+        }
+    }
+    v
 }
 
 /// A strip along the road's outer edge, past its kerb or shoulder and any band before it on that side: a
 /// pavement, a barrier, a second lane. `left` as seen going from the first point to the last.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Band {
+    /// Stays with the band while others come and go; 0 before the band is in a road.
+    pub id: u32,
     pub left: bool,
     pub width: f64,
     /// Its top over the road's top.
     pub rise: f64,
     pub mat: Option<String>,
+    /// Free ground between it and what is before it on its side.
+    pub gap: f64,
+    pub lay: Lay,
+}
+
+impl Band {
+    pub fn new(left: bool, width: f64, rise: f64) -> Band {
+        Band { id: 0, left, width, rise, mat: None, gap: 0.0, lay: Lay::default() }
+    }
 }
 
 pub const BAND_WIDTH: std::ops::RangeInclusive<f64> = 8.0..=512.0;
@@ -524,34 +1105,17 @@ pub fn band_default(rise: f64) -> &'static str {
     if rise > 0.5 { KERB_MAT } else { SURFACES[3].mat }
 }
 
-/// The bands' pieces, each side's bands one after another outward from the edge.
-pub fn bands(st: &[Station], edge: usize, list: &[Band], out: &mut Vec<Piece>) {
-    let along_own = |off: f64, _: &Station, _: V3, run: f64| [off / SCALE, run / SCALE];
-    let world = |_: f64, _: &Station, p: V3, _: f64| [p[0] / SCALE, -p[1] / SCALE];
-    let ew = edge_width(edge);
-    let (mut l, mut r) = (ew, ew);
-    for b in list {
-        let w = b.width.clamp(*BAND_WIDTH.start(), *BAND_WIDTH.end());
-        let rise = b.rise.clamp(*BAND_RISE.start(), *BAND_RISE.end());
-        let (mat, uv): (&'static str, &dyn Fn(f64, &Station, V3, f64) -> [f64; 2]) = match b.mat.as_deref() {
-            Some(m) => (intern(m), &along_own),
-            None => (band_default(rise), &world),
-        };
-        if b.left {
-            strip(st, (1.0, l), (1.0, l + w), rise, mat, uv, EDGE_FIT, out);
-            l += w;
-        } else {
-            strip(st, (-1.0, -(r + w)), (-1.0, -r), rise, mat, uv, EDGE_FIT, out);
-            r += w;
-        }
-    }
+/// One band as the record keeps it: `L:48:8:MATERIAL`.
+fn band_text(b: &Band) -> String {
+    format!("{}:{}:{}:{}", if b.left { "L" } else { "R" }, num(b.width), num(b.rise), b.mat.as_deref().map(enc).unwrap_or_default())
 }
 
 /// The bands as the record keeps them: `L:48:8:MATERIAL;R:32:0:;`.
 pub fn bands_text(list: &[Band]) -> String {
-    list.iter().map(|b| format!("{}:{}:{}:{};", if b.left { "L" } else { "R" }, num(b.width), num(b.rise), b.mat.as_deref().unwrap_or(""))).collect()
+    list.iter().map(|b| format!("{};", band_text(b))).collect()
 }
 
+/// [`bands_text`] read back. A broken entry is left out; a width or height that is no number takes the default.
 pub fn parse_bands(s: &str) -> Vec<Band> {
     s.split(';')
         .filter_map(|x| {
@@ -561,10 +1125,11 @@ pub fn parse_bands(s: &str) -> Vec<Band> {
                 "R" => false,
                 _ => return None,
             };
-            let width = it.next()?.parse().ok()?;
-            let rise = it.next()?.parse().ok()?;
-            let mat = it.next().map(str::trim).filter(|m| !m.is_empty()).map(str::to_string);
-            Some(Band { left, width, rise, mat })
+            let n = |t: Option<&str>| t.and_then(|t| t.trim().parse::<f64>().ok()).filter(|x| x.is_finite());
+            let width = n(it.next()).unwrap_or(64.0).clamp(*BAND_WIDTH.start(), *BAND_WIDTH.end());
+            let rise = n(it.next()).unwrap_or(0.0).clamp(*BAND_RISE.start(), *BAND_RISE.end());
+            let mat = it.next().map(str::trim).filter(|m| !m.is_empty()).map(dec);
+            Some(Band { mat, ..Band::new(left, width, rise) })
         })
         .take(BANDS_MAX)
         .collect()
@@ -701,6 +1266,47 @@ impl<'a> Under<'a> {
     }
 }
 
+/// The text without its ids and textures: two pieces that read the same stand in the same place.
+pub fn geo_of(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        // the faces' planes and the blocks' make-up; lightmap scale and the like are the owner's and stay
+        .filter(|l| !l.starts_with('"') || l.starts_with("\"plane\""))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `old` with the materials and texture axes of `new`, a piece in the same place: its ids and everything else in
+/// its text stay. None when the two do not have the same faces.
+pub fn retexture(old: &str, new: &str) -> Option<String> {
+    let keys = ["\"material\"", "\"uaxis\"", "\"vaxis\""];
+    let mut want: [Vec<&str>; 3] = Default::default();
+    for l in new.lines().map(str::trim) {
+        for (k, key) in keys.iter().enumerate() {
+            if l.starts_with(key) {
+                want[k].push(l);
+            }
+        }
+    }
+    let mut at = [0usize; 3];
+    let mut out = String::with_capacity(old.len());
+    for line in old.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        let t = body.trim_start();
+        match keys.iter().position(|key| t.starts_with(key)) {
+            Some(k) => {
+                let w = want[k].get(at[k])?;
+                at[k] += 1;
+                out.push_str(&body[..body.len() - t.len()]);
+                out.push_str(w);
+                out.push_str(&line[body.len()..]);
+            }
+            None => out.push_str(line),
+        }
+    }
+    (at[0] == want[0].len() && at[1] == want[1].len() && at[2] == want[2].len()).then_some(out)
+}
+
 /// The text without its ids: two pieces that read the same are the same piece.
 pub fn shape_of(text: &str) -> String {
     text.lines().filter(|l| !l.trim_start().starts_with("\"id\"")).map(str::trim).collect::<Vec<_>>().join("\n")
@@ -751,7 +1357,7 @@ mod tests {
         assert!(st.len() > 10 && st.len() < fine.len() / 2, "{} stations of {} samples", st.len(), fine.len());
         // the edges, corners and the middles of their straight pieces, are half the width from the middle line
         let mut tr = Vec::new();
-        strip(&st, (-1.0, 0.0), (1.0, 0.0), 0.0, "X", &|o, x, _, _| [o, x.s], ROAD_FIT, &mut tr);
+        strip(&st, (-1.0, 0.0), (1.0, 0.0), [0.0, 0.0], LIFT, "X", &|o, x, _, _| [o, x.s], ROAD_FIT, Part::Road, &mut false, &mut tr);
         let mut worst: f64 = 0.0;
         for t in &tr {
             for (k, show) in t.shows.iter().enumerate() {
@@ -920,6 +1526,245 @@ mod tests {
             }
         }
         assert!(over.is_empty(), "over budget: {over:?}");
+    }
+
+    #[test]
+    fn the_settings_read_back() {
+        let ids = "11;12;13;";
+        assert_eq!(more_text(&More::default(), &[Band::new(true, 64.0, 6.0)], ids), "", "an old road writes nothing new");
+        let mut m = More { lift: 8.0, ease: Some(300.0), right: Some(2), ..Default::default() };
+        m.rim = [Rim { width: Some(24.0), height: Some(10.0) }, Rim { width: Some(64.0), height: Some(4.0) }];
+        m.set_lay("road", Lay { size: [128.0, 96.0], turn: 30.0, shift: [12.0, -8.0], fit: Some(false), along: Some(true) });
+        m.set_lay("edge_r", Lay { along: Some(false), ..Default::default() });
+        m.parts = vec![(Part::Road, 2), (Part::EdgeR, 1)];
+        m.tight = vec![Part::Band(7)];
+        m.extra = vec![("future".into(), "1 2".into())];
+        let mut bands = vec![Band { id: 3, ..Band::new(true, 64.0, 6.0) }, Band { id: 7, gap: 32.0, lay: Lay { turn: 90.0, fit: Some(true), ..Default::default() }, mat: Some("A;B=C".into()), ..Band::new(false, 48.0, 0.0) }];
+        let text = more_text(&m, &bands, ids);
+        let mut back = parse_bands(&bands_text(&bands));
+        assert_eq!(parse_more(&text, &mut back, ids), m, "{text}");
+        assert_eq!(back[1], bands[1], "the band keeps its id, gap, texture and a name with ; and =");
+        // a lay set back to the defaults leaves the record
+        m.set_lay("road", Lay::default());
+        bands.clear();
+        assert!(!more_text(&m, &bands, ids).contains("lay.road"));
+        // what is not understood is left at its default; an entry of a newer editor is kept as it is
+        let got = parse_more("lift=abc;lay.road=1 2;b9.gap=4;zzz=1;lay.top=5", &mut [], "");
+        assert_eq!(got.extra, vec![("zzz".to_string(), "1".to_string()), ("lay.top".to_string(), "5".to_string())]);
+        assert_eq!(More { extra: Vec::new(), ..got }, More::default());
+    }
+
+    #[test]
+    fn an_editor_that_knows_no_settings_does_not_get_them_mixed_up() {
+        let ids = "1;2;3;";
+        let b = |gap: f64, w: f64| Band { gap, ..Band::new(true, w, 6.0) };
+        // two bands alike but for their gaps, and one with defaults only, ids not in a row: each keeps its own
+        let mut bands = vec![Band { id: 4, ..b(16.0, 64.0) }, Band { id: 2, ..b(48.0, 64.0) }, Band { id: 9, ..b(0.0, 64.0) }];
+        let text = more_text(&More::default(), &bands, ids);
+        let mut back = parse_bands(&bands_text(&bands));
+        parse_more(&text, &mut back, ids);
+        assert_eq!(back, bands, "{text}");
+        // the first band taken away by an editor that keeps only rh_bands: no gap goes to the wrong band
+        bands.remove(0);
+        let mut back = parse_bands(&bands_text(&bands));
+        parse_more(&text, &mut back, ids);
+        assert!(back.iter().all(|b| b.gap == 0.0) && back[0].id != back[1].id);
+        // the road laid again by such an editor: its pieces are others, so is every setting
+        let mut back = parse_bands(&bands_text(&bands));
+        let m = parse_more(&format!("lift=9;{text}"), &mut back, "5;6;");
+        assert!(m.stale && m.lift == LIFT && back[0].gap == 0.0);
+        // the first version named bands by place
+        let mut old = vec![b(0.0, 64.0), b(0.0, 96.0)];
+        parse_more("b1.gap=24;", &mut old, ids);
+        assert_eq!((old[0].gap, old[1].gap, old[0].id != old[1].id), (0.0, 24.0, true));
+        // a band whose numbers are broken reads with the defaults, and the next one stays where it is
+        let read = parse_bands("L:nan:6:;R:inf:x:;L:32:0:M;");
+        assert_eq!(read.len(), 3);
+        assert!(read.iter().all(|b| b.width.is_finite() && b.rise.is_finite()) && read[2].mat.as_deref() == Some("M"));
+        assert_eq!(dec(&enc("a;b:c=d%e,f")), "a;b:c=d%e,f");
+        assert_eq!(dec("PLAIN/NAME"), "PLAIN/NAME");
+    }
+
+    #[test]
+    fn a_stretched_texture_keeps_its_old_look_and_turns_whole() {
+        // never laid by hand: 512 square whatever the texture, as before
+        assert_eq!(tile(Lay::default(), true, tex_for(Lay::default(), true, [1024.0, 512.0]), 192.0), [192.0, 192.0]);
+        // laid by hand: the texture's own proportions
+        let set = Lay { shift: [1.0, 0.0], ..Default::default() };
+        assert_eq!(tile(set, true, tex_for(set, true, [1024.0, 512.0]), 192.0), [96.0, 192.0]);
+        // a quarter turn puts the texture's length across: one tile still fills the width
+        let turned = Lay { turn: 90.0, size: [64.0, 0.0], ..Default::default() };
+        assert_eq!(tile(turned, true, [512.0, 512.0], 192.0), [192.0, 64.0]);
+        assert_eq!(tile_on_road(turned, true, [512.0, 512.0], 192.0), [64.0, 192.0]);
+        // any other turn of a stretched texture is the nearest quarter
+        assert_eq!(turn_for(Lay { turn: 30.0, ..Default::default() }, true), 0.0);
+        assert_eq!(turn_for(Lay { turn: 260.0, ..Default::default() }, true), 270.0);
+        let (_, st, _) = road(&[[0.0, 0.0, 0.0], [1200.0, 0.0, 0.0]], 192.0, &|_, _| 0.0, 0, 0);
+        let more = More { lay: [("road".to_string(), turned)].into_iter().collect(), ..Default::default() };
+        let tr = build(&st, &Cfg { surface: 0, edge: 0, own: Own::default(), more: &more, bands: &[] }, &|_| [512.0, 512.0]).0;
+        // across the road the coordinate runs one texture width (512 texels) from edge to edge
+        for t in &tr {
+            let (u, v) = axes(t).unwrap();
+            let at = |p: V3| [dot(u.0, p) + u.1, dot(v.0, p) + v.1];
+            let (a, b) = (at([600.0, -96.0, t.p[0][2]]), at([600.0, 96.0, t.p[0][2]]));
+            assert!(((a[1] - b[1]).abs() - 512.0).abs() < 1.0, "{a:?} {b:?}");
+        }
+    }
+
+    #[test]
+    fn the_ground_under_a_sloped_shoulder_slopes_with_it() {
+        let (_, st, _) = road(&[[0.0, 0.0, 0.0], [1200.0, 0.0, 0.0]], 192.0, &|_, _| 0.0, 0, 2);
+        let more = More { rim: [Rim { width: Some(64.0), height: Some(32.0) }, Rim::default()], lift: 3.0, ..Default::default() };
+        let tr = build(&st, &Cfg { surface: 0, edge: 2, own: Own::default(), more: &more, bands: &[] }, &|_| [512.0, 512.0]).0;
+        let under = Under::new(&tr);
+        for y in [100.0, 130.0, 159.0] {
+            let g = under.z(600.0, y, 4.0).unwrap();
+            let top = tr.iter().filter(|t| inside(t, 600.0, y)).map(|t| {
+                let sp = spine(&t.p);
+                let pl = plane([t.p[sp[0]], t.p[sp[1]], t.p[sp[2]]]).unwrap();
+                pl[0] * 600.0 + pl[1] * y + pl[2]
+            }).fold(f64::MIN, f64::max);
+            // the shoulder stands over its ground by as much everywhere, and never under it
+            assert!((top - g - 2.0).abs() < 0.6, "y {y}: top {top} ground {g}");
+        }
+        // under the road the ground stays where it was
+        assert!(under.z(600.0, 0.0, 4.0).unwrap().abs() < 0.3);
+        // the brush reaches down to that ground at its outer edge
+        for t in tr.iter().filter(|t| t.p.iter().any(|p| p[1] > 150.0)) {
+            assert!(t.bottom <= -31.0 + 0.6, "{}", t.bottom);
+        }
+    }
+
+    #[test]
+    fn a_wide_band_on_a_tight_bend_is_drawn_in_and_said() {
+        // a hairpin with a radius of about 300
+        let pts: Vec<V3> = (0..=12).map(|k| {
+            let a = std::f64::consts::PI * k as f64 / 12.0;
+            [300.0 * a.cos(), 300.0 * a.sin(), 0.0]
+        }).collect();
+        let (_, st, _) = road(&pts, 128.0, &|_, _| 0.0, 0, 0);
+        let bands = [Band { id: 4, gap: 120.0, ..Band::new(true, 200.0, 0.0) }];
+        let (tr, tight) = build(&st, &Cfg { surface: 0, edge: 0, own: Own::default(), more: &More::default(), bands: &bands }, &|_| [512.0, 512.0]);
+        assert_eq!(tight, vec![Part::Band(4)]);
+        // nothing folds over: every piece is laid counter-clockwise from above and its texture runs on
+        for t in &tr {
+            let n = t.p.len();
+            assert!((0..n).all(|i| cross2(t.p[i], t.p[(i + 1) % n], t.p[(i + 2) % n]) > -1e-6));
+        }
+        // drawn in to the inside of the bend, never past its middle
+        assert!(tr.iter().all(|t| t.part != Part::Band(4) || t.p.iter().all(|p| (p[0] * p[0] + p[1] * p[1]).sqrt() < 300.0)));
+        // the road itself fits
+        assert!(!tight.contains(&Part::Road));
+    }
+
+    #[test]
+    fn tight_bends_give_sound_blocks_and_a_whole_surface() {
+        let mut cases = 0;
+        for width in [256.0, 512.0, 768.0, 1024.0] {
+            for deg in [60.0f64, 90.0, 120.0, 150.0] {
+                let a = deg.to_radians();
+                let pts = [[-900.0, 0.0, 0.0], [0.0, 0.0, 0.0], [900.0 * a.cos(), 900.0 * a.sin(), 0.0]];
+                let (_, st, _) = road(&pts, width, &|_, _| 0.0, 0, 0);
+                for edge in [1, 2] {
+                    let more = More { rim: [Rim { width: Some(48.0), height: Some(8.0) }, Rim::default()], ..Default::default() };
+                    let bands = [Band { id: 1, gap: 24.0, ..Band::new(true, 96.0, 6.0) }, Band { id: 2, gap: 0.0, ..Band::new(false, 64.0, 0.0) }];
+                    let (tr, _) = build(&st, &Cfg { surface: 0, edge, own: Own::default(), more: &more, bands: &bands }, &|_| [512.0, 512.0]);
+                    let what = format!("width {width}, {deg}°, edge {edge}");
+                    assert!(surface_whole(&st, &tr), "{what}: the surface tears");
+                    for t in &tr {
+                        let n = t.p.len();
+                        assert!((0..n).all(|i| cross2(t.p[i], t.p[(i + 1) % n], t.p[(i + 2) % n]) > -1e-6), "{what}: a piece is not convex {:?}", t.p);
+                        let area: f64 = (0..n).map(|i| t.p[i][0] * t.p[(i + 1) % n][1] - t.p[(i + 1) % n][0] * t.p[i][1]).sum::<f64>() / 2.0;
+                        assert!(area > 4.0, "{what}: a piece of no area {:?}", t.p);
+                        let top = t.p.iter().map(|p| p[2]).fold(f64::MAX, f64::min);
+                        assert!(top - t.bottom >= 1.0, "{what}: a piece of no thickness");
+                    }
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 32);
+    }
+
+    #[test]
+    fn a_piece_in_the_same_place_takes_new_textures_only() {
+        let (_, st, _) = road(&[[0.0, 0.0, 0.0], [600.0, 0.0, 0.0]], 192.0, &|_, _| 0.0, 0, 0);
+        let lay = |turn: f64| More { lay: [("road".to_string(), Lay { turn, ..Default::default() })].into_iter().collect(), ..Default::default() };
+        let (a, b) = (lay(0.0), lay(45.0));
+        let cfg = |m| Cfg { surface: 1, edge: 0, own: Own::default(), more: m, bands: &[] };
+        let (p, q) = (build(&st, &cfg(&a), &|_| [512.0, 512.0]).0, build(&st, &cfg(&b), &|_| [512.0, 512.0]).0);
+        let old = tri_text(7, &[8, 9, 10, 11, 12, 13], &p[0], "\r\n").replace("\"lightmapscale\" \"16\"", "\"lightmapscale\" \"32\"");
+        let new = tri_text(0, &[0; 6], &q[0], "\r\n");
+        assert_eq!(geo_of(&old), geo_of(&new));
+        let r = retexture(&old, &new).unwrap();
+        assert_eq!(shape_of(&r), shape_of(&new).replace("\"lightmapscale\" \"16\"", "\"lightmapscale\" \"32\""));
+        assert!(r.contains("\"id\" \"7\"") && r.contains("\"id\" \"13\"") && r.contains("\r\n") && !r.replace("\r\n", "").contains('\n'));
+    }
+
+    /// A road along a bend with everything set: own textures turned and scaled, the sides apart, bands with gaps.
+    fn dressed(st: &[Station], lay: Lay) -> Vec<Piece> {
+        let mut more = More { lift: 6.0, right: Some(2), rim: [Rim { width: Some(24.0), height: Some(9.0) }, Rim { width: Some(64.0), height: Some(8.0) }], ..Default::default() };
+        more.set_lay("road", lay);
+        more.set_lay("edge", Lay { turn: 90.0, ..lay });
+        more.set_lay("edge_r", Lay { fit: Some(true), along: Some(true), ..lay });
+        let bands = [Band { gap: 32.0, lay, mat: Some("MINE/BAND".into()), ..Band::new(true, 64.0, 6.0) }, Band { gap: 16.0, ..Band::new(false, 48.0, 0.0) }];
+        let own = Own { road: Some("MINE/ROAD"), edge: Some("MINE/KERB"), edge_r: None };
+        build(st, &Cfg { surface: 0, edge: 1, own, more: &more, bands: &bands }, &|m| if m == "MINE/ROAD" { [1024.0, 512.0] } else { [512.0, 512.0] }).0
+    }
+
+    #[test]
+    fn a_turned_texture_runs_on_through_bends() {
+        let (_, st, _) = road(&s_curve(), 300.0, &hill, 0, 0);
+        for lay in [Lay { size: [200.0, 90.0], turn: 30.0, shift: [17.0, -5.0], ..Default::default() }, Lay { turn: 90.0, along: Some(false), ..Default::default() }, Lay { fit: Some(true), size: [300.0, 0.0], ..Default::default() }] {
+            let tr = dressed(&st, lay);
+            let mut at: std::collections::HashMap<(i64, i64, i64, &str), Vec<[f64; 2]>> = std::collections::HashMap::new();
+            for t in &tr {
+                let (u, v) = axes(t).unwrap();
+                for p in t.p.iter().copied() {
+                    let key = ((p[0] * 4.0) as i64, (p[1] * 4.0) as i64, (p[2] * 4.0) as i64, t.mat);
+                    at.entry(key).or_default().push([dot(u.0, p) + u.1, dot(v.0, p) + v.1]);
+                }
+            }
+            let mut shared = 0;
+            for list in at.values().filter(|l| l.len() > 1) {
+                shared += 1;
+                for w in list.windows(2) {
+                    assert!((w[0][0] - w[1][0]).abs() <= 2.0 * MERGE_UV && (w[0][1] - w[1][1]).abs() <= 2.0 * MERGE_UV, "{lay:?}: {:?} vs {:?}", w[0], w[1]);
+                }
+            }
+            assert!(shared > 50, "{shared}");
+            for t in tr.iter().step_by(5) {
+                let ids: Vec<u64> = (2..4 + t.p.len() as u64).collect();
+                let g = crate::scene::solid_geo(&crate::brushedit::parse(&tri_text(1, &ids, t, "\n")).expect("parses"));
+                assert!((g.lo[2] - t.bottom).abs() < 0.01 && g.hi[2] > g.lo[2] + 1.0, "{:?} {:?}", g.lo, g.hi);
+            }
+        }
+    }
+
+    #[test]
+    fn the_sides_and_bands_lie_where_set() {
+        // straight along x: left is +y
+        let (_, st, _) = road(&[[0.0, 0.0, 0.0], [1600.0, 0.0, 0.0]], 192.0, &|_, _| 0.0, 0, 0);
+        let tr = dressed(&st, Lay::default());
+        let ys = |m: &str| tr.iter().filter(|t| t.mat == m).flat_map(|t| t.p.iter().map(|p| p[1])).fold((f64::MAX, f64::MIN), |(a, b), y| (a.min(y), b.max(y)));
+        // the left kerb 24 wide past the 96 half width, 9 over the road's top 6 over the ground
+        let kerb = ys("MINE/KERB");
+        assert!((kerb.0 - 96.0).abs() < 0.5 && (kerb.1 - 120.0).abs() < 0.5, "{kerb:?}");
+        assert!(tr.iter().filter(|t| t.mat == "MINE/KERB").all(|t| t.p.iter().all(|p| (p[2] - 15.0).abs() < 0.3)));
+        // the right shoulder 64 wide, its outer edge 8 under its inner one
+        let sh = tr.iter().filter(|t| t.p.iter().all(|p| p[1] <= -95.5 && p[1] >= -160.5)).collect::<Vec<_>>();
+        assert!(!sh.is_empty());
+        for t in &sh {
+            for p in &t.p {
+                let want = 6.0 - 1.0 - 8.0 * (-p[1] - 96.0) / 64.0;
+                assert!((p[2] - want).abs() < 0.6, "{p:?} wants {want}");
+            }
+        }
+        // the left band starts 32 past the kerb, the right one 16 past the shoulder; nothing in the gaps
+        let band = ys("MINE/BAND");
+        assert!((band.0 - 152.0).abs() < 0.5 && (band.1 - 216.0).abs() < 0.5, "{band:?}");
+        let covered = |y: f64| tr.iter().any(|t| inside(t, 800.0, y));
+        assert!(!covered(136.0) && !covered(-168.0) && covered(-200.0) && covered(100.0) && covered(-100.0));
     }
 
     #[test]

@@ -6,6 +6,10 @@ usage: cargo metadata --format-version 1 --filter-platform x86_64-pc-windows-msv
 import json
 import sys
 
+ASSETS = [
+    "assets/heads — heads made from MakeHuman system assets (makehumancommunity.org) with scripts/heads — CC0-1.0",
+]
+
 meta = json.load(open(sys.argv[1], encoding="utf-8"))
 root = meta["resolve"]["root"]
 nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
@@ -29,4 +33,7 @@ with open(sys.argv[2], "w", encoding="utf-8", newline="\n") as f:
     f.write("# crate version licence; written by scripts/third_party.py from cargo metadata\n")
     for n, v, lic in rows:
         f.write(f"{n} {v} — {lic}\n")
+    f.write("# other works shipped in assets\n")
+    for line in ASSETS:
+        f.write(line + "\n")
 print(len(rows))

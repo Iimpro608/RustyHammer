@@ -14,7 +14,7 @@ Shots from above and from a low camera at the bank. usage: shape_water.py   env 
 import math
 import time, os, re, shutil, subprocess, sys, time
 
-SB = 'C:/rh_sandbox'
+SB = 'C:/Users/user/AppData/Local/Temp/tmp/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad'
 os.environ.setdefault('TER_SB', SB + '/sbshape')
 os.environ.setdefault('TER_PORT', os.environ.get('SHAPE_PORT', '27893'))
 os.environ.setdefault('TER_EXE', SB + '/shapetarget/release/rusty-hammer.exe')

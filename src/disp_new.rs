@@ -128,7 +128,7 @@ fn edge_snap(world: &World, r: [f64; 4], reach: f64) -> [f64; 4] {
         let (lo, hi) = (r[o], r[o + 2]);
         let mut best: Option<(f64, [f64; 3], [f64; 3])> = None;
         for p in &t.patches {
-            if p.normal[2] < 0.5 || p.hi[o] <= lo + 1.0 || p.lo[o] >= hi - 1.0 {
+            if !p.floor() || p.hi[o] <= lo + 1.0 || p.lo[o] >= hi - 1.0 {
                 continue;
             }
             for e in [p.lo[axis], p.hi[axis]] {
@@ -158,7 +158,7 @@ pub fn overlap(world: &World, r: [f64; 4], at: f64, reach: f64) -> Vec<[f64; 4]>
     let mut out = Vec::new();
     for p in &t.patches {
         let o = [r[0].max(p.lo[0]), r[1].max(p.lo[1]), r[2].min(p.hi[0]), r[3].min(p.hi[1])];
-        if o[2] - o[0] < 1.0 || o[3] - o[1] < 1.0 || p.hi[2] < at - reach || p.lo[2] > at + reach || p.normal[2] < 0.5 {
+        if o[2] - o[0] < 1.0 || o[3] - o[1] < 1.0 || p.hi[2] < at - reach || p.lo[2] > at + reach || !p.floor() {
             continue;
         }
         // the box can overlap where the surface does not (a slanted patch); ask the surface itself. Only the
@@ -303,7 +303,7 @@ fn refit(world: &mut World, r: [f64; 4], at: f64, reach: f64) -> ActionResult {
         let list: Vec<usize> = (0..t.patches.len())
             .filter(|&i| {
                 let p = &t.patches[i];
-                p.normal[2] >= 0.5 && p.hi[0] > r[0] && p.lo[0] < r[2] && p.hi[1] > r[1] && p.lo[1] < r[3] && p.hi[2] >= at - reach && p.lo[2] <= at + reach
+                p.floor() && p.hi[0] > r[0] && p.lo[0] < r[2] && p.hi[1] > r[1] && p.lo[1] < r[3] && p.hi[2] >= at - reach && p.lo[2] <= at + reach
             })
             .collect();
         // every goal from the ground as it is: a vertex moved first would cover its twin on the next patch

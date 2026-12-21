@@ -2,9 +2,8 @@
 //! remembers about each map of it. A project is a `.rhproj` file (JSON) beside the maps; its paths are
 //! relative to `base` when set, otherwise to the file's own folder.
 //!
-//! Which project a map gets: the Widows Field working copy has its own (a preset until something in it is
-//! changed); any other map takes the nearest `.rhproj` in its folder or up to four folders above; a map with
-//! none gets a private one in the program's data folder.
+//! Which project a map gets: the nearest `.rhproj` in its folder or up to four folders above; a map with none
+//! gets a private one in the program's data folder.
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -18,7 +17,6 @@ use crate::scene::Paths;
 use crate::vfs::{self, Source};
 
 pub const EXT: &str = "rhproj";
-const WF_PRESET: &str = include_str!("../../assets/projects/widows_field.rhproj");
 pub const DEFAULT_BACKUPS: usize = 30;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -91,20 +89,16 @@ impl MountKind {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
 pub struct Tools {
-    pub python: String,
-    pub edits_py: String,
     pub vbsp: String,
     pub vvis: String,
     pub vrad: String,
 }
 
-pub const TOOL_NAMES: [(&str, &str); 5] = [("python", "Python"), ("edits_py", "edits.py (правки и сборка)"), ("vbsp", "vbsp"), ("vvis", "vvis"), ("vrad", "vrad")];
+pub const TOOL_NAMES: [(&str, &str); 3] = [("vbsp", "vbsp"), ("vvis", "vvis"), ("vrad", "vrad")];
 
 impl Tools {
     pub fn get(&self, k: &str) -> Option<&String> {
         Some(match k {
-            "python" => &self.python,
-            "edits_py" => &self.edits_py,
             "vbsp" => &self.vbsp,
             "vvis" => &self.vvis,
             "vrad" => &self.vrad,
@@ -114,8 +108,6 @@ impl Tools {
 
     pub fn get_mut(&mut self, k: &str) -> Option<&mut String> {
         Some(match k {
-            "python" => &mut self.python,
-            "edits_py" => &mut self.edits_py,
             "vbsp" => &mut self.vbsp,
             "vvis" => &mut self.vvis,
             "vrad" => &mut self.vrad,
@@ -159,8 +151,6 @@ impl std::fmt::Debug for crate::work::Bookmark {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
-    /// The Widows Field working copy's project.
-    WidowsField,
     /// A `.rhproj` found beside the map.
     Found,
     /// No project beside the map: a private one in the data folder.
@@ -172,7 +162,7 @@ pub enum Kind {
 pub struct Located {
     pub file: PathBuf,
     pub kind: Kind,
-    /// The file is there; a preset or a fresh private project is written on its first change.
+    /// The file is there; a fresh private project is written on its first change.
     pub exists: bool,
     pub proj: Project,
 }
@@ -193,16 +183,10 @@ impl Located {
         relative(p, &self.base()).unwrap_or_else(|| p.display().to_string()).replace('\\', "/")
     }
 
-    /// The project's own resources folder (it may not exist yet: the first import makes it). A test copy of the
-    /// working copy keeps it beside its settings, never in build_hammer.
+    /// The project's own resources folder (it may not exist yet: the first import makes it).
     pub fn content_dir(&self) -> PathBuf {
         if !self.proj.content.trim().is_empty() {
             return self.abs(&self.proj.content);
-        }
-        if self.kind == Kind::WidowsField && std::env::var_os("WF_EDIT_DIR").is_some() {
-            if let Some(d) = crate::settings::file().parent() {
-                return d.join("content");
-            }
         }
         clean(&self.base().join("content"))
     }
@@ -273,39 +257,6 @@ pub(crate) fn cli() -> &'static (Option<PathBuf>, Option<PathBuf>) {
     CLI.get_or_init(|| (None, None))
 }
 
-/// The working copy's project file: WF_PROJECT; beside the settings when the working copy is a test copy
-/// (WF_EDIT_DIR), so test runs never write into build_hammer; otherwise build_hammer/widows_field.rhproj.
-pub fn wf_file(paths: &Paths) -> PathBuf {
-    if let Some(p) = std::env::var_os("WF_PROJECT") {
-        return PathBuf::from(p);
-    }
-    if std::env::var_os("WF_EDIT_DIR").is_some() {
-        if let Some(d) = crate::settings::file().parent() {
-            return d.join("widows_field.rhproj");
-        }
-    }
-    paths.wf.join("build_hammer").join("widows_field.rhproj")
-}
-
-/// The preset: exactly what the editor used before projects (mount.cfg, then the game), with the paths
-/// of `paths` so overrides keep working.
-pub fn wf_preset(paths: &Paths) -> Project {
-    let mut p: Project = serde_json::from_str(WF_PRESET).expect("widows_field.rhproj preset");
-    let hb = paths.wf.join("build_hammer");
-    p.base = hb.display().to_string().replace('\\', "/");
-    let rel = |x: &Path| relative(x, &hb).unwrap_or_else(|| x.display().to_string()).replace('\\', "/");
-    p.game = paths.gmod.display().to_string().replace('\\', "/");
-    if let Some(m) = p.mounts.iter_mut().find(|m| m.kind == MountKind::MountCfg) {
-        m.path = rel(&paths.mount_cfg);
-    }
-    p.tools.python = paths.python.display().to_string().replace('\\', "/");
-    p.tools.edits_py = rel(&paths.edits_py);
-    if let Some(o) = std::env::var_os("WF_OUT_DIR") {
-        p.output = PathBuf::from(o).display().to_string().replace('\\', "/");
-    }
-    p
-}
-
 pub fn read(file: &Path) -> Result<Project, String> {
     let t = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
     serde_json::from_str(&t).map_err(|e| format!("{}: в файле проекта ошибка: {e}", file.display()))
@@ -335,17 +286,9 @@ pub fn private_file(map: &Path) -> PathBuf {
 
 /// The project a map is edited with.
 pub fn locate(paths: &Paths, map: &Path) -> Located {
-    if super::recent::same_path(map, &paths.edit_vmf()) {
-        let file = wf_file(paths);
-        return match read(&file) {
-            Ok(proj) => Located { file, kind: Kind::WidowsField, exists: true, proj },
-            Err(e) => {
-                if file.exists() {
-                    crate::wlog!("{e}; беру проект по умолчанию");
-                }
-                Located { file, kind: Kind::WidowsField, exists: false, proj: wf_preset(paths) }
-            }
-        };
+    // an old copy opened beside its map is seen with that map's own textures and models
+    if let Some(src) = super::history::view_source(map) {
+        return locate(paths, &src);
     }
     if let Some(file) = find_near(map) {
         match read(&file) {
@@ -616,6 +559,9 @@ pub fn bookmarks(world: &World) -> Option<Vec<crate::work::Bookmark>> {
 /// Stores the bookmarks in the project; false when there is none to store them in.
 pub fn set_bookmarks(world: &World, list: &[crate::work::Bookmark]) -> Result<bool, String> {
     let (Some(st), Some(map)) = (world.get_resource::<ProjectState>(), map_path(world)) else { return Ok(false) };
+    if super::history::is_view_copy(&map) {
+        return Ok(false);
+    }
     let mut g = st.shared.lock().unwrap();
     let Some(l) = g.as_mut() else { return Ok(false) };
     let key = l.map_key(&map);
@@ -680,9 +626,6 @@ pub fn loaded(world: &mut World) {
             v.layers_off = ms.layers_off.iter().filter_map(|c| crate::layers::Layer::from_code(c)).collect();
         }
     }
-    if l.kind == Kind::WidowsField {
-        apply_tools(world, &l);
-    }
     let mut st = world.resource_mut::<ProjectState>();
     st.loaded_key = key;
     st.loaded_game = read_game(&l);
@@ -705,23 +648,6 @@ fn adopt_old_bookmarks(world: &World, l: &mut Located, map: &Path) {
     l.proj.maps.entry(key).or_default().bookmarks = list;
     if let Err(e) = l.save() {
         crate::wlog!("закладки в проект: {e}");
-    }
-}
-
-/// The working copy is saved and built with the project's Python and edits.py.
-fn apply_tools(world: &mut World, l: &Located) {
-    let python = l.abs(&l.proj.tools.python);
-    let edits = l.abs(&l.proj.tools.edits_py);
-    let game = l.game_dir();
-    let mut p = world.resource_mut::<crate::AppPaths>();
-    if !python.as_os_str().is_empty() {
-        p.0.python = python;
-    }
-    if !edits.as_os_str().is_empty() {
-        p.0.edits_py = edits;
-    }
-    if let Some(g) = game {
-        p.0.gmod = g;
     }
 }
 
@@ -748,6 +674,10 @@ pub fn track(world: &mut World, mut last: Local<Option<Tracked>>, mut since: Loc
         *since = None;
         return;
     };
+    // an old copy's view is not kept: the project is its map's
+    if super::history::is_view_copy(&map) {
+        return;
+    }
     // another map came up: what was seen on the one before says nothing about this one
     if last.as_ref().is_some_and(|l| l.0 != map) {
         *last = None;
@@ -798,6 +728,9 @@ pub fn track(world: &mut World, mut last: Local<Option<Tracked>>, mut since: Loc
 /// Changes the open map's part of the project and writes the file.
 pub fn edit_map(world: &mut World, f: impl FnOnce(&mut MapState)) -> Result<(), String> {
     let map = map_path(world).ok_or("Карта не открыта")?;
+    if super::history::is_view_copy(&map) {
+        return Err(super::history::VIEW_COPY_SAVE.into());
+    }
     edit(world, |l| {
         let key = l.map_key(&map);
         f(l.proj.maps.entry(key).or_default());
@@ -964,7 +897,7 @@ pub fn execute(world: &mut World, req: ProjectReq) -> Result<Value, String> {
                 }
                 for (k, v) in tools.unwrap_or_default() {
                     let rel = if v.trim().is_empty() { String::new() } else { l.rel(Path::new(v.trim())) };
-                    *l.proj.tools.get_mut(&k).ok_or_else(|| format!("нет инструмента {k}; есть python, edits_py, vbsp, vvis, vrad"))? = rel;
+                    *l.proj.tools.get_mut(&k).ok_or_else(|| format!("нет инструмента {k}; есть vbsp, vvis, vrad"))? = rel;
                 }
                 Ok(())
             })?;
@@ -1184,19 +1117,6 @@ mod tests {
         assert_eq!(l.rel(Path::new("D:/other")), "D:/other");
         assert_eq!(l.abs("content/../b"), PathBuf::from("C:/maps/x/b"));
         assert_eq!(l.abs("D:/other"), PathBuf::from("D:/other"));
-    }
-
-    #[test]
-    fn preset_is_the_old_content() {
-        let mut paths = crate::scene::default_paths();
-        paths.wf = PathBuf::from("C:/w");
-        paths.mount_cfg = PathBuf::from("C:/w/build_hammer/hammer_game/cfg/mount.cfg");
-        paths.gmod = PathBuf::from("C:/g");
-        let l = Located { file: PathBuf::from("C:/elsewhere/p.rhproj"), kind: Kind::WidowsField, exists: false, proj: wf_preset(&paths) };
-        assert_eq!(l.proj.mounts.len(), 1);
-        assert_eq!(l.abs(&l.proj.mounts[0].path), PathBuf::from("C:/w/build_hammer/hammer_game/cfg/mount.cfg"));
-        assert_eq!(l.game_dir(), Some(PathBuf::from("C:/g")));
-        assert!(l.proj.game_content);
     }
 
     #[test]

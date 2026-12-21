@@ -37,6 +37,22 @@ pub fn delta(key: KeyCode, right: [f32; 3], forward: [f32; 3], up: [f32; 3], ste
     Some(dir.map(|c| c * sign * step + 0.0))
 }
 
+/// The same over a flat view: ← → along its across axis, ↑ ↓ along its up axis.
+pub fn flat_delta(key: KeyCode, (h, v, _): (usize, usize, usize), step: f64) -> Option<[f64; 3]> {
+    let (k, sign) = match key {
+        KeyCode::ArrowRight => (h, 1.0),
+        KeyCode::ArrowLeft => (h, -1.0),
+        KeyCode::ArrowUp => (v, 1.0),
+        KeyCode::ArrowDown => (v, -1.0),
+        KeyCode::PageUp => (2, 1.0),
+        KeyCode::PageDown => (2, -1.0),
+        _ => return None,
+    };
+    let mut d = [0.0; 3];
+    d[k] = sign * step;
+    Some(d)
+}
+
 pub fn apply(world: &mut World) {
     let keys = world.resource::<ButtonInput<KeyCode>>();
     let Some(key) = KEYS.iter().copied().find(|k| keys.just_pressed(*k)) else { return };
@@ -47,9 +63,10 @@ pub fn apply(world: &mut World) {
     if world.resource::<ButtonInput<MouseButton>>().get_pressed().next().is_some() {
         return;
     }
+    let flat = world.resource::<UiState>().flat_axes();
     {
         let u = world.resource::<UiState>();
-        if !matches!(u.tool, Tool::Select | Tool::Move) || u.typing || u.text_typing || u.popup_open || u.extra.ctx.is_some() || u.extra.confirm_delete.is_some() || u.browser.big || u.overlay.pick.is_some() || u.hd.drag.is_some() || u.grips.busy() || u.drag.is_some() || u.flying {
+        if !(matches!(u.tool, Tool::Select | Tool::Move) || (flat.is_some() && u.tool == Tool::Block)) || u.typing || u.text_typing || u.popup_open || u.extra.ctx.is_some() || u.extra.confirm_delete.is_some() || u.browser.big || u.overlay.pick.is_some() || u.hd.drag.is_some() || u.grips.busy() || u.drag.is_some() || u.flying {
             return;
         }
         let kc = super::key_ctx(u, world.resource::<ViewState>(), world.resource::<crate::settings::Settings>());
@@ -70,7 +87,11 @@ pub fn apply(world: &mut World) {
     let Some(cam) = cam else { return };
     let src = |v: Vec3| crate::scene::to_source(v);
     let step = world.resource::<ViewState>().move_step(ctrl) as f64;
-    let Some(d) = delta(key, src(*cam.right()), src(*cam.forward()), src(*cam.up()), step) else { return };
+    let d = match flat {
+        Some(axes) => flat_delta(key, axes, step),
+        None => delta(key, src(*cam.right()), src(*cam.forward()), src(*cam.up()), step),
+    };
+    let Some(d) = d else { return };
     let mut a = world.resource_mut::<Actions>();
     if blocks {
         a.push(Action::Brush(crate::brushes::BrushReq { op: "move".into(), delta: Some(d), ..Default::default() }));

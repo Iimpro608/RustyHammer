@@ -30,6 +30,7 @@ pub(crate) mod blockpts;
 pub(crate) mod figdraw;
 pub(crate) mod textdraw;
 pub mod matrow;
+pub mod roadcard;
 pub(crate) mod ladder;
 pub(crate) mod rope;
 mod decal;
@@ -43,7 +44,7 @@ pub(crate) mod lift;
 pub(crate) mod more;
 pub(crate) mod newmap;
 mod nogame;
-mod ortho;
+pub(crate) mod ortho;
 pub(crate) mod overlay;
 pub(crate) mod packs;
 pub(crate) mod resources;
@@ -60,13 +61,19 @@ pub(crate) mod terrain;
 pub(crate) mod theme;
 mod things;
 mod prefabs;
+pub mod tomodel;
+pub mod cover;
+pub mod taper;
 pub(crate) mod mech;
 pub(crate) mod typing;
+pub(crate) mod tone;
 pub(crate) mod toolgroups;
 pub(crate) mod modebar;
 mod optpanel;
 mod palette;
 mod windows;
+pub(crate) mod workgrid;
+mod guides;
 
 pub use extra::ui_command;
 
@@ -96,7 +103,7 @@ use crate::layers::Layer;
 use crate::minimap::{self, Minimap};
 use crate::scene::{self, to_source};
 use crate::tools::{self, Figures, Groups, UNITS_PER_M};
-use crate::{Autosave, CamCtl, Cli, Loaded, Loader, MainCam, Places};
+use crate::{Autosave, CamCtl, Cli, Loaded, Loader, MainCam};
 
 /// Per-entity selection boxes drawn at most; a larger selection also gets one box around all of it.
 const MAX_SEL_BOXES: usize = 400;
@@ -607,6 +614,8 @@ impl UiState {
 
 pub fn add(app: &mut App) {
     textaudit::add(app);
+    workgrid::add(app);
+    ortho::add(app);
     crate::mouse::add(app);
     app.add_plugins(EguiPlugin::default())
         .insert_resource(UiState::new())
@@ -1241,7 +1250,7 @@ fn hotkeys(
             }
             ui.tool = Tool::Select;
         } else if finder.active() {
-            actions.push(Action::Where { ids: None, model: None, class: None, step: None, select_all: false, clear: true, exact: false, tag: None, site: None, layer: None, expr: None });
+            actions.push(Action::Where { ids: None, model: None, class: None, step: None, select_all: false, clear: true, exact: false, tag: None, layer: None, expr: None });
         } else if has_sel {
             actions.push(Action::Select { ids: None, add: false, remove: false, toggle: false, clear: true, min: None, max: None, exact: true });
         } else if ui.tg.open.is_some() {
@@ -1413,7 +1422,7 @@ pub(crate) fn key_ctx(u: &UiState, view: &ViewState, set: &Settings) -> cmds::Ke
         kept: kept_keys(u),
         held,
         typing: u.typing,
-        busy: u.flying || u.drag.is_some(),
+        busy: u.flying || u.drag.is_some() || u.extra.ortho.editing(),
         covered,
     }
 }
@@ -2707,17 +2716,21 @@ fn icon_occlusion(world: &mut World) {
     let Some(ed) = world.get_resource::<editor::Editor>() else { return };
     let bvh = ed.world_bvh.clone();
     let Some(cam) = world.query_filtered::<&Transform, With<MainCam>>().iter(world).next().map(|t| t.translation) else { return };
-    let range = world.resource::<Settings>().marker_range;
+    let settings = world.resource::<Settings>();
+    if !settings.markers {
+        return;
+    }
+    let range = settings.marker_range;
     let ents = world.resource::<Ents>();
-    let mut ids: Vec<u64> = ents.markers.iter().copied().collect();
-    ids.sort_unstable();
+    let ids = &ents.markers;
     if ids.is_empty() {
         return;
     }
     let n = ids.len().div_ceil(8).max(1);
     let start = world.resource::<UiState>().occl_cursor % ids.len();
     let mut res = Vec::new();
-    for id in ids.iter().cycle().skip(start).take(n.min(ids.len())) {
+    // A stable set keeps its iteration order. If it changes while loading, the next pass catches up.
+    for id in ids.iter().cycle().skip(start).take(n) {
         let Some(p) = ents.pick.get(id) else { continue };
         // the point the icon is drawn at (a spawn's is the middle of its box, not its feet on the floor)
         let o = p.world_from_local.transform_point3((p.local_min + p.local_max) * 0.5);
@@ -2808,6 +2821,13 @@ pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, 
     }
     if sel.ids.len() > MAX_SEL_BOXES && lo.x <= hi.x {
         gizmos.cube(Transform::from_translation((lo + hi) * 0.5).with_scale(hi - lo), gold);
+    }
+    // where the «Расставить» item under the mouse brings the selection, in the colour of its arrow
+    if let Some((_, lines, k)) = ui.as_ref().and_then(|u| u.extra.arrange_lines.as_ref()) {
+        let col = [Color::srgb(0.91, 0.34, 0.3), Color::srgb(0.38, 0.77, 0.38), Color::srgb(0.32, 0.6, 0.96)][(*k).min(2)];
+        for (a, b) in lines {
+            gizmos.line(*a, *b, col);
+        }
     }
     if let Some(ed) = &ed {
         if sel.ids.len() <= 50 {
@@ -3057,7 +3077,7 @@ fn kb(text: &str) -> egui::RichText {
 }
 
 type WorldRes<'a> = (Option<Res<'a, editor::Editor>>, Res<'a, Selection>, Res<'a, History>, Res<'a, ViewState>, Option<Res<'a, Lib>>, Res<'a, Ents>);
-type StatusRes<'a> = (Res<'a, Loaded>, Res<'a, Loader>, Res<'a, Places>, Res<'a, DiagnosticsStore>, Res<'a, Autosave>, Res<'a, Cli>);
+type StatusRes<'a> = (Res<'a, Loaded>, Res<'a, Loader>, Res<'a, DiagnosticsStore>, Res<'a, Autosave>, Res<'a, Cli>);
 type ExtraRes<'w, 's> = (
     Query<'w, 's, (&'static Camera, &'static GlobalTransform), With<MainCam>>,
     ResMut<'w, Minimap>,
@@ -3088,7 +3108,7 @@ fn ui_system(
     mut exit: MessageWriter<AppExit>,
     more: MoreRes,
     stage: StageRes,
-    (mut session, paths, explain, mut world_ui, listen, project): (ResMut<crate::app::Session>, Res<crate::AppPaths>, Res<explain::Explain>, ResMut<crate::world::WorldUi>, Option<Res<crate::listen::Listen>>, Option<Res<crate::app::project::ProjectState>>),
+    (mut session, explain, mut world_ui, listen, project): (ResMut<crate::app::Session>, Res<explain::Explain>, ResMut<crate::world::WorldUi>, Option<Res<crate::listen::Listen>>, Option<Res<crate::app::project::ProjectState>>),
     (lit, tview, ggrid, cordon_ui, (shape_draw, water_draw, ground_draw)): (
         Res<crate::lit::Lit>,
         Option<Res<crate::terrain::TerrainView>>,
@@ -3098,7 +3118,7 @@ fn ui_system(
     ),
 ) -> Result {
     let (ed, sel, hist, view, lib, ents) = world_res;
-    let (loaded, loader, places, diag, autosave, cli) = status_res;
+    let (loaded, loader, diag, autosave, cli) = status_res;
     let (cam_q, mut mm, env, restore, groups, clip, figs, ctl) = extra;
     let (mut sounds, mut settings, mut face_ui, face_view, mut build_ui) = more;
     let (finder, problems, brush_boxes, brush_view, hide_steps, brush_set) = stage;
@@ -3126,6 +3146,11 @@ fn ui_system(
     steady::track(&ctx, &ui_st.extra.rects);
     (ui_st.extra.key_caps, ui_st.extra.menu_keys) = keycap::take(&ctx);
     keycap::set_frame(key_ctx(&ui_st, &view, &settings), settings.key_caps);
+    if !form::folds_loaded(&ctx) {
+        form::folds_load(&ctx, &settings.card_folds);
+    } else if let Some(v) = form::folds_changed(&ctx) {
+        settings.card_folds = v;
+    }
     if !ui_st.fonts_set {
         theme::setup(&ctx);
         ui_st.icons = icons::load(&ctx);
@@ -3141,7 +3166,6 @@ fn ui_system(
     let has_sel = !sel.ids.is_empty();
     let ready = loaded.done && ed.is_some() && loaded.error.is_none();
     let dirty = ed.as_ref().map(|e| e.needs_save()).unwrap_or(false);
-    let unrecorded = ed.as_ref().is_some_and(|e| e.unrecorded.is_some());
     let rev = ed.as_ref().map(|e| e.revision).unwrap_or(0);
     let terrain_on = tview.as_ref().is_some_and(|t| t.on);
 
@@ -3202,26 +3226,8 @@ fn ui_system(
             let menus_w = ui.ctx().data(|d| d.get_temp::<f32>(menus_id)).unwrap_or(260.0);
             let menus_x = ui.cursor().min.x;
             let menus = ui.allocate_ui_with_layout(egui::vec2(menus_w, ui.available_height()), egui::Layout::left_to_right(egui::Align::Center), |ui| egui::MenuBar::new().config(keep_open).ui(ui, |ui| {
-            start::file_menu(ui, &mut actions, &mut session, &settings, ready, start::wf_ok(&paths));
+            start::file_menu(ui, &mut actions, &mut session, &settings, ready);
             let m = ui.menu_button("Места", |ui| {
-                // a large interface on a small screen leaves less height than the list of places takes;
-                // the bookmarks and «Запомнить вид» below stay in sight
-                let tall = (ui.ctx().content_rect().height() - 140.0).max(160.0);
-                let room = (ui.ctx().content_rect().bottom() - 110.0 - ui.cursor().top() - 8.0).max(120.0);
-                egui::ScrollArea::vertical().id_salt("places_menu").max_height(tall.min(room)).show(ui, |ui| {
-                    for (key, _, _) in &places.0 {
-                        let r = ui.button(crate::place_label(key));
-                        theme::mark(ui.ctx(), format!("place:{key}"), r.rect);
-                        if r.clicked() {
-                            actions.push(Action::Teleport { name: Some(key.clone()) });
-                            ui.close();
-                        }
-                    }
-                });
-                if places.0.is_empty() {
-                    ui.label(kb("Нет списка мест (build/shots.json)"));
-                }
-                ui.separator();
                 ui.label(theme::faint("Мои закладки"));
                 let mut del = None;
                 for b in &u.extra.bookmarks {
@@ -3318,6 +3324,8 @@ fn ui_system(
                 let even = crate::daylight::even_now(&env, &lit);
                 menu_flag(ui, settings.ground_grid, "Сетка на земле", "grid", Cmd::GroundGrid, &mut u.extra.cmds);
                 menu_flag(ui, view.snap, "Привязка к сетке", "snap", Cmd::Snap, &mut u.extra.cmds);
+                menu_flag(ui, settings.work_grid, "Сетка у курсора", "work_grid", Cmd::WorkGrid, &mut u.extra.cmds);
+                menu_flag(ui, settings.block_sizes, "Размеры при работе", "block_sizes", Cmd::BlockSizes, &mut u.extra.cmds);
                 menu_flag(ui, even, "Править при свете", "even", Cmd::Daylight, &mut u.extra.cmds);
                 menu_flag(ui, terrain_on, "Участки рельефа", "terrain", Cmd::TerrainView, &mut u.extra.cmds);
                 menu_flag(ui, settings.markers, "Значки сущностей", "markers", Cmd::Markers, &mut u.extra.cmds);
@@ -3351,6 +3359,20 @@ fn ui_system(
             });
             theme::mark(ui.ctx(), "menu:Вид", m.response.rect);
             let m = ui.menu_button("2D", |ui| {
+                ui.label(theme::dim("Рядом с 3D"));
+                for l in ortho::Layout::ALL {
+                    let r = ui.radio(settings.view_layout == l.code(), l.label());
+                    theme::mark(ui.ctx(), format!("view2d:layout:{}", l.code()), r.rect);
+                    if r.clicked() {
+                        settings.view_layout = l.code().into();
+                        if l != ortho::Layout::Only3d {
+                            settings.view_layout_split = l.code().into();
+                        }
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                ui.label(theme::dim("Отдельными окнами"));
                 for (c, a, k) in [(Cmd::ViewTop, ortho::Axis::Top, "top"), (Cmd::ViewFront, ortho::Axis::Front, "front"), (Cmd::ViewSide, ortho::Axis::Side, "side")] {
                     let mut on = u.extra.ortho.get(a).on;
                     let r = ui.checkbox(&mut on, cmds::def(c).label);
@@ -3380,7 +3402,7 @@ fn ui_system(
             let modes = [(Icon::Select, "Простой", "Самое нужное: двигать, повернуть, поставить, удалить"), (Icon::More, "Полный", "Все инструменты и панели")];
             // what fits decides what is shown: the row of window icons folds into «Ещё», then the view
             // switches into one menu; the saved note keeps to its dot's tooltip when there is no room for it
-            let note = if unrecorded { "правки не записаны".to_string() } else { start::saved_note(dirty, ready, &session) };
+            let note = start::saved_note(dirty, ready, &session);
             let note_w = ui.painter().layout_no_wrap(note.clone(), egui::FontId::proportional(12.0), theme::TEXT_FAINT).size().x;
             let seg_w = theme::segmented_width(ui, &modes) + 6.0;
             let step_text = format!("шаг {}", crate::names::num(view.block_grid() as f64, 0));
@@ -3394,7 +3416,7 @@ fn ui_system(
             let help_w = 2.0 * (B + gap) + learn_w;
             let row_w = 7.0 * (B + gap) + 6.0;
             let more_w = ui.painter().layout_no_wrap("Ещё".into(), egui::TextStyle::Button.resolve(ui.style()), theme::TEXT).size().x + 2.0 * ui.spacing().button_padding.x + gap;
-            let toggles_w = 6.0 * (B + gap) + step_w + 12.0;
+            let toggles_w = 7.0 * (B + gap) + step_w + 12.0;
             // the folded view switches are a text menu «Вид ▾», wider than one icon
             let fold_w = ui.painter().layout_no_wrap("Вид ▾".into(), egui::TextStyle::Button.resolve(ui.style()), theme::TEXT).size().x + 2.0 * ui.spacing().button_padding.x + gap + 12.0;
             // the right side is laid out for the wider of the two menu rows, so switching the layout does not
@@ -3531,7 +3553,14 @@ fn ui_system(
                     if view.snap { "включена" } else { "выключена" },
                     view.step_words(),
                 );
-                let flags: [(&str, Icon, bool, String, Cmd); 6] = [
+                let docked = s.view_layout != "3d";
+                let layout_tip = if docked {
+                    "Сейчас рядом с 3D — 2D-виды. Нажмите — только 3D. Раскладку выбирают в меню «2D»".to_string()
+                } else {
+                    format!("Поставить рядом с 3D {}: блоки рисуются и меняют размер по сетке. Раскладку выбирают в меню «2D»", if s.view_layout_split == "four" { "три 2D-вида" } else { "2D-вид сверху" })
+                };
+                let flags: [(&str, Icon, bool, String, Cmd); 7] = [
+                    ("layout", Icon::ViewLayout, docked, layout_tip, Cmd::ViewLayout),
                     ("top", Icon::View2dTop, top2d, cmds::tip(Cmd::ViewTop, s), Cmd::ViewTop),
                     ("markers", Icon::ViewMarkers, s.markers, "Значки сущностей над видом: свет, звук, точки появления".into(), Cmd::Markers),
                     ("terrain", Icon::ViewTerrain, terrain_on, "Участки рельефа: границы кусков земли".into(), Cmd::TerrainView),
@@ -3543,7 +3572,7 @@ fn ui_system(
                     "folded": fold,
                     "icons_row": icons_row,
                     "note": show_note,
-                    "grid": s.ground_grid, "snap": view.snap, "step": view.grid, "angle": view.angle_snap, "even": even, "terrain": terrain_on, "markers": s.markers, "top": top2d,
+                    "grid": s.ground_grid, "snap": view.snap, "step": view.grid, "angle": view.angle_snap, "even": even, "terrain": terrain_on, "markers": s.markers, "top": top2d, "layout": s.view_layout,
                 });
                 if fold {
                     let m = ui.menu_button(egui::RichText::new("Вид ▾"), |ui| {
@@ -3643,7 +3672,6 @@ fn ui_system(
                 if let Some(port) = cli.control_port.filter(|_| !simple) {
                     ui.label(theme::faint(format!("порт {port}")));
                 }
-                start::mode_badge(ui, &session);
                 if has_sel {
                     ui.label(theme::dim(format!("выбрано {}", sel.ids.len())));
                 }
@@ -3770,7 +3798,7 @@ fn ui_system(
             if theme::tool_tile_key(ui, set, Icon::Save, "Сохранить", &save_tip, dirty, ready && !actions.saving(), h, keycap::cmd(Cmd::Save).as_deref()) {
                 actions.push(Action::Save { path: None });
             }
-            let building = actions.build.as_ref().map(|b| !b.proc.done()).unwrap_or(false) || crate::buildjob::busy();
+            let building = crate::buildjob::busy();
             if theme::tool_tile_key(ui, set, Icon::Build, "Собрать", &format!("{}: черновик, область или полная сборка", cmds::tip(Cmd::Build, st)), building, ready, h, keycap::cmd(Cmd::Build).as_deref()) {
                 crate::buildjob::open_dialog();
             }
@@ -3911,6 +3939,10 @@ fn ui_system(
             theme::mark(ui.ctx(), "prefab:panel", out.inner_rect);
         }
         prefabs::dialog(ui.ctx(), u, &mut actions);
+        tomodel::dialog(ui.ctx(), &mut actions);
+        cover::dialog(ui.ctx(), &mut actions);
+        taper::dialog(ui.ctx(), &mut actions);
+        roadcard::flush(ui.ctx(), &mut actions, brush_view.and_then(|v| v.road.as_ref()).map(|r| (r.rec, r.epoch)));
         things::cursor_hint(ui.ctx(), u);
         if u.tool == Tool::Block {
             // «Надпись» with a plate is taller than a 900-high window: the card scrolls inside the panel, and keeps
@@ -3955,7 +3987,7 @@ fn ui_system(
                 ui,
                 u,
                 &mut actions,
-                card::CardCtx { ed: ed.as_deref(), sel: &sel, view: &view, lib: lib.as_deref(), groups: &groups, clip: &clip, cat: catalog.as_deref_mut(), tex: &tex, sounds: &mut sounds, brush: brush_view },
+                card::CardCtx { ed: ed.as_deref(), sel: &sel, view: &view, lib: lib.as_deref(), groups: &groups, clip: &clip, cat: catalog.as_deref_mut(), tex: &tex, sounds: &mut sounds, brush: brush_view, faces: Some(&mut *face_ui) },
             ),
             Tab::World => crate::world_ui::panel(ui, &mut world_ui, ed.as_deref(), lib.as_deref(), &mut actions, &sel, &mut sounds, listen.as_deref()),
             Tab::Opt => {
@@ -3969,6 +4001,29 @@ fn ui_system(
     u.extra.marks.insert("side", side_r.response.rect);
     theme::mark(&ctx, "side", side_r.response.rect);
     fade::drawn(&ctx, fade::SIDE, Some(side_r.response.rect));
+    let cam_info = cam_q.single().ok().map(|(_, gt)| ortho::CamInfo { pos: to_source(gt.translation()), dir: gt.forward().as_vec3() });
+    if let (Some(ed), true) = (ed.as_deref(), ready) {
+        let mut cx = extra::Cx {
+            actions: &mut actions,
+            ed,
+            sel: &sel,
+            ents: &ents,
+            view: &view,
+            hist: &hist,
+            lib: lib.as_deref(),
+            cat: catalog.as_deref(),
+            settings: &mut settings,
+            finder: &finder,
+            problems: &problems,
+            clip: !clip.is_empty(),
+            groups: &groups,
+            brush: brush_view,
+        };
+        let (boxes, ids) = brush_boxes.as_deref().map(|b| (b.0.as_slice(), b.1.as_slice())).unwrap_or((&[], &[]));
+        let sc = ortho::Scene { cam: cam_info.as_ref(), mm: &mm, mm_tex, boxes, ids, bk: brush_set.as_deref() };
+        let mut top = (world_ui.open && world_ui.zones_on).then(|| crate::zones::Top { list: crate::zones::list(ed), picked: crate::zones::selected(ed, &sel), w: &mut world_ui, listen: listen.as_deref() });
+        ortho::docked(&mut root, u, &mut cx, sc, top.as_mut());
+    }
     let view_rect = root.available_rect_before_wrap();
     u.extra.marks.insert("view", view_rect);
     theme::set_view_rect(view_rect);
@@ -3982,7 +4037,7 @@ fn ui_system(
             u.toast = Some((m.clone(), std::time::Instant::now()));
         }
     }
-    // the working-copy save waits for edits.py for seconds: say so for as long as it runs
+    // a save still in the queue: say so for as long as it waits
     const SAVING: &str = "Сохраняю… записываю правки";
     if actions.saving() {
         u.toast = Some((SAVING.into(), std::time::Instant::now()));
@@ -4066,7 +4121,8 @@ fn ui_system(
             }
             measure_report = Some((serde_json::json!(report), serde_json::json!(u.measure.0.map(to_source))));
         }
-        if let (Tool::Block, Some((lo, hi))) = (&u.tool, u.block_box) {
+        // with sizes on the blocks they stand along its edges instead (workgrid)
+        if let (Tool::Block, Some((lo, hi)), false) = (&u.tool, u.block_box, settings.block_sizes) {
             let top = Vec3::from_array(crate::scene::to_bevy32([((lo[0] + hi[0]) / 2.0) as f32, ((lo[1] + hi[1]) / 2.0) as f32, hi[2] as f32]));
             if let Ok(sp) = cam.world_to_viewport(gt, top) {
                 let n = |x: f64| crate::names::num(x, 0);
@@ -4117,7 +4173,6 @@ fn ui_system(
             settings: &mut settings,
             finder: &finder,
             problems: &problems,
-            places: &places,
             clip: !clip.is_empty(),
             groups: &groups,
             brush: brush_view,
@@ -4155,7 +4210,7 @@ fn ui_system(
 
     // the map from above, and the 2D top view, which lays the same picture under its boxes:
     // nothing to show, or the cached picture predates the map file: draw once, the old one stays on show
-    if (mm.show || u.extra.ortho.get(ortho::Axis::Top).on) && ready && (mm.image.is_none() || mm.outdated) && !mm.busy && !mm.queued && mm.error.is_none() {
+    if (mm.show || u.extra.ortho.get(ortho::Axis::Top).on || u.extra.ortho.get(ortho::Axis::Top).shown) && ready && (mm.image.is_none() || mm.outdated) && !mm.busy && !mm.queued && mm.error.is_none() {
         actions.push(Action::Minimap { show: None, refresh: true, path: None });
         mm.queued = true;
     }
@@ -4198,27 +4253,6 @@ fn ui_system(
                 let (a, b) = minimap::to_picture(&mm, x, y);
                 rect.min + egui::vec2(a * rect.width(), b * rect.height())
             };
-            // names try the four sides of their dot and stay inside the picture; one that fits nowhere free
-            // is left to the hover text
-            let mut taken: Vec<egui::Rect> = Vec::new();
-            let mut unnamed: Vec<(egui::Pos2, &str)> = Vec::new();
-            for (key, pos, _) in &places.0 {
-                let q = to_px(pos[0], pos[1]);
-                p.circle_filled(q, 3.0, egui::Color32::from_rgb(240, 220, 150));
-                let name = crate::place_label(key);
-                let g = p.layout_no_wrap(name.to_string(), egui::FontId::proportional(12.0), egui::Color32::from_rgb(250, 240, 210));
-                let sz = g.size() + egui::vec2(6.0, 2.0);
-                let spots = [q + egui::vec2(5.0, -sz.y / 2.0), q + egui::vec2(-5.0 - sz.x, -sz.y / 2.0), q + egui::vec2(-sz.x / 2.0, -5.0 - sz.y), q + egui::vec2(-sz.x / 2.0, 5.0)];
-                let free = spots.iter().map(|m| egui::Rect::from_min_size(*m, sz)).find(|r| rect.contains_rect(*r) && !taken.iter().any(|t| t.expand(1.0).intersects(*r)));
-                match free {
-                    Some(rr) => {
-                        p.rect_filled(rr, 3.0, egui::Color32::from_black_alpha(150));
-                        p.galley(rr.min + egui::vec2(3.0, 1.0), g, egui::Color32::WHITE);
-                        taken.push(rr);
-                    }
-                    None => unnamed.push((q, name)),
-                }
-            }
             if let Ok((_, gt)) = cam_q.single() {
                 let s = to_source(gt.translation());
                 let q = to_px(s[0], s[1]);
@@ -4239,9 +4273,7 @@ fn ui_system(
             }
             if let Some(hp) = resp.hover_pos() {
                 let s = minimap::to_source(&mm, (hp.x - rect.min.x) / rect.width(), (hp.y - rect.min.y) / rect.height());
-                let near = unnamed.iter().filter(|(q, _)| q.distance(hp) < 10.0).map(|(_, n)| *n).collect::<Vec<_>>().join(", ");
-                let lead = if near.is_empty() { String::new() } else { format!("{near}\n") };
-                resp.clone().on_hover_text(format!("{lead}{}", cmds::fill(&format!("x {:.0}  y {:.0} · {{mouse:right}} — ещё", s[0], s[1]))));
+                resp.clone().on_hover_text(cmds::fill(&format!("x {:.0}  y {:.0} · {{mouse:right}} — ещё", s[0], s[1])));
             }
             resp.context_menu(|ui| {
                 let at = ui.ctx().input(|i| i.pointer.press_origin()).unwrap_or(rect.center());
@@ -4258,7 +4290,7 @@ fn ui_system(
                     ui.close();
                 }
                 if finder.active() && ui.button("Закончить поиск").clicked() {
-                    actions.push(Action::Where { ids: None, model: None, class: None, step: None, select_all: false, clear: true, exact: false, tag: None, site: None, layer: None, expr: None });
+                    actions.push(Action::Where { ids: None, model: None, class: None, step: None, select_all: false, clear: true, exact: false, tag: None, layer: None, expr: None });
                     ui.close();
                 }
             });
@@ -4349,46 +4381,6 @@ fn ui_system(
             actions.report = None;
         }
     }
-    let mut clear_build = false;
-    if let Some(b) = &actions.build {
-        let running = !b.proc.done();
-        let code = b.proc.exit();
-        let title = if running {
-            "Сборка тестовой карты"
-        } else if code == Some(0) {
-            "Сборка готова"
-        } else {
-            "Сборка не удалась"
-        };
-        egui::Window::new(title).constrain_to(crate::ui::theme::work_rect()).collapsible(true).resizable(true).default_width(520.0_f32.min(ctx.content_rect().width() - 380.0).max(240.0)).anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-360.0, -40.0)).show(&ctx, |ui| {
-            let lines = b.proc.lines();
-            if running {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(format!("идёт {:.0} с — можно работать дальше; игровой сервер не трогается", b.started.elapsed().as_secs_f32()));
-                });
-            } else if code != Some(0) {
-                ui.colored_label(egui::Color32::LIGHT_RED, build_failure_ru(&lines, code));
-                ui.label(kb(&format!("Карта в игре не обновлена. Журнал редактора: {}", crate::log::path().display())));
-            }
-            egui::ScrollArea::vertical().max_height(220.0).stick_to_bottom(true).show(ui, |ui| {
-                for l in lines.iter().rev().take(200).rev() {
-                    let err = l.contains("ОШИБКА") || l.contains("Traceback") || l.contains("Error");
-                    if err {
-                        ui.colored_label(egui::Color32::LIGHT_RED, l);
-                    } else {
-                        ui.label(egui::RichText::new(l).size(12.5));
-                    }
-                }
-            });
-            if !running && ui.button("Закрыть").clicked() {
-                clear_build = true;
-            }
-        });
-    }
-    if clear_build {
-        actions.build = None;
-    }
     if let Some(cat) = catalog.as_deref_mut() {
         browser::tag_window(&ctx, u, cat, &tex);
     }
@@ -4406,7 +4398,6 @@ fn ui_system(
         settings.legend = false;
     }
     if let (Some(ed), true) = (ed.as_deref(), ready) {
-        let cam_info = cam_q.single().ok().map(|(_, gt)| ortho::CamInfo { pos: to_source(gt.translation()), dir: gt.forward().as_vec3() });
         let mut cx = extra::Cx {
             actions: &mut actions,
             ed,
@@ -4419,20 +4410,21 @@ fn ui_system(
             settings: &mut settings,
             finder: &finder,
             problems: &problems,
-            places: &places,
             clip: !clip.is_empty(),
             groups: &groups,
             brush: brush_view,
         };
         let mut top = (world_ui.open && world_ui.zones_on).then(|| crate::zones::Top { list: crate::zones::list(ed), picked: crate::zones::selected(ed, &sel), w: &mut world_ui, listen: listen.as_deref() });
-        ortho::windows(&ctx, u, &mut cx, cam_info, &mm, mm_tex, brush_boxes.as_deref().map(|b| (b.0.as_slice(), b.1.as_slice())).unwrap_or((&[], &[])), brush_set.as_deref(), view_rect, top.as_mut());
+        let (boxes, ids) = brush_boxes.as_deref().map(|b| (b.0.as_slice(), b.1.as_slice())).unwrap_or((&[], &[]));
+        let sc = ortho::Scene { cam: cam_info.as_ref(), mm: &mm, mm_tex, boxes, ids, bk: brush_set.as_deref() };
+        ortho::windows(&ctx, u, &mut cx, sc, view_rect, top.as_mut());
         if collab.viewer() && u.extra.ortho.editing() {
             u.extra.ortho.drop_drags();
             if collab.refuse_viewer() {
                 modebar::say_ui(u, crate::collab::client::VIEWER_TEXT.into(), None);
             }
         }
-        palette::palette(&ctx, u, &mut cx, ready, palette::More { session: &mut session, wf: start::wf_ok(&paths) });
+        palette::palette(&ctx, u, &mut cx, ready, palette::More { session: &mut session });
         let np = problems.items.iter().filter(|p| !problems.off.contains(&p.kind) && (!simple || ents.mine.contains(&p.id))).count();
         more::window(&ctx, u, cx.settings, np);
         if let Some(lib) = lib.as_deref() {
@@ -4528,7 +4520,7 @@ fn ui_system(
         let titles = |ids: &[u64]| -> Vec<String> { ids.iter().take(12).map(|id| overlay::title(ed, cat, *id)).collect() };
         let stacks: Vec<usize> = u.overlay.badges.iter().map(|b| b.2.len()).collect();
         // built apart: one json! of the whole report runs past the macro recursion limit
-        let views = ortho::Axis::ALL.iter().filter(|a| u.extra.ortho.get(**a).on).map(|a| serde_json::json!({"view": a.code(), "drawn": u.extra.ortho.get(*a).drawn, "dots": u.extra.ortho.get(*a).dots, "hover": u.extra.ortho.get(*a).hover, "hover_block": u.extra.ortho.get(*a).hover_block, "scale": u.extra.ortho.get(*a).scale, "center": [u.extra.ortho.get(*a).center.0, u.extra.ortho.get(*a).center.1]})).collect::<Vec<_>>();
+        let views = u.extra.ortho.report(ortho::Layout::parse(&settings.view_layout));
         let cat_rows: Vec<serde_json::Value> =
             u.browser.cat_rows.iter().zip(&u.browser.cat_labels).take(24).map(|(p, l)| serde_json::json!({"model": p, "title": l, "cat": cat.and_then(|c| c.item(p)).map(|i| i.cat.clone()), "kind": cat.map(|c| c.tags_of(p).into_iter().find(|t| t.starts_with("kind_"))), "noun": cat.and_then(|c| c.tags.get(p)).map(|a| a.noun.clone()), "pack": cat.and_then(|c| c.item(p)).map(|i| i.pack.clone()), "why": cat.and_then(|c| c.why(p, &u.browser.search))})).collect();
         let brush_card = u.brush_card.take();
@@ -4570,7 +4562,7 @@ fn ui_system(
                 extra::CtxTarget::Structure => serde_json::json!({"target": "structure", "at": [m.at.x * zoom, m.at.y * zoom]}),
                 extra::CtxTarget::Ground(p) => serde_json::json!({"target": "ground", "at": [m.at.x * zoom, m.at.y * zoom], "point": to_source(p)}),
             }),
-            "finder": finder.active().then(|| serde_json::json!({"label": finder.label, "keys": finder.keys, "count": finder.ids.len(), "cur": finder.cur, "sites": u.extra.finder_sites})),
+            "finder": finder.active().then(|| serde_json::json!({"label": finder.label, "keys": finder.keys, "count": finder.ids.len(), "cur": finder.cur})),
             "problems": problems.items.len(),
             "windows": {"keys": u.extra.keys_open, "stats": u.extra.stats_open, "problems": u.extra.problems_open, "history": u.extra.history_open, "confirm_delete": u.extra.confirm_delete.as_ref().map(|v| v.len())},
             "views": views,
@@ -4680,26 +4672,6 @@ pub(crate) fn check_strip(ctx: &egui::Context, r: egui::Rect) {
     let band = egui::Rect::from_center_size(egui::pos2(r.center().x, r.bottom() - 11.0), g.size() + egui::vec2(16.0, 4.0));
     p.rect_filled(band, 3.0, theme::WARN.gamma_multiply(0.85));
     p.galley(band.min + egui::vec2(8.0, 2.0), g, egui::Color32::from_gray(20));
-}
-
-/// The likely reason for a failed build, in words.
-fn build_failure_ru(lines: &[String], code: Option<i32>) -> String {
-    let all = lines.join("\n").to_lowercase();
-    let why = if all.contains("leak") {
-        "карта «протекает» — где-то дыра наружу (вода, окно, щель между блоками)"
-    } else if all.contains("max_map") || all.contains("exceeded") || all.contains("limit") {
-        "превышен один из пределов движка (число вещей, граней или света)"
-    } else if all.contains("no such file") || all.contains("not found") || all.contains("не найден") {
-        "не найден нужный файл — модель, материал или инструмент сборки"
-    } else if all.contains("traceback") {
-        "ошибка в скрипте сборки"
-    } else {
-        "компилятор остановился с ошибкой"
-    };
-    match code {
-        Some(c) => format!("Сборка не удалась (код {c}): {why}."),
-        None => format!("Сборка не удалась: {why}."),
-    }
 }
 
 /// The numbers of the next pipe or dome: one drag and a few numbers, nothing more.

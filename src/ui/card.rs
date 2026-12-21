@@ -30,6 +30,8 @@ pub struct CardCtx<'a> {
     pub tex: &'a HashMap<String, TextureId>,
     pub sounds: &'a mut Sounds,
     pub brush: Option<&'a crate::brushes::BrushView>,
+    /// Material pictures, for a card that shows materials as tiles.
+    pub faces: Option<&'a mut crate::faces::FaceUi>,
 }
 
 #[derive(Default)]
@@ -138,7 +140,17 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: CardC
             if !first {
                 super::things::brush_other(ui, u, actions, ed, b, false);
             }
-            u.brush_card = Some(crate::brushes::card(ui, &u.icons, actions, b, u.simple));
+            let vfs = c.lib.map(|l| l.vfs.clone());
+            let mut faces = c.faces;
+            let mut pics = |ctx: &egui::Context, name: &str| match (faces.as_deref_mut(), vfs.as_ref()) {
+                (Some(f), Some(v)) => match f.thumb(ctx, v, name) {
+                    Some(t) => super::roadcard::Pic::Ready(t),
+                    None if !super::roadcard::found(v, name) => super::roadcard::Pic::Missing,
+                    None => super::roadcard::Pic::Loading,
+                },
+                _ => super::roadcard::Pic::Loading,
+            };
+            u.brush_card = Some(crate::brushes::card(ui, &u.icons, actions, b, u.simple, &mut pics));
             if !first {
                 super::things::brush_other(ui, u, actions, ed, b, true);
             }
@@ -298,6 +310,7 @@ fn simple_toolbar(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: 
             actions.push(Action::Delete { ids: None });
         }
     });
+    back_row(ui, u, actions, c);
     if replace {
         u.extra.cmds.push(crate::cmds::Cmd::Replace);
     }
@@ -395,6 +408,17 @@ fn toolbar(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: &CardCt
         }
     });
     u.card.more = more;
+    back_row(ui, u, actions, c);
+}
+
+/// «Вернуть блоки» under the buttons, for one model made of blocks whose blocks are kept.
+fn back_row(ui: &mut egui::Ui, u: &UiState, actions: &mut Actions, c: &CardCtx) {
+    if c.sel.ids.len() != 1 || c.brush.is_some_and(|b| b.count > 0) {
+        return;
+    }
+    let model = c.sel.ids.iter().next().and_then(|id| c.ed.and_then(|ed| ed.doc.get(*id))).and_then(scene::prop_model);
+    let root = c.lib.and_then(|l| l.vfs.project_root());
+    super::tomodel::back_button(ui, &u.icons, actions, root.as_deref(), model.as_deref());
 }
 
 fn more_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: &CardCtx, e: Option<&Ent>) {
@@ -407,7 +431,7 @@ fn more_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: &Car
                 actions.push(Action::Copy { ids: None, brushes: None });
             }
             if ui.add_enabled(!c.clip.is_empty(), egui::Button::new(format!("Вставить у взгляда ({})", c.clip.count()))).on_hover_text(cmds::fill("{key:edit.paste} вставляет у курсора")).clicked() {
-                actions.push(Action::Paste { pos: None });
+                actions.push(Action::Paste { pos: None, in_place: false });
             }
         });
         ui.horizontal(|ui| {

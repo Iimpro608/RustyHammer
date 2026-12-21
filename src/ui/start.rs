@@ -1,4 +1,4 @@
-//! The start screen (recent maps, open, the Widows Field working copy), the File menu, «О программе»,
+//! The start screen (recent maps, open, new map), the File menu, «О программе»,
 //! the unsaved-changes question and the drop target. Whatever is chosen goes out as an `app` action.
 
 use std::collections::HashMap;
@@ -10,11 +10,11 @@ use bevy_egui::{EguiContexts, egui};
 use super::theme::{self, ACCENT, BG, PANEL, TEXT, TEXT_DIM, TEXT_FAINT};
 use super::UiState;
 use crate::actions::{Action, Actions};
-use crate::app::{self, AppReq, DialogKind, MapMode, Session, recent, time};
+use crate::app::{self, AppReq, DialogKind, Session, recent, time};
 use crate::cmds::{self, Cmd};
 use crate::icons::{self, Icon, IconSet};
 use crate::settings::Settings;
-use crate::{AppPaths, Loaded, Loader};
+use crate::{Loaded, Loader};
 
 const LOGO: &[u8] = include_bytes!("../../assets/app/rusty_hammer.png");
 const LOGO_SMALL: &[u8] = include_bytes!("../../assets/app/rusty_hammer_small.png");
@@ -110,10 +110,6 @@ fn shrink(src: &egui::ColorImage, n: usize) -> egui::ColorImage {
         })
         .collect();
     egui::ColorImage::new([n, n], px)
-}
-
-fn wf_available(paths: &AppPaths) -> bool {
-    paths.0.edits_py.is_file() || paths.0.edit_vmf().is_file()
 }
 
 /// Picture of the last view of a recent map, with its pixel size.
@@ -218,7 +214,7 @@ fn fit(p: &egui::Painter, text: &str, size: f32, color: egui::Color32, max_w: f3
     p.layout_job(job)
 }
 
-/// A long folder keeps its end: «…\maps\widows_field\edit».
+/// A long folder keeps its end: «…\maps\village\edit».
 fn fit_path(p: &egui::Painter, text: &str, size: f32, color: egui::Color32, max_w: f32) -> std::sync::Arc<egui::Galley> {
     let font = egui::FontId::proportional(size);
     let g = p.layout_no_wrap(text.to_string(), font.clone(), color);
@@ -253,15 +249,9 @@ fn counts_line(e: &recent::Entry) -> String {
     parts.join(" · ")
 }
 
-fn mode_text(code: &str) -> &'static str {
-    if code == "working_copy" { "рабочая копия генератора" } else { "обычная карта" }
-}
-
 const CARD_R: u8 = 10;
 const DARK_TEXT: egui::Color32 = egui::Color32::from_rgb(30, 24, 16);
 const ACCENT_HI: egui::Color32 = egui::Color32::from_rgb(242, 196, 116);
-/// The gear orange of the emblem, used only for glow and small marks.
-const EMBER: egui::Color32 = egui::Color32::from_rgb(236, 120, 30);
 
 /// A painted button; `primary` is the filled accent one. Returns the response for marks and clicks.
 fn action_button(ui: &mut egui::Ui, set: &IconSet, rect: egui::Rect, icon: Icon, title: &str, sub: &str, keys: &str, primary: bool, mark: &str) -> egui::Response {
@@ -376,13 +366,6 @@ fn recent_card(ui: &mut egui::Ui, st: &mut StartUi, set: &IconSet, e: &recent::E
         let cg = fit(&p, &counts_line(e), 12.0, TEXT_DIM, tw - ww - 12.0);
         p.galley(egui::pos2(rect.right() - pad - cg.size().x, y + 40.0), cg, TEXT_DIM);
     }
-    if e.mode == "working_copy" {
-        let g = p.layout_no_wrap("рабочая копия".into(), egui::FontId::proportional(12.0), ACCENT);
-        let chip = egui::Rect::from_min_size(pic.left_top() + egui::vec2(pad * 0.7, pad * 0.7), g.size() + egui::vec2(20.0, 8.0));
-        p.rect_filled(chip, 12, egui::Color32::from_black_alpha(185));
-        p.circle_filled(egui::pos2(chip.left() + 9.0, chip.center().y), 3.0, EMBER);
-        p.galley(egui::pos2(chip.left() + 15.0, chip.top() + 4.0), g, ACCENT);
-    }
     let edge = if selected && exists {
         egui::Stroke::new(2.0, ACCENT)
     } else if lit {
@@ -391,7 +374,7 @@ fn recent_card(ui: &mut egui::Ui, st: &mut StartUi, set: &IconSet, e: &recent::E
         egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 14))
     };
     p.rect_stroke(rect, CARD_R, edge, egui::StrokeKind::Outside);
-    let resp = resp.on_hover_text(format!("{}\n{}", e.path.display(), mode_text(&e.mode)));
+    let resp = resp.on_hover_text(e.path.display().to_string());
     let mut out = CardOut { open: resp.clicked() && exists, hovered: hov, ..Default::default() };
     resp.context_menu(|ui| {
         ui.set_min_width(200.0);
@@ -496,7 +479,7 @@ fn error_banner(ui: &mut egui::Ui, set: &IconSet, msg: &str) -> bool {
 fn first_steps(ui: &mut egui::Ui, area: egui::Rect) {
     let w = area.width().min(760.0);
     let steps = [
-        ("Откройте карту", "Рабочую копию Вдовьего поля или любой файл .vmf — кнопкой слева, {key:file.open} или перетащите файл в окно."),
+        ("Откройте карту", "Любой файл .vmf — кнопкой слева, {key:file.open} или перетащите файл в окно."),
         ("Осмотритесь", "Зажмите {mouse:right} и ведите мышь — взгляд повернётся; не отпуская, W A S D — лететь, {mouse:wheel} — скорость. {mouse:left} по вещи — выбрать её, стрелки на ней двигают её."),
         ("Сохраните", "{key:file.save}. Прежняя версия файла уходит в копии карты, её можно вернуть из меню «Файл»."),
     ];
@@ -551,12 +534,11 @@ fn first_steps(ui: &mut egui::Ui, area: egui::Rect) {
 }
 
 /// The whole window while no map is open.
-fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Session, actions: &mut Actions, loader: &Loader, loaded: &Loaded, settings: &Settings, paths: &AppPaths) {
+fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Session, actions: &mut Actions, loader: &Loader, loaded: &Loaded, settings: &Settings) {
     let full = ctx.viewport_rect();
     let mut root = egui::Ui::new(ctx.clone(), "start_root".into(), egui::UiBuilder::new().layer_id(egui::LayerId::background()).max_rect(full));
     let set = &u.icons;
     let loading = !loaded.done && s.opening.is_some() || (!loaded.done && !loader.map.is_empty());
-    let wf = wf_available(paths);
     let busy = loading || s.about || s.confirm.is_some() || s.dialog_open() || s.new_map;
     let ui = &mut root;
     let p = ui.painter().clone();
@@ -590,7 +572,7 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
     // the line about a missing game takes its room from the emblem, so the buttons stay where they were
     let es = ((lw * 0.42).clamp(128.0, 236.0) - line).max(64.0);
     // on a short window the emblem gives way so the buttons end above the version line in the corner
-    let buttons = if wf { 5.0 } else { 4.0 };
+    let buttons = 4.0;
     let below = 14.0 + 56.0 * 1.25 + 46.0 + buttons * (62.0 + 12.0) + 4.0;
     let es = es.min(full.bottom() - foot - 24.0 - inner.top() - below);
     // too short even for the small emblem: it goes, the name gets smaller, the buttons get lower
@@ -621,8 +603,7 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
         ((room / buttons - 6.0).clamp(30.0, 62.0), 6.0)
     };
     let open_r = egui::Rect::from_min_size(egui::pos2(left.left(), y), egui::vec2(lw, bh));
-    let primary_open = !s.recent.is_empty() || !wf;
-    if action_button(ui, set, open_r, Icon::FileOpen, "Открыть карту…", "Файл .vmf из любой папки", &cmds::keys_text(Cmd::FileOpen, settings), primary_open, "start:open").clicked() && !s.dialog_open() {
+    if action_button(ui, set, open_r, Icon::FileOpen, "Открыть карту…", "Файл .vmf из любой папки", &cmds::keys_text(Cmd::FileOpen, settings), true, "start:open").clicked() && !s.dialog_open() {
         actions.push(Action::App(AppReq::Dialog { kind: DialogKind::Open }));
     }
     y += bh + gap;
@@ -649,13 +630,6 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
         crate::collab::room::open_server(ui.ctx());
     }
     y += bh + gap;
-    if wf {
-        let r = egui::Rect::from_min_size(egui::pos2(left.left(), y), egui::vec2(lw, bh));
-        if action_button(ui, set, r, Icon::Project, "Рабочая копия Вдовьего поля", "Карта генератора: ваши правки записываются", "", !primary_open, "start:wf").clicked() {
-            actions.push(Action::App(AppReq::WorkingCopy { force: false, rebuild: false }));
-        }
-        y += bh + gap;
-    }
     // the corner line below keeps its place; on a short window the hint gives way to it
     let vy = full.bottom() - foot;
     let hint = p.layout_no_wrap("или перетащите файл .vmf в это окно".into(), egui::FontId::proportional(13.0), TEXT_FAINT);
@@ -716,14 +690,6 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
                 if error_banner(ui, set, &e) {
                     s.error = None;
                 }
-                if wf_ok(paths) && e.contains("рабочая копия") {
-                    ui.add_space(6.0);
-                    let b = ui.button("Пересобрать рабочую копию").on_hover_text("Собрать копию заново из карты генератора и записанных правок");
-                    theme::mark(ui.ctx(), "start:wf_rebuild", b.rect);
-                    if b.clicked() {
-                        actions.push(Action::App(AppReq::WorkingCopy { force: false, rebuild: true }));
-                    }
-                }
             })
             .response
             .rect;
@@ -749,7 +715,10 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
 /// taken.
 fn open_tabs(ui: &mut egui::Ui, actions: &mut Actions, area: egui::Rect, busy: bool) -> f32 {
     if !crate::tabs::keeper() {
-        let r = ui.painter().text(area.min, egui::Align2::LEFT_TOP, "Вкладки открыты в другом окне редактора — здесь можно открыть одну карту", egui::FontId::proportional(13.0), TEXT_FAINT);
+        if !crate::tabs::other_keeper_alive() {
+            return 0.0;
+        }
+        let r = ui.painter().text(area.min, egui::Align2::LEFT_TOP, "Второе окно редактора: здесь можно открыть одну карту, вкладки — в первом окне", egui::FontId::proportional(13.0), theme::WARN);
         theme::mark(ui.ctx(), "start:tabs:other_window", r);
         return r.height() + 18.0;
     }
@@ -939,15 +908,28 @@ fn confirm(ctx: &egui::Context, s: &Session, actions: &mut Actions, map: Option<
     let Some(after) = &s.confirm else { return };
     let then = match after {
         app::After::Open { path } => format!("открыть {}", path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()),
-        app::After::WorkingCopy => "открыть рабочую копию Вдовьего поля".into(),
-        app::After::Rebuild => "пересобрать рабочую копию Вдовьего поля".into(),
         app::After::Close => "закрыть карту".into(),
         app::After::Quit => "выйти".into(),
     };
+    let next = match after {
+        app::After::Open { path } => path.file_name().map(|n| n.to_string_lossy().to_string()),
+        _ => None,
+    };
+    // a window that does not keep the tabs has room for one map: the other one takes its place
+    let single = next.is_some() && !crate::tabs::keeper() && crate::tabs::other_keeper_alive();
     egui::Modal::new(egui::Id::new("app_confirm")).show(ctx, |ui| {
         ui.set_max_width(420.0);
-        ui.label(egui::RichText::new("Сохранить изменения?").strong().size(16.0));
-        ui.label(format!("В карте {} есть несохранённые изменения. Сохранить их, прежде чем {then}?", map.unwrap_or("")));
+        if let Some(next) = &next {
+            ui.label(egui::RichText::new(if single { "Открыть карту вместо текущей?" } else { "Сохранить изменения?" }).strong().size(16.0));
+            if single {
+                let r = ui.label(egui::RichText::new("В этом окне открыта одна карта: вкладки ведёт другое окно редактора.").color(theme::WARN));
+                theme::mark(ui.ctx(), "confirm:single_window", r.rect);
+            }
+            ui.label(format!("В текущей карте «{}» есть несохранённые изменения. Сохранить их перед открытием «{next}»?", map.unwrap_or("")));
+        } else {
+            ui.label(egui::RichText::new("Сохранить изменения?").strong().size(16.0));
+            ui.label(format!("В карте {} есть несохранённые изменения. Сохранить их, прежде чем {then}?", map.unwrap_or("")));
+        }
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             let b = ui.add(egui::Button::new(egui::RichText::new("Сохранить").color(ACCENT)));
@@ -1047,6 +1029,13 @@ fn about(ctx: &egui::Context, s: &mut Session, _icons: &icons::IconSet) {
                 egui::CollapsingHeader::new("Текст лицензии шрифта Hack").id_salt("about_font_mono").show(ui, |ui| {
                     ui.label(egui::RichText::new(MONO_LICENSE).size(11.0).color(TEXT_DIM));
                 });
+                theme::section(ui, "Головы");
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label("MakeHuman");
+                    ui.label(theme::faint("головы участников в «Онлайн» ·"));
+                    ui.label(theme::dim("CC0 1.0"));
+                });
                 theme::section(ui, "Библиотеки");
                 for (n, what, lic) in MAIN_PARTS {
                     ui.horizontal_wrapped(|ui| {
@@ -1056,9 +1045,11 @@ fn about(ctx: &egui::Context, s: &mut Session, _icons: &icons::IconSet) {
                         ui.label(theme::dim(*lic));
                     });
                 }
-                let n = THIRD_PARTY.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')).count();
+                // crates only: the works under assets/ are named above
+                let crate_line = |l: &&str| !l.trim().is_empty() && !l.starts_with('#') && !l.starts_with("assets/");
+                let n = THIRD_PARTY.lines().filter(crate_line).count();
                 egui::CollapsingHeader::new(format!("Все библиотеки сборки ({n})")).id_salt("about_all").show(ui, |ui| {
-                    for l in THIRD_PARTY.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')) {
+                    for l in THIRD_PARTY.lines().filter(crate_line) {
                         ui.label(egui::RichText::new(l).size(11.0).color(TEXT_DIM));
                     }
                 });
@@ -1099,7 +1090,6 @@ pub fn system(
     loader: Res<Loader>,
     loaded: Res<Loaded>,
     settings: Res<Settings>,
-    paths: Res<AppPaths>,
     ed: Option<Res<crate::editor::Editor>>,
     mut st: Local<StartUi>,
 ) -> Result {
@@ -1123,7 +1113,7 @@ pub fn system(
         // without access the key screen stands in for this one (license::draw)
         let gated = !crate::license::ok();
         if !gated {
-            screen(&ctx, u, &mut st, &mut s, &mut actions, &loader, &loaded, &settings, &paths);
+            screen(&ctx, u, &mut st, &mut s, &mut actions, &loader, &loaded, &settings);
         }
         u.over_ui = true;
         u.typing = ctx.egui_wants_keyboard_input();
@@ -1160,7 +1150,7 @@ pub fn system(
 }
 
 /// «Файл» in the menu bar of the editor.
-pub fn file_menu(ui: &mut egui::Ui, actions: &mut Actions, s: &mut Session, settings: &Settings, ready: bool, wf: bool) {
+pub fn file_menu(ui: &mut egui::Ui, actions: &mut Actions, s: &mut Session, settings: &Settings, ready: bool) {
     let m = ui.menu_button("Файл", |ui| {
         ui.set_min_width(280.0);
         // a large interface on a small screen leaves less height than the whole menu takes, and «О программе» is last
@@ -1243,7 +1233,7 @@ pub fn file_menu(ui: &mut egui::Ui, actions: &mut Actions, s: &mut Session, sett
                     ui.close();
                 }
             }
-            if s.mode == Some(MapMode::Plain) {
+            if s.current.is_some() {
                 let r = ui.add_enabled(ready, egui::Button::new("Проверить карту…")).on_hover_text("Что помешает собрать карту или испортит игру — со ссылкой на место");
                 theme::mark(ui.ctx(), "file:ready", r.rect);
                 if r.clicked() {
@@ -1278,23 +1268,6 @@ pub fn file_menu(ui: &mut egui::Ui, actions: &mut Actions, s: &mut Session, sett
                 ui.close();
             }
             ui.separator();
-            if wf {
-                let r = ui.button("Рабочая копия Вдовьего поля");
-                theme::mark(ui.ctx(), "file:wf", r.rect);
-                if r.clicked() {
-                    actions.push(Action::App(AppReq::WorkingCopy { force: false, rebuild: false }));
-                    ui.close();
-                }
-                // a beginner meets it on the start screen when the copy fails to open
-                let r = if full { Some(ui.button("Пересобрать рабочую копию").on_hover_text("Собрать копию заново из карты генератора и записанных правок, если она не открывается или испорчена")) } else { None };
-                if let Some(r) = &r {
-                    theme::mark(ui.ctx(), "file:wf_rebuild", r.rect);
-                }
-                if r.is_some_and(|r| r.clicked()) {
-                    actions.push(Action::App(AppReq::WorkingCopy { force: false, rebuild: true }));
-                    ui.close();
-                }
-            }
             if item(ui, Cmd::FileClose, "Закрыть карту", ready) {
                 actions.push(Action::App(AppReq::Close { force: false }));
                 ui.close();
@@ -1322,17 +1295,4 @@ pub fn saved_note(dirty: bool, ready: bool, s: &Session) -> String {
             None => "без изменений".into(),
         }
     }
-}
-
-/// The mode of the open map, in the status line.
-pub fn mode_badge(ui: &mut egui::Ui, s: &Session) {
-    let Some(m) = s.mode else { return };
-    let (label, tip) = m.label();
-    let col = if m == MapMode::WorkingCopy { ACCENT } else { TEXT_DIM };
-    let r = ui.label(egui::RichText::new(label).size(12.0).color(col)).on_hover_text(tip);
-    theme::mark(ui.ctx(), "status:mode", r.rect);
-}
-
-pub fn wf_ok(paths: &AppPaths) -> bool {
-    wf_available(paths)
 }

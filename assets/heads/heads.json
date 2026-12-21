@@ -1,0 +1,87 @@
+{
+ "version": 1,
+ "units": "metres; +Y up, face along +Z, origin between the eyes",
+ "license": "MakeHuman / MPFB system assets, CC0 1.0",
+ "heads": [
+  {
+   "file": "head_01.glb",
+   "seed": 1001
+  },
+  {
+   "file": "head_02.glb",
+   "seed": 1002
+  },
+  {
+   "file": "head_03.glb",
+   "seed": 1003
+  },
+  {
+   "file": "head_04.glb",
+   "seed": 1004
+  },
+  {
+   "file": "head_05.glb",
+   "seed": 1005
+  },
+  {
+   "file": "head_06.glb",
+   "seed": 1006
+  },
+  {
+   "file": "head_07.glb",
+   "seed": 1007
+  },
+  {
+   "file": "head_08.glb",
+   "seed": 1008
+  },
+  {
+   "file": "head_09.glb",
+   "seed": 1009
+  },
+  {
+   "file": "head_10.glb",
+   "seed": 1010
+  },
+  {
+   "file": "head_11.glb",
+   "seed": 1011
+  },
+  {
+   "file": "head_12.glb",
+   "seed": 1012
+  },
+  {
+   "file": "head_13.glb",
+   "seed": 1013
+  },
+  {
+   "file": "head_14.glb",
+   "seed": 1014
+  },
+  {
+   "file": "head_15.glb",
+   "seed": 1015
+  },
+  {
+   "file": "head_16.glb",
+   "seed": 1016
+  },
+  {
+   "file": "head_17.glb",
+   "seed": 1017
+  },
+  {
+   "file": "head_18.glb",
+   "seed": 1018
+  },
+  {
+   "file": "head_19.glb",
+   "seed": 1019
+  },
+  {
+   "file": "head_20.glb",
+   "seed": 1020
+  }
+ ]
+}

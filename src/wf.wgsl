@@ -24,6 +24,9 @@ struct WfParams {
     // DX12 preview: x = active (0/1), y = relief & shine on (0/1), z = layer 2 normal in t7 (0/1),
     // w = opaque parallax depth in UV space (> 0 enables POM on the heights motion.w names; 0 = flat)
     pbr: vec4<f32>,
+    // $blendmodulatetexture (t9) at (u, v, 1) dotted with bma.xyz and bmb.xyz; bma.w: 1 = on
+    bma: vec4<f32>,
+    bmb: vec4<f32>,
 };
 
 @group(#{MATERIAL_BIND_GROUP}) @binding(0) var<uniform> p: WfParams;
@@ -40,6 +43,7 @@ struct WfParams {
 @group(#{MATERIAL_BIND_GROUP}) @binding(15) var t6: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(16) var t7: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(17) var t8: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(18) var t9: texture_2d<f32>;
 // light data shared by every map material, laid out by lit.rs (flat f32 addressing)
 @group(#{MATERIAL_BIND_GROUP}) @binding(5) var<storage, read> L: array<vec4<f32>>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(6) var lm_tex: texture_2d_array<f32>;
@@ -131,6 +135,17 @@ fn sky_open(wp: vec3<f32>, up: f32) -> f32 {
     return select(1.0, 0.0, wp.y < top - (4.0 + 20.0 * min(abs(up), 1.0)) || wp.y < under);
 }
 
+fn point_lamp(off: u32, wp: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let d = L[off].xyz - wp;
+    let rgb_range = L[off + 1u];
+    let attn = L[off + 2u].xyz;
+    let d2 = max(dot(d, d), 1.0);
+    let dist = sqrt(d2);
+    let denom = max(dot(attn, vec3<f32>(1.0, dist, d2)), 1e-6);
+    let lambert = max(dot(n, d), 0.0) / (dist * denom);
+    return rgb_range.xyz * select(0.0, lambert, dist <= rgb_range.w);
+}
+
 fn fast_light(wp: vec3<f32>, n: vec3<f32>, n_geo: vec3<f32>, ns: vec3<f32>, frag: vec4<f32>, view_z: f32) -> vec3<f32> {
     var light = vec3<f32>(0.0);
     // a wall under the eaves still faces open sky: look a little way out from the surface
@@ -158,13 +173,26 @@ fn fast_light(wp: vec3<f32>, n: vec3<f32>, n_geo: vec3<f32>, ns: vec3<f32>, frag
     let gh = i32(rd(8u));
     let gx = i32(floor((wp.x - rd(4u)) / cell));
     let gz = i32(floor((wp.z - rd(5u)) / cell));
-    if (gx >= 0 && gz >= 0 && gx < gw && gz < gh) {
-        let c = u32(rd(9u)) + u32(gz * gw + gx) * 2u;
+    let gy = i32(floor((wp.y - rd(31u)) / cell));
+    if (gx >= 0 && gz >= 0 && gy >= 0 && gx < gw && gz < gh && gy < i32(rd(32u))) {
+        let c = u32(rd(9u)) + u32((gy * gh + gz) * gw + gx) * 3u;
         let start = u32(rd(c));
-        let count = u32(rd(c + 1u));
+        let split = u32(rd(c + 1u));
+        let end = u32(rd(c + 2u));
         let list = u32(rd(10u));
-        for (var k = 0u; k < count; k = k + 1u) {
-            let li = u32(rd(list + start + k));
+        // Addresses of plain point lights are packed in groups of four, with a scalar tail.
+        var j = start;
+        for (; j + 4u <= split; j = j + 4u) {
+            let addr = vec4<u32>(L[(list + j) >> 2u]);
+            let a = point_lamp(addr.x, wp, n) + point_lamp(addr.y, wp, n);
+            let b = point_lamp(addr.z, wp, n) + point_lamp(addr.w, wp, n);
+            light += a + b;
+        }
+        for (; j < split; j = j + 1u) {
+            light += point_lamp(u32(rd(list + j)), wp, n);
+        }
+        for (var k = split; k < end; k = k + 1u) {
+            let li = u32(rd(list + k));
             light += source_light(lights_off + li * 20u, wp, n);
         }
     }
@@ -422,6 +450,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
     let duv2_x = dpdx(uv2);
     let duv2_y = dpdy(uv2);
     let det = textureSample(t4, s4, uv1 * max(p.extra.y, 0.001)).rgb;
+    let uvm = vec2<f32>(dot(p.bma.xyz, uv), dot(p.bmb.xyz, uv));
+    let bm = textureSampleGrad(t9, s1, uvm, dpdx(uvm), dpdy(uvm)).rg;
 
     let n_geo = select(-normalize(in.world_normal), normalize(in.world_normal), front);
     let pbr_on = p.pbr.x > 0.5;
@@ -430,6 +460,17 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
 #ifdef VERTEX_COLORS
     if (p.flags.z > 0.5 && p.flags.z < 1.5) {
         blend_w = clamp(in.color.a, 0.0, 1.0);
+        if (p.bma.w > 0.5) {
+            // the game's $blendmodulatetexture: green is where the paint turns, red half the turn (heightmix.rs)
+            let bm_lo = clamp(bm.g - bm.r, 0.0, 1.0);
+            let bm_hi = clamp(bm.g + bm.r, 0.0, 1.0);
+            if (bm_hi - bm_lo < 1e-4) {
+                blend_w = select(0.0, 1.0, blend_w >= bm_hi);
+            } else {
+                let x = clamp((blend_w - bm_lo) / (bm_hi - bm_lo), 0.0, 1.0);
+                blend_w = x * x * (3.0 - 2.0 * x);
+            }
+        }
     }
 #endif
     let pom_mask = u32(max(p.motion.w, 0.0) + 0.5);
@@ -680,7 +721,28 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
         // $selfillum: where the base alpha is opaque the game shows the picture itself in place of its lit colour
         out = vec4<f32>(mix(out.rgb, c.rgb, clamp(c.a, 0.0, 1.0) * p.xf1b.w), out.a);
     }
-    if (!pbr_on && p.extra.w > 0.0 && !game_overlay) {
+    let glass = !pbr_on && p.xf2a.w > 0.0 && !game_overlay;
+    if (glass) {
+        // see-through glass: the game makes it out mostly by what its cubemap reflects, kept by the blend
+        // whatever the pane's own alpha. Here the sky above and the ground below, a little even where the
+        // material has no $envmap, and not so dim in a dark room that the pane disappears
+        var smask = 1.0;
+        if (p.anim.z > 3.5) {
+            smask = dot(textureSampleGrad(t5, s5, uv1, duv1, duv2).rgb, vec3<f32>(0.3333));
+        }
+        let eye = normalize(view.world_position - in.world_position.xyz);
+        let r = reflect(-eye, n);
+        let fres = pow(1.0 - clamp(abs(dot(n, eye)), 0.0, 1.0), 4.0);
+        let around = mix(vec3<f32>(0.30, 0.28, 0.25), vec3<f32>(0.75, 0.82, 0.92), clamp(0.5 + 0.5 * r.y, 0.0, 1.0));
+        let level = clamp(dot(light, vec3<f32>(0.3333)), 0.45, 1.5);
+        let strength = max(p.extra.w * mix(0.4, 1.0, smask), 0.35) * (0.3 + 0.7 * fres);
+        let refl = around * level * strength;
+        let a0 = max(out.a, p.xf2a.w);
+        // the blend scales colour by alpha: the reflection takes its share of the cover, the rest is divided back
+        let a1 = a0 + (1.0 - a0) * clamp(max(refl.r, max(refl.g, refl.b)), 0.0, 0.8);
+        out = vec4<f32>(min((out.rgb * a0 + refl) / a1, vec3<f32>(1.0)), a1);
+    }
+    if (!glass && !pbr_on && p.extra.w > 0.0 && !game_overlay) {
         // $envmap / model $phong: the game adds what the nearest reflection point saw; here the sky above and
         // the ground below, as bright as the light on the surface, stronger at a grazing look
         var smask = vec3<f32>(1.0);

@@ -51,6 +51,9 @@ fn version_of(stem: &str) -> Option<(String, u32)> {
 
 pub fn save_version(world: &mut World, _: VersionReq) -> ActionResult {
     let ed = world.get_resource::<Editor>().ok_or("Карта не открыта")?;
+    if is_view_copy(&ed.doc.path) {
+        return Err(VIEW_COPY_SAVE.into());
+    }
     let target = next_version(&ed.doc.path);
     let text = ed.doc.render();
     crate::doc::write_atomic(&target, &text, None)?;
@@ -71,6 +74,8 @@ pub enum BackupsReq {
     Diff { file: String },
     /// Put the map back as `file` has it, as one undo step; nothing is written to disk.
     Restore { file: String },
+    /// Open `file` in a tab of its own, to pick things from it and copy them over.
+    Open { file: String },
     Show {
         #[serde(default)]
         show: Option<bool>,
@@ -115,25 +120,17 @@ pub struct Copy {
     pub bytes: u64,
 }
 
-/// Where this map's save backups go: the working copy keeps them in edit/backups, any other map in the data folder.
-fn backup_dirs(world: &World, map: &Path) -> Vec<PathBuf> {
-    let paths = &world.resource::<crate::AppPaths>().0;
-    if recent::same_path(map, &paths.edit_vmf()) { vec![paths.edit_dir.join("backups")] } else { vec![files::backups_dir(map)] }
-}
-
 pub fn list(world: &World) -> Vec<Copy> {
     let Some(map) = world.get_resource::<Editor>().map(|e| e.doc.path.clone()) else { return Vec::new() };
     let stem = map.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let meta = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()));
     let mut out = Vec::new();
-    for dir in backup_dirs(world, &map) {
-        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let p = e.path();
-            let n = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            if n.starts_with(&format!("{stem}.")) && n.to_ascii_lowercase().ends_with(".vmf") {
-                if let Some((t, b)) = meta(&p) {
-                    out.push(Copy { kind: CopyKind::Backup, file: p, name: n, time: t, bytes: b });
-                }
+    for e in std::fs::read_dir(files::backups_dir(&map)).into_iter().flatten().flatten() {
+        let p = e.path();
+        let n = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        if n.starts_with(&format!("{stem}.")) && n.to_ascii_lowercase().ends_with(".vmf") {
+            if let Some((t, b)) = meta(&p) {
+                out.push(Copy { kind: CopyKind::Backup, file: p, name: n, time: t, bytes: b });
             }
         }
     }
@@ -394,6 +391,146 @@ pub fn backups(world: &mut World, r: BackupsReq) -> ActionResult {
             world.resource_mut::<crate::actions::Actions>().last_ui = Some(format!("Восстановлено из копии от {} — можно отменить", time::when(c.time)));
             Ok(json!({"restored": c.name, "diff": d.json()}))
         }
+        BackupsReq::Open { file } => {
+            let c = find(world, &file)?;
+            let map = world.get_resource::<Editor>().ok_or("Карта не открыта")?.doc.path.clone();
+            if is_view_copy(&map) {
+                return Err("Это уже старая копия. Вернитесь во вкладку своей карты и откройте копии оттуда".into());
+            }
+            let to = put_view(&view_dir(), &map, &c)?;
+            tidy_views(&to);
+            world.resource_mut::<Diffs>().show = false;
+            let mut a = world.resource_mut::<crate::actions::Actions>();
+            a.push(crate::actions::Action::App(super::AppReq::Open { path: to.clone(), force: false }));
+            a.last_ui = Some(format!(
+                "Копия от {} открыта в новой вкладке, только для просмотра. Выделите нужное, {} — скопировать, вернитесь в свою карту и нажмите {} — на прежнее место",
+                time::when(c.time),
+                crate::cmds::kt(crate::cmds::Cmd::Copy),
+                crate::cmds::kt(crate::cmds::Cmd::PastePlace)
+            ));
+            Ok(json!({"opened": to.display().to_string(), "kind": c.kind.code()}))
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------ copies to look at
+
+/// Copies opened beside the map live here, apart from the copies themselves: the backup, version or
+/// autosave stays as it was whatever is done in the tab, and the tab cannot be saved (`is_view_copy`).
+fn view_dir() -> PathBuf {
+    super::data::dir().join("copies_view")
+}
+
+/// What a copy opened beside its map is: the map it belongs to and which copy of it. Same names of two
+/// maps or two copies of one second must not lead to another's file.
+fn view_key(map: &Path, c: &Copy) -> String {
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()).display().to_string().replace('\\', "/").to_lowercase();
+    let nanos = c.time.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("{}|{}|{}|{}|{}|{}", canon(map), c.kind.code(), canon(&c.file), c.name, nanos, c.bytes)
+}
+
+/// «дом — копия 12.12.2026 14-05-33 3fa9c1d2.vmf»: the tab shows the name; one file per copy, so opening it
+/// again comes back to the same tab. The tail tells copies of same-named maps apart.
+fn view_file(dir: &Path, map: &Path, c: &Copy) -> PathBuf {
+    let stem = map.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "карта".into());
+    let t = time::local(c.time);
+    let kind = if c.kind == CopyKind::Variant { format!(" {}", c.name.chars().filter(|ch| ch.is_alphanumeric() || *ch == ' ').collect::<String>()) } else { String::new() };
+    let tag = crate::crashcopy::fnv64(view_key(map, c).as_bytes()) >> 32;
+    dir.join(format!("{stem} — копия{kind} {:02}.{:02}.{} {:02}-{:02}-{:02} {tag:08x}.vmf", t.d, t.mo, t.y, t.h, t.mi, t.s))
+}
+
+/// Beside each copy opened: which map and copy it is.
+fn view_note(view: &Path) -> PathBuf {
+    view.with_extension("from.json")
+}
+
+#[derive(serde::Serialize, Deserialize, PartialEq, Debug)]
+struct ViewOf {
+    map: PathBuf,
+    key: String,
+}
+
+/// The copy `c` of `map` as a file of its own in `dir`. Written once: opened again it comes back to its
+/// tab. The map's groups go along, so a group is still taken whole there.
+fn put_view(dir: &Path, map: &Path, c: &Copy) -> Result<PathBuf, String> {
+    let to = view_file(dir, map, c);
+    let note = ViewOf { map: map.to_path_buf(), key: view_key(map, c) };
+    let same = std::fs::read_to_string(view_note(&to)).ok().and_then(|t| serde_json::from_str::<ViewOf>(&t).ok()).is_some_and(|n| n == note);
+    if to.exists() && same {
+        return Ok(to);
+    }
+    let text = if c.kind == CopyKind::Variant { read_copy(c)?.render() } else { std::fs::read_to_string(&c.file).map_err(|e| format!("{}: {e}", c.file.display()))? };
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    crate::doc::write_atomic(&to, &text, None)?;
+    crate::doc::write_atomic(&view_note(&to), &serde_json::to_string_pretty(&note).unwrap_or_default(), None)?;
+    let groups = crate::doc::groups_file(map);
+    let theirs = crate::doc::groups_file(&to);
+    match std::fs::read_to_string(&groups) {
+        Ok(g) => {
+            crate::doc::write_atomic(&theirs, &g, None)?;
+        }
+        Err(_) => {
+            let _ = std::fs::remove_file(&theirs);
+        }
+    }
+    Ok(to)
+}
+
+pub fn is_view_copy(path: &Path) -> bool {
+    path.parent().is_some_and(|d| recent::same_path(d, &view_dir()))
+}
+
+/// The map a copy opened beside it belongs to; its project, content and groups serve the copy too.
+pub fn view_source(path: &Path) -> Option<PathBuf> {
+    if !is_view_copy(path) {
+        return None;
+    }
+    let t = std::fs::read_to_string(view_note(path)).ok()?;
+    serde_json::from_str::<ViewOf>(&t).ok().map(|n| n.map)
+}
+
+pub const VIEW_COPY_SAVE: &str = "Это старая копия, открытая только для просмотра: она не сохраняется. Выделите нужное, скопируйте и вставьте в свою карту на прежнее место — или «Сохранить как…» в новый файл";
+
+pub const VIEW_COPY_NEW: &str = "Старая копия сохраняется только в новый файл: такой файл уже есть. Выберите другое имя";
+
+/// Where a map may not be written from the tab of `current`. `open`: the files of the open tabs; `whole`:
+/// the whole map is written («Сохранить как…»), else a part of it.
+pub fn check_target(current: &Path, target: &Path, open: &[PathBuf], whole: bool) -> Result<(), String> {
+    if is_view_copy(target) {
+        return Err("В эту папку карты не сохраняются: выберите другую папку".into());
+    }
+    let from_view = is_view_copy(current);
+    if from_view && target.exists() {
+        return Err(VIEW_COPY_NEW.into());
+    }
+    // «Сохранить как…» over another open map is that map's tab taking the new file; from an old copy or with
+    // a part of a map it would only spoil it
+    if from_view || !whole {
+        if open.iter().any(|o| recent::same_path(o, target)) {
+            return Err("Эта карта открыта во вкладке: выберите другое имя".into());
+        }
+        if open.iter().filter_map(|o| view_source(o)).any(|m| recent::same_path(&m, target)) {
+            return Err("Это карта, старая копия которой открыта во вкладке: выберите другое имя".into());
+        }
+    }
+    Ok(())
+}
+
+/// Copies opened a month ago or more are not kept, unless one is open in a tab.
+fn tidy_views(keep: &Path) {
+    let month = std::time::Duration::from_secs(30 * 86400);
+    let open: Vec<PathBuf> = crate::tabs::list().into_iter().map(|t| t.path).collect();
+    for e in std::fs::read_dir(view_dir()).into_iter().flatten().flatten() {
+        let p = e.path();
+        if !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("vmf")) {
+            continue;
+        }
+        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a > month);
+        if old && !recent::same_path(&p, keep) && !open.iter().any(|o| recent::same_path(o, &p)) {
+            let _ = std::fs::remove_file(&p);
+            let _ = std::fs::remove_file(view_note(&p));
+            let _ = std::fs::remove_file(crate::doc::groups_file(&p));
+        }
     }
 }
 
@@ -427,6 +564,8 @@ pub fn export(world: &mut World, r: ExportReq) -> ActionResult {
     if recent::same_path(&path, &ed.doc.path) {
         return Err("Это файл открытой карты: выберите другое имя".into());
     }
+    let open: Vec<PathBuf> = crate::tabs::list().into_iter().map(|t| t.path).collect();
+    check_target(&ed.doc.path, &path, &open, false)?;
     if let Some(d) = path.parent().filter(|d| !d.as_os_str().is_empty() && !d.is_dir()) {
         return Err(format!("Папки {} нет", d.display()));
     }
@@ -598,5 +737,71 @@ mod tests {
         let (_, _, d) = plan(&now, &doc);
         assert_eq!((d.add, d.remove, d.change), (1, 0, 0));
         assert_eq!((d.brushes_add, d.brushes_remove, d.brushes_change), (1, 1, 1));
+    }
+
+    fn backup_of(file: &Path, time: SystemTime) -> Copy {
+        Copy { kind: CopyKind::Backup, file: file.to_path_buf(), name: file.file_name().unwrap().to_string_lossy().to_string(), time, bytes: 100 }
+    }
+
+    #[test]
+    fn copies_of_same_named_maps_open_each_their_own() {
+        let dir = std::env::temp_dir().join(format!("rh_views_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let views = dir.join("copies_view");
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let (map_a, map_b) = (a.join("house.vmf"), b.join("house.vmf"));
+        let (copy_a, copy_b) = (a.join("house.1.vmf"), b.join("house.1.vmf"));
+        std::fs::write(&map_a, "a").unwrap();
+        std::fs::write(&map_b, "b").unwrap();
+        std::fs::write(&copy_a, MAP.replace("sky_x", "sky_a")).unwrap();
+        std::fs::write(&copy_b, MAP.replace("sky_x", "sky_b")).unwrap();
+        std::fs::write(crate::doc::groups_file(&map_a), "{\"groups\":[]}").unwrap();
+        // two copies of the same second
+        let t = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_765_540_000);
+        let va = put_view(&views, &map_a, &backup_of(&copy_a, t)).unwrap();
+        let vb = put_view(&views, &map_b, &backup_of(&copy_b, t)).unwrap();
+        assert_ne!(va, vb);
+        assert!(std::fs::read_to_string(&va).unwrap().contains("sky_a"));
+        assert!(std::fs::read_to_string(&vb).unwrap().contains("sky_b"));
+        // the map's groups go along; a map without any has none
+        assert!(crate::doc::groups_file(&va).exists());
+        assert!(!crate::doc::groups_file(&vb).exists());
+        // opened again: the same file, with what was done in it
+        std::fs::write(&va, MAP.replace("sky_x", "sky_a_edited")).unwrap();
+        assert_eq!(put_view(&views, &map_a, &backup_of(&copy_a, t)).unwrap(), va);
+        assert!(std::fs::read_to_string(&va).unwrap().contains("sky_a_edited"));
+        // a file of that name that is not this copy is not taken for it
+        let note = view_note(&va);
+        std::fs::write(&note, std::fs::read_to_string(&note).unwrap().replace("house.1.vmf", "house.2.vmf")).unwrap();
+        put_view(&views, &map_a, &backup_of(&copy_a, t)).unwrap();
+        assert!(!std::fs::read_to_string(&va).unwrap().contains("edited"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_old_copy_is_saved_only_into_a_new_file_and_a_part_never_over_an_open_map() {
+        let dir = std::env::temp_dir().join(format!("rh_target_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mine, other, fresh) = (dir.join("house.vmf"), dir.join("yard.vmf"), dir.join("house_new.vmf"));
+        std::fs::write(&mine, "x").unwrap();
+        std::fs::write(&other, "x").unwrap();
+        let view = view_dir().join("house — копия 12.12.2026 14-05-33 3fa9c1d2.vmf");
+        let open = vec![mine.clone(), view.clone()];
+        // from the old copy: over the map itself, over any file, into the copies folder — no
+        assert_eq!(check_target(&view, &mine, &open, true).unwrap_err(), VIEW_COPY_NEW);
+        assert_eq!(check_target(&view, &other, &open, true).unwrap_err(), VIEW_COPY_NEW);
+        assert!(check_target(&view, &view_dir().join("x.vmf"), &open, true).is_err());
+        assert!(check_target(&view, &fresh, &open, true).is_ok());
+        // a part of it, too
+        assert!(check_target(&view, &mine, &open, false).is_err());
+        assert!(check_target(&view, &fresh, &open, false).is_ok());
+        // from a map of one's own: a part never over a map open in a tab; the whole map as before
+        assert!(check_target(&other, &mine, &open, false).is_err());
+        assert!(check_target(&other, &mine, &open, true).is_ok());
+        assert!(check_target(&mine, &other, &open, false).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

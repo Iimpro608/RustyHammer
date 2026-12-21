@@ -2437,8 +2437,7 @@ mod tests {
         let bvh = std::sync::Arc::new(crate::pick::Bvh::new(Vec::new()));
         world.insert_resource(Editor {
             doc, world_bvh: bvh.clone(), water_bvh: bvh, revision: 0, saved_revision: 0,
-            touched: Default::default(), found: Default::default(), unrecorded: None, forget: Vec::new(),
-            recorded: Default::default(), opened_recorded: None,
+            touched: Default::default(), found: Default::default(),
         });
         world
     }

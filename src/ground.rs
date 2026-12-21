@@ -102,7 +102,7 @@ pub(crate) fn under_terrain(world: &World, o: Vec3, reach: f32) -> Option<(f32, 
     let top = s[2] + t.t as f64;
     let patches = world.get_resource::<crate::terrain::Terrain>()?;
     let buried = patches.patches.iter().any(|p| {
-        p.normal[2] >= 0.5
+        p.floor()
             && p.height_at(s[0], s[1], top).is_some_and(|z| (z - top).abs() < 1.0)
             && b.info.get(&p.solid).is_some_and(|i| s[2] >= i.geo.lo[2] - 1.0)
     });

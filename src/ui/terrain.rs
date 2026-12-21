@@ -146,7 +146,6 @@ pub fn label(
     mut wd: ResMut<crate::water::WaterDraw>,
     view: Res<crate::terrain::TerrainView>,
     stroke: Res<crate::sculpt::Stroke>,
-    brushes: Option<Res<crate::brushes::Brushes>>,
     mut actions: ResMut<crate::actions::Actions>,
     mut td: ResMut<crate::disp_new::TerrainDraw>,
     disp: Res<crate::disp_make::DispUi>,
@@ -163,21 +162,23 @@ pub fn label(
         u.terrain.walls_read = true;
     }
     let ctx = contexts.ctx_mut()?.clone();
-    if let Some(b) = &brushes {
-        crate::disp_stale::modal(&ctx, b, &mut actions);
-    }
     if actions.ui_report.is_object() {
         let t = &u.terrain;
+        let square = t.square.as_ref().map(|q| serde_json::json!({"at": [q.at.0, q.at.1], "pinned": q.pinned, "tex": q.tex, "shows": q.shows, "box": crate::sculpt::rim_box(&q.rim)}));
         actions.ui_report["terrain_tool"] = serde_json::json!({
             "brush": t.brush.code(), "radius": t.radius, "strength": t.strength, "follow": t.follow, "walls": t.walls,
             "paint_second": t.paint_second, "pair": t.pair.as_ref().map(|p| serde_json::json!([p.1, p.2])),
             "at": stroke.at, "stroking": stroke.id.is_some(), "dabs": stroke.dabs, "smoothing": stroke.smoothing,
-            "swatch": t.swatch, "swatches": t.swatches, "hard": t.hard, "ask": t.ask, "ask_square": t.ask.as_ref().and(crate::sculpt::rim_box(&t.ask_rim)), "allow": t.allow, "note": t.note, "pick_other": t.pick_other, "auto_roles": t.auto_roles,
+            "swatch": t.swatch, "swatches": t.swatches, "hard": t.hard, "ask": t.ask, "ask_square": t.ask.as_ref().and(crate::sculpt::rim_box(&t.ask_rim)), "note": t.note, "pick_other": t.pick_other, "auto_roles": t.auto_roles,
             "ramp_width": t.ramp_width, "ramp_a": t.ramp_a, "ramp_said": t.ramp_said, "stamp": t.stamp.code(), "stamp_yaw": t.stamp_yaw,
             "path_pts": t.path_pts, "path_width": t.path_width, "path_swatch": t.path_swatch, "path_pick": t.path_pick,
             "falloff": t.falloff.code(), "mirror": t.mirror.code(), "level_z": t.level_z, "level_pick": t.level_pick,
             "erode_busy": t.erode_busy, "erode_said": t.erode_said, "wheel_said": t.wheel_said.as_ref().filter(|(_, at)| at.elapsed().as_millis() < 1200).map(|(s, _)| s.clone()), "auto_said": t.auto_said, "auto_rules": serde_json::json!({"slope": t.auto_rules.slope, "high": t.auto_rules.high}),
         });
+        let extra = serde_json::json!({"ask_at": t.ask_at, "seams": t.seams, "seam_open": t.seam_open.len(), "square": square, "square_pick": t.square_pick});
+        if let (Some(o), Some(x)) = (actions.ui_report["terrain_tool"].as_object_mut(), extra.as_object()) {
+            o.extend(x.clone());
+        }
         actions.ui_report["surface"] = h.surface.as_ref().map_or(serde_json::Value::Null, |s| serde_json::json!({"kind": s.kind.code(), "solid": s.solid, "text": s.text}));
         actions.ui_report["terrain_view"] = serde_json::json!(view.on);
         actions.ui_report["surface_label"] = serde_json::json!(false);

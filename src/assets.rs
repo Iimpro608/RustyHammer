@@ -301,7 +301,8 @@ fn params(m: &MatCpu, textured: bool, two: bool) -> (WfParams, AlphaMode) {
         xf1a: Vec4::new(m.xf1[0], m.xf1[1], m.xf1[2], 0.0),
         // w: $selfillum (wf.wgsl adds the picture itself, masked by its alpha)
         xf1b: Vec4::new(m.xf1[3], m.xf1[4], m.xf1[5], if m.glow { 1.0 } else { 0.0 }),
-        xf2a: Vec4::new(m.xf2[0], m.xf2[1], m.xf2[2], 0.0),
+        // w: least opacity of see-through glass (0 = not glass); wf.wgsl adds its reflection too
+        xf2a: Vec4::new(m.xf2[0], m.xf2[1], m.xf2[2], if m.glass && m.mode == Mode::Blend { crate::material::GLASS_MIN_ALPHA } else { 0.0 }),
         xf2b: Vec4::new(m.xf2[3], m.xf2[4], m.xf2[5], 0.0),
         // z: 1 blends the second texture by vertex alpha, 2 multiplies by it
         flags: Vec4::new(cutoff, if textured { 1.0 } else { 0.0 }, if two { if m.multiply2 { 2.0 } else { 1.0 } } else { 0.0 }, match (m.unlit, m.nofog) {
@@ -325,6 +326,8 @@ fn params(m: &MatCpu, textured: bool, two: bool) -> (WfParams, AlphaMode) {
             0.0,
         ),
         pbr: Vec4::ZERO,
+        bma: Vec4::ZERO,
+        bmb: Vec4::ZERO,
     };
     (p, mode)
 }
@@ -340,6 +343,7 @@ fn wf_mat_same(a: &WfMaterial, b: &WfMaterial) -> bool {
         && a.tex6.id() == b.tex6.id()
         && a.tex7.id() == b.tex7.id()
         && a.tex8.id() == b.tex8.id()
+        && a.tex9.id() == b.tex9.id()
 }
 
 /// Key suffix of a model's copy of a material blocks may use too (see [`Lib::model_mat`]).
@@ -403,7 +407,7 @@ impl Lib {
             preview_applied: MaterialPreview::Ordinary,
             preview_relief_applied: relief_on,
         };
-        let missing = MatCpu { tex1: TexRef::White, tex2: None, tint: [1.0, 0.0, 1.0, 1.0], mode: Mode::Opaque, xf1: scene::IDENT, xf2: scene::IDENT, unlit: false, multiply2: false, nofog: false, bump: None, envmap_mask: None, detail: None, shine: 0.0, shine_mask: crate::material::ShineMask::None, relief_spec: None, glow: false, motion: [0.0; 3], anim: [1.0, 0.0] };
+        let missing = MatCpu { tex1: TexRef::White, tex2: None, tint: [1.0, 0.0, 1.0, 1.0], mode: Mode::Opaque, xf1: scene::IDENT, xf2: scene::IDENT, unlit: false, multiply2: false, nofog: false, bump: None, envmap_mask: None, detail: None, shine: 0.0, shine_mask: crate::material::ShineMask::None, relief_spec: None, glow: false, motion: [0.0; 3], anim: [1.0, 0.0], blendmod: None, glass: false };
         let h = lib.make_mat(scene::MISSING_MODEL_MAT, &missing, mats);
         lib.mats.insert(scene::MISSING_MODEL_MAT.to_string(), h);
         lib
@@ -606,6 +610,11 @@ impl Lib {
         if tex4.is_none() {
             p.extra.y = 0.0;
         }
+        let tex9 = m.blendmod.as_ref().filter(|_| tex2.is_some()).and_then(|(k, xf)| Some((self.tex.get(k).cloned()?, xf)));
+        if let Some((_, xf)) = &tex9 {
+            p.bma = Vec4::new(xf[0], xf[1], xf[2], 1.0);
+            p.bmb = Vec4::new(xf[3], xf[4], xf[5], 0.0);
+        }
         WfMaterial {
             params: p,
             tex1,
@@ -619,6 +628,7 @@ impl Lib {
             tex6: self.white.clone(),
             tex7: self.white.clone(),
             tex8: self.white.clone(),
+            tex9: tex9.map_or_else(|| self.white.clone(), |t| t.0),
             mode,
         }
     }
@@ -688,6 +698,9 @@ impl Lib {
             motion: Vec4::new(0.0, 0.0, 0.0, height_mask),
             anim: Vec4::new(1.0, 0.0, 0.0, parallax_center),
             pbr: Vec4::new(1.0, if apply_relief { 1.0 } else { 0.0 }, if has_bump2 { 1.0 } else { 0.0 }, parallax_depth),
+            // PBR_Brush has no blend modulation: the game blends its two layers smoothly
+            bma: Vec4::ZERO,
+            bmb: Vec4::ZERO,
         };
         Some(WfMaterial {
             params: p,
@@ -702,6 +715,7 @@ impl Lib {
             tex6: mrao1,
             tex7,
             tex8: mrao2,
+            tex9: self.white.clone(),
             mode,
         })
     }
@@ -1737,11 +1751,24 @@ mod tests {
     }
 
     #[test]
+    fn only_blended_glass_gets_a_least_opacity() {
+        let m = |mode: Mode, glass: bool| MatCpu { tex1: TexRef::White, tex2: None, tint: [1.0; 4], mode, xf1: scene::IDENT, xf2: scene::IDENT, unlit: false, multiply2: false, nofog: false, bump: None, envmap_mask: None, detail: None, shine: 0.0, shine_mask: crate::material::ShineMask::None, relief_spec: None, glow: false, motion: [0.0; 3], anim: [1.0, 0.0], blendmod: None, glass };
+        let floor = |mode: Mode, glass: bool| params(&m(mode, glass), true, false).0.xf2a.w;
+        assert_eq!(floor(Mode::Blend, true), crate::material::GLASS_MIN_ALPHA);
+        assert_eq!(floor(Mode::Blend, false), 0.0);
+        assert_eq!(floor(Mode::Opaque, true), 0.0);
+        assert_eq!(floor(Mode::Mask(0.5), true), 0.0);
+        assert_eq!(floor(Mode::Add, true), 0.0);
+        let (p, mode) = params(&m(Mode::Blend, true), true, false);
+        assert_eq!((p.flags.x, mode), (-0.5, AlphaMode::Blend));
+    }
+
+    #[test]
     fn a_model_material_outside_models_gets_a_marked_copy() {
         let vfs = Arc::new(Vfs::new(&[], std::path::Path::new("no_such_game")));
         let (mut images, mut meshes, mut mats) = (Assets::<Image>::default(), Assets::<Mesh>::default(), Assets::<WfMaterial>::default());
         let mut lib = Lib::new(vfs, &mut images, &mut meshes, &mut mats);
-        let m = || MatCpu { tex1: TexRef::White, tex2: None, tint: [1.0; 4], mode: Mode::Opaque, xf1: scene::IDENT, xf2: scene::IDENT, unlit: false, multiply2: false, nofog: false, bump: None, envmap_mask: None, detail: None, shine: 0.0, shine_mask: crate::material::ShineMask::None, relief_spec: None, glow: false, motion: [0.0; 3], anim: [1.0, 0.0] };
+        let m = || MatCpu { tex1: TexRef::White, tex2: None, tint: [1.0; 4], mode: Mode::Opaque, xf1: scene::IDENT, xf2: scene::IDENT, unlit: false, multiply2: false, nofog: false, bump: None, envmap_mask: None, detail: None, shine: 0.0, shine_mask: crate::material::ShineMask::None, relief_spec: None, glow: false, motion: [0.0; 3], anim: [1.0, 0.0], blendmod: None, glass: false };
         let batch = AssetBatch { materials: vec![("props/crate".into(), m()), ("models/barrel".into(), m())], ..Default::default() };
         lib.upload(batch, &mut images, &mut meshes, &mut mats);
         let mark = |h: &Handle<WfMaterial>, mats: &Assets<WfMaterial>| mats.get(h).unwrap().params.xf1a.w;

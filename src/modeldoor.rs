@@ -225,6 +225,18 @@ pub fn is_controller(h: &Head) -> bool {
     h.class().eq_ignore_ascii_case("func_door_rotating") && mech::mech_kind(h) == MECH_KIND
 }
 
+/// A cheap look before `Doc::head`: that clones the entity and reads its connections out of its text, which for a
+/// brush entity holds every one of its brushes, and for an owner made since the load it walks all brushes of the
+/// map. The class alone rules out nearly every owner.
+fn may_be_controller(doc: &Doc, owner: &SolidOwner) -> bool {
+    let door = |kv: &[(String, String)]| kv.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("classname")).is_some_and(|(_, v)| v.eq_ignore_ascii_case("func_door_rotating"));
+    match owner {
+        SolidOwner::World => false,
+        SolidOwner::Entity(id) => doc.get(*id).is_none_or(|e| door(&e.kv)),
+        SolidOwner::New { id, kv, .. } => doc.get(*id).map_or_else(|| door(kv), |e| door(&e.kv)),
+    }
+}
+
 fn is_visual_leaf_class(class: &str) -> bool {
     class.eq_ignore_ascii_case("prop_dynamic") || class.eq_ignore_ascii_case("prop_dynamic_override")
 }
@@ -247,7 +259,7 @@ fn owner_head(doc: &Doc, owner: &SolidOwner) -> Option<Head> {
 /// Returns `true` if `solid_id` (existing or pending with `owner`) belongs to a model-door controller.
 pub fn is_controller_solid(doc: &Doc, solid_id: u64, owner: &SolidOwner) -> bool {
     let own = doc.solid_owner(solid_id).unwrap_or(owner);
-    owner_head(doc, own).is_some_and(|h| is_controller(&h))
+    may_be_controller(doc, own) && owner_head(doc, own).is_some_and(|h| is_controller(&h))
 }
 
 /// All live solid IDs owned by model-door controller `ctrl_id`, sorted.
@@ -255,13 +267,7 @@ pub fn controller_solids(doc: &Doc, ctrl_id: u64) -> Vec<u64> {
     if !doc.head(ctrl_id).is_some_and(|h| is_controller(&h)) {
         return Vec::new();
     }
-    let mut out: Vec<u64> = doc
-        .solids()
-        .filter(|(_, o)| o.entity() == Some(ctrl_id))
-        .map(|(sid, _)| sid)
-        .collect();
-    out.sort_unstable();
-    out
+    doc.links().brushes.get(&ctrl_id).cloned().unwrap_or_default()
 }
 
 /// The collision prism solid ID owned by model-door controller `ctrl_id`, if any.
@@ -271,8 +277,11 @@ pub fn controller_solid(doc: &Doc, ctrl_id: u64) -> Option<u64> {
 
 /// Finds the visual model point entity paired with controller solid `solid_id`, if any.
 pub fn model_of_solid(doc: &Doc, solid_id: u64) -> Option<u64> {
-    let ctrl_id = doc.solid_owner(solid_id)?.entity()?;
-    model_of(doc, ctrl_id)
+    let owner = doc.solid_owner(solid_id)?;
+    if !may_be_controller(doc, owner) {
+        return None;
+    }
+    model_of(doc, owner.entity()?)
 }
 
 /// Finds the controller solid ID paired with visual model point entity `model_id`, if any.
@@ -306,8 +315,8 @@ pub fn is_pair_member(doc: &Doc, id: u64) -> Option<(u64, u64, u64)> {
         let sid = controller_solid(doc, ctrl_id)?;
         return Some((id, ctrl_id, sid));
     }
-    if let Some(ctrl_id) = doc.solid_owner(id).and_then(|o| o.entity()) {
-        if doc.head(ctrl_id).is_some_and(|h| is_controller(&h)) {
+    if let Some((o, ctrl_id)) = doc.solid_owner(id).and_then(|o| Some((o, o.entity()?))) {
+        if may_be_controller(doc, o) && doc.head(ctrl_id).is_some_and(|h| is_controller(&h)) {
             let mid = model_of(doc, ctrl_id)?;
             return Some((mid, ctrl_id, id));
         }
@@ -377,8 +386,8 @@ fn controller_by_name(doc: &Doc, name: &str) -> Option<u64> {
         return None;
     }
     let mut found = None;
-    for (id, h) in doc.heads() {
-        if is_controller(&h) && h.get("targetname").is_some_and(|n| n.trim().eq_ignore_ascii_case(name)) {
+    for &id in doc.links().named.get(&name.to_ascii_lowercase())? {
+        if doc.head(id).is_some_and(|h| is_controller(&h)) {
             if found.is_some() {
                 return None;
             }
@@ -990,6 +999,9 @@ pub fn controller_of(doc: &Doc, model_id: u64) -> Option<u64> {
 
 /// Finds the primary visual model point entity unambiguously parented to model-door controller `ctrl_id`, if any.
 pub fn model_of(doc: &Doc, ctrl_id: u64) -> Option<u64> {
+    if !may_be_controller(doc, &SolidOwner::Entity(ctrl_id)) {
+        return None;
+    }
     let h = doc.head(ctrl_id)?;
     if !is_controller(&h) {
         return None;
@@ -999,10 +1011,8 @@ pub fn model_of(doc: &Doc, ctrl_id: u64) -> Option<u64> {
         return None;
     }
     let mut found = None;
-    for (id, e) in doc.points() {
-        if is_visual_leaf(e)
-            && e.get("parentname").is_some_and(|p| p.trim().eq_ignore_ascii_case(name))
-        {
+    for &id in doc.links().children.get(&name.to_ascii_lowercase())? {
+        if doc.is_point(id) && doc.get(id).is_some_and(is_visual_leaf) {
             if found.is_some() {
                 return None;
             }
@@ -1056,16 +1066,19 @@ fn check_io(doc: &Doc, id: u64, e: &Ent, is_prop_door: bool) -> Result<(), Strin
     let Some(name) = e.get("targetname").map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(());
     };
-    for (oid, h) in doc.heads() {
+    let refs = doc.links();
+    let key = name.to_ascii_lowercase();
+    if refs.named.get(&key).is_some_and(|ids| ids.iter().any(|other| *other != id)) {
+        return Err(DUPLICATE_NAME_REFUSAL.into());
+    }
+    if refs.children.get(&key).is_some_and(|ids| ids.iter().any(|other| *other != id)) {
+        return Err("К этой модели уже привязаны другие объекты (parentname): превращение нарушит их привязку".into());
+    }
+    for &oid in refs.door_refs.get(&key).into_iter().flatten().chain(&refs.senders) {
         if oid == id {
             continue;
         }
-        if h.get("targetname").is_some_and(|n| n.trim().eq_ignore_ascii_case(name)) {
-            return Err(DUPLICATE_NAME_REFUSAL.into());
-        }
-        if h.get("parentname").is_some_and(|p| p.trim().eq_ignore_ascii_case(name)) {
-            return Err("К этой модели уже привязаны другие объекты (parentname): превращение нарушит их привязку".into());
-        }
+        let Some(h) = doc.head(oid) else { continue };
         for ref_key in ["slavename", "chainstodoor"] {
             if h.get(ref_key).is_some_and(|v| v.trim().eq_ignore_ascii_case(name)) {
                 return Err(format!("На эту модель ссылается другой объект через {ref_key}: превращение нарушит связь"));
@@ -1597,10 +1610,6 @@ mod tests {
             saved_revision: 0,
             touched: Default::default(),
             found: Default::default(),
-            unrecorded: None,
-            forget: Vec::new(),
-            recorded: Default::default(),
-            opened_recorded: None,
         });
         world.init_resource::<editor::Selection>();
         world.init_resource::<editor::Ents>();
@@ -1691,10 +1700,6 @@ mod tests {
             saved_revision: 0,
             touched: Default::default(),
             found: Default::default(),
-            unrecorded: None,
-            forget: Vec::new(),
-            recorded: Default::default(),
-            opened_recorded: None,
         });
         world.init_resource::<editor::Selection>();
         world.init_resource::<editor::Ents>();

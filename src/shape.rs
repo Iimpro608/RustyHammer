@@ -32,6 +32,9 @@ const IDS_KEY: &str = "rh_ids";
 const MATS_KEY: &str = "rh_mats";
 /// A road's strips along its edges: only written when it has any.
 const BANDS_KEY: &str = "rh_bands";
+/// A road's sizes, separate sides and texture layout ([`crate::road::more_text`]): only written when any differs
+/// from how roads were always laid, so an editor that does not know it reads the same road without them.
+const ROAD_KEY: &str = "rh_road";
 /// vbsp refuses longer values; longer lists go on in `<key>_2`, `<key>_3`…
 const VALUE_MAX: usize = 900;
 
@@ -105,22 +108,29 @@ pub struct Spec {
     pub mats: BTreeMap<String, String>,
     /// A road's strips along its outer edges ([`crate::road::Band`]).
     pub bands: Vec<crate::road::Band>,
+    /// A road's sizes, sides and textures past the above.
+    pub more: crate::road::More,
 }
 
 impl Spec {
     pub fn own(&self) -> crate::road::Own<'_> {
-        crate::road::Own { road: self.mats.get("road").map(String::as_str), edge: self.mats.get("edge").map(String::as_str) }
+        let m = |k: &str| self.mats.get(k).map(String::as_str);
+        crate::road::Own { road: m("road"), edge: m("edge"), edge_r: m("edge_r") }
+    }
+
+    pub fn road(&self) -> crate::road::Cfg<'_> {
+        crate::road::Cfg { surface: self.mat, edge: self.edge, own: self.own(), more: &self.more, bands: &self.bands }
     }
 }
 
 /// Sets or clears (an empty name) a part's own material; the names stay plain so the record splits cleanly.
 fn set_part(m: &mut BTreeMap<String, String>, part: &str, mat: &str) -> Result<(), String> {
-    if !matches!(part, "road" | "edge" | "bank") {
+    if !matches!(part, "road" | "edge" | "edge_r" | "bank") {
         return Err(format!("нет такой части «{part}»"));
     }
     let mat = mat.trim();
-    if mat.contains([';', '=', '"']) {
-        return Err("в имени материала не может быть ; = или кавычек".into());
+    if mat.contains('"') {
+        return Err("в имени материала не может быть кавычек".into());
     }
     if mat.is_empty() {
         m.remove(part);
@@ -128,7 +138,11 @@ fn set_part(m: &mut BTreeMap<String, String>, part: &str, mat: &str) -> Result<(
         // a ground paint is named as the palette names it
         m.insert(part.to_string(), mat.to_string());
     } else {
-        m.insert(part.to_string(), crate::vfs::normalize(mat).to_uppercase());
+        let name = crate::vfs::normalize(mat).to_uppercase();
+        if !crate::road::SURFACES.iter().any(|s| s.mat.eq_ignore_ascii_case(&name)) && !crate::road::EDGE_MATS.iter().any(|e| e.1.eq_ignore_ascii_case(&name)) {
+            crate::road::remember(&name);
+        }
+        m.insert(part.to_string(), name);
     }
     Ok(())
 }
@@ -156,6 +170,9 @@ pub struct ShapeDraw {
     /// Kept for the session only; after reopening, a rebuild fills the old bed back up to the height the old level was
     /// taken from.
     originals: HashMap<u64, Orig>,
+    /// The cross-sections each road was last laid on in this session, by record: a change of textures only lays
+    /// the same pieces again without touching the ground.
+    laid: HashMap<u64, (String, Vec<crate::road::Station>)>,
     pub warn: Vec<String>,
     pub last: Option<String>,
     pub report: serde_json::Value,
@@ -190,6 +207,7 @@ impl Default for ShapeDraw {
             edit: Points::default(),
             sel_key: None,
             originals: HashMap::new(),
+            laid: HashMap::new(),
             warn: Vec::new(),
             last: None,
             report: serde_json::Value::Null,
@@ -215,6 +233,7 @@ impl ShapeDraw {
         self.edit = Points::default();
         self.sel_key = None;
         self.originals.clear();
+        self.laid.clear();
         self.warn.clear();
     }
     fn now(&mut self) -> f64 {
@@ -238,6 +257,7 @@ impl ShapeDraw {
                 _ => BTreeMap::new(),
             },
             bands: Vec::new(),
+            more: Default::default(),
         }
     }
 
@@ -292,8 +312,266 @@ pub struct ShapeReq {
     pub left: Option<bool>,
     #[serde(default)]
     pub band: Option<usize>,
+    /// band_set, band_del: which band, by the id it keeps while others come and go; over `band`.
+    #[serde(default)]
+    pub band_id: Option<u32>,
     #[serde(default)]
     pub rise: Option<f64>,
+    /// set, a road: its top over the ground; how far the ground eases out beside it (0: as the ground's grid
+    /// gives); both sides alike (`same`) or each its own.
+    #[serde(default)]
+    pub lift: Option<f64>,
+    #[serde(default)]
+    pub ease: Option<f64>,
+    #[serde(default)]
+    pub same: Option<bool>,
+    /// set, a road: the side `edge`, `edge_width` and `edge_height` go to: `left`, `right` or `both` (the default);
+    /// asked for one side, sides set alike are set apart first. The height is a kerb's over the road, or how far
+    /// a shoulder's outer edge drops.
+    #[serde(default)]
+    pub side: Option<String>,
+    #[serde(default)]
+    pub edge_width: Option<f64>,
+    #[serde(default)]
+    pub edge_height: Option<f64>,
+    /// band_set: free ground between the band and what is before it.
+    #[serde(default)]
+    pub gap: Option<f64>,
+    /// set (for `part`: `road`, `edge`, `edge_r`) or band_set: how the texture lies; only what is given changes.
+    #[serde(default)]
+    pub lay: Option<LayReq>,
+}
+
+/// A change to how a road part's texture lies ([`crate::road::Lay`]): sizes, shifts in units, the turn in
+/// degrees; `fit` and `along` true, false or `"auto"` (the part's own way); `reset` starts from the defaults.
+#[derive(Deserialize, Default, Clone, Debug)]
+pub struct LayReq {
+    #[serde(default)]
+    pub reset: Option<bool>,
+    #[serde(default)]
+    pub size_along: Option<f64>,
+    #[serde(default)]
+    pub size_across: Option<f64>,
+    #[serde(default)]
+    pub turn: Option<f64>,
+    #[serde(default)]
+    pub shift_along: Option<f64>,
+    #[serde(default)]
+    pub shift_across: Option<f64>,
+    #[serde(default)]
+    pub fit: Option<serde_json::Value>,
+    #[serde(default)]
+    pub along: Option<serde_json::Value>,
+}
+
+impl LayReq {
+    fn apply(&self, mut l: crate::road::Lay) -> Result<crate::road::Lay, String> {
+        if self.reset == Some(true) {
+            l = Default::default();
+        }
+        let tri = |v: &serde_json::Value| match v {
+            serde_json::Value::Bool(b) => Ok(Some(*b)),
+            serde_json::Value::String(s) if s == "auto" => Ok(None),
+            _ => Err("fit и along: true, false или \"auto\"".to_string()),
+        };
+        let fin = |x: f64| if x.is_finite() { Ok(x) } else { Err("число не годится".to_string()) };
+        if let Some(x) = self.size_along {
+            l.size[0] = fin(x)?;
+        }
+        if let Some(x) = self.size_across {
+            l.size[1] = fin(x)?;
+        }
+        if let Some(x) = self.turn {
+            l.turn = fin(x)?;
+        }
+        if let Some(x) = self.shift_along {
+            l.shift[0] = fin(x)?;
+        }
+        if let Some(x) = self.shift_across {
+            l.shift[1] = fin(x)?;
+        }
+        if let Some(v) = &self.fit {
+            l.fit = tri(v)?;
+        }
+        if let Some(v) = &self.along {
+            l.along = tri(v)?;
+        }
+        Ok(l.clamped())
+    }
+}
+
+/// The right side becomes its own, starting as a copy of the left one.
+fn sides_apart(s: &mut Spec) {
+    if s.more.right.is_some() {
+        return;
+    }
+    s.more.right = Some(s.edge);
+    s.more.rim[1] = s.more.rim[0];
+    if let Some(m) = s.mats.get("edge").cloned() {
+        s.mats.insert("edge_r".into(), m);
+    }
+    let l = s.more.lay("edge");
+    s.more.set_lay("edge_r", l);
+}
+
+/// A road's settings from a `make` or `set` request, all but its points and width: surface, sides, sizes,
+/// materials and textures. What a road does not have is refused.
+fn set_road(s: &mut Spec, r: &ShapeReq) -> Result<(), String> {
+    use crate::road::{EASE, EDGES, KERB_RISE, LIFT_RANGE, RIM_WIDTH, SHOULDER_DROP};
+    if r.depth.is_some() || r.bank.is_some() || r.level.is_some() || r.closed == Some(true) {
+        return Err("у дороги нет глубины, берега, уровня и замкнутого контура".into());
+    }
+    if r.band.is_some() || r.band_id.is_some() || r.gap.is_some() || r.rise.is_some() || r.left.is_some() {
+        return Err("настройки полосы меняет band_set".into());
+    }
+    if let Some(m) = r.mat {
+        s.mat = m.min(crate::road::SURFACES.len() - 1);
+        s.mats.remove("road");
+    }
+    if let Some(x) = r.lift.filter(|x| x.is_finite()) {
+        s.more.lift = x.clamp(*LIFT_RANGE.start(), *LIFT_RANGE.end());
+    }
+    if let Some(x) = r.ease.filter(|x| x.is_finite()) {
+        s.more.ease = (x > 0.0).then(|| x.clamp(*EASE.start(), *EASE.end()));
+    }
+    match r.same {
+        Some(true) => {
+            s.more.right = None;
+            s.mats.remove("edge_r");
+            s.more.rim[1] = Default::default();
+            s.more.lay.remove("edge_r");
+        }
+        Some(false) => sides_apart(s),
+        None => {}
+    }
+    let side = r.side.as_deref().unwrap_or("both");
+    if !matches!(side, "left" | "right" | "both") {
+        return Err("side: left, right или both".into());
+    }
+    if side != "both" && (r.edge.is_some() || r.edge_width.is_some() || r.edge_height.is_some()) {
+        sides_apart(s);
+    }
+    let apart = s.more.right.is_some();
+    // the sides a size or kind goes to: 0 left (or both alike), 1 right
+    let to: &[usize] = match side {
+        "left" => &[0],
+        "right" => &[1],
+        _ if apart => &[0, 1],
+        _ => &[0],
+    };
+    for &k in to {
+        let kind = if k == 1 { s.more.right.unwrap_or(s.edge) } else { s.edge };
+        if let Some(e) = r.edge {
+            let e = e.min(EDGES.len() - 1);
+            if e != kind {
+                // a kerb's height and a shoulder's drop are different things, and their widths differ too
+                s.more.rim[k] = Default::default();
+            }
+            if k == 1 {
+                s.more.right = Some(e);
+            } else {
+                s.edge = e;
+            }
+        }
+        let kind = if k == 1 { s.more.right.unwrap_or(s.edge) } else { s.edge };
+        if let Some(w) = r.edge_width.filter(|x| x.is_finite()) {
+            s.more.rim[k].width = Some(w.clamp(*RIM_WIDTH.start(), *RIM_WIDTH.end()).round());
+        }
+        if let Some(h) = r.edge_height.filter(|x| x.is_finite()) {
+            let range = if EDGES[kind].rise > 0.0 { KERB_RISE } else { SHOULDER_DROP };
+            s.more.rim[k].height = Some(h.clamp(*range.start(), *range.end()).round());
+        }
+    }
+    if let Some(part) = r.part.as_deref() {
+        if !matches!(part, "road" | "edge" | "edge_r") {
+            return Err(format!("нет такой части «{part}»"));
+        }
+        if r.material.is_none() && r.lay.is_none() {
+            return Err("для части нужен material или lay".into());
+        }
+        if part == "edge_r" {
+            sides_apart(s);
+        }
+        if let Some(m) = &r.material {
+            set_part(&mut s.mats, part, m)?;
+        }
+    } else if r.material.is_some() {
+        return Err("material без part: road, edge или edge_r".into());
+    }
+    if let Some(l) = &r.lay {
+        let part = r.part.as_deref().unwrap_or("road");
+        let new = l.apply(s.more.lay(part))?;
+        s.more.set_lay(part, new);
+    }
+    Ok(())
+}
+
+/// A band's settings from a `band_add` or `band_set` request; what a band does not have is refused.
+fn set_band(b: &mut crate::road::Band, r: &ShapeReq) -> Result<(), String> {
+    use crate::road::{BAND_GAP, BAND_RISE, BAND_WIDTH};
+    if r.edge.is_some() || r.mat.is_some() || r.lift.is_some() || r.ease.is_some() || r.same.is_some() || r.side.is_some() || r.edge_width.is_some() || r.edge_height.is_some() || r.part.is_some() || r.depth.is_some() || r.bank.is_some() || r.level.is_some() {
+        return Err("у полосы есть только left, width, rise, gap, material и lay".into());
+    }
+    let fin = |x: Option<f64>| x.filter(|x| x.is_finite());
+    if let Some(w) = fin(r.width) {
+        b.width = w.clamp(*BAND_WIDTH.start(), *BAND_WIDTH.end()).round();
+    }
+    if let Some(x) = fin(r.rise) {
+        b.rise = x.clamp(*BAND_RISE.start(), *BAND_RISE.end()).round();
+    }
+    if let Some(l) = r.left {
+        b.left = l;
+    }
+    if let Some(g) = fin(r.gap) {
+        b.gap = g.clamp(*BAND_GAP.start(), *BAND_GAP.end()).round();
+    }
+    if let Some(l) = &r.lay {
+        b.lay = l.apply(b.lay)?;
+    }
+    if let Some(m) = &r.material {
+        let m = m.trim();
+        if m.contains('"') {
+            return Err("в имени материала не может быть кавычек".into());
+        }
+        b.mat = (!m.is_empty()).then(|| crate::vfs::normalize(m).to_uppercase());
+        if let Some(m) = b.mat.as_deref().filter(|m| !crate::road::EDGE_MATS.iter().any(|e| e.1.eq_ignore_ascii_case(m))) {
+            crate::road::remember(m);
+        }
+    }
+    Ok(())
+}
+
+/// The selected road or water as the map has it now, not as the selection read it: two changes in one frame each
+/// start from what the one before left.
+fn selected_now(world: &World, r: &ShapeReq) -> Result<(u64, Spec), String> {
+    let rec = world.resource::<ShapeDraw>().sel.as_ref().map(|x| x.0).ok_or("ничего не выбрано")?;
+    if r.rec.is_some_and(|x| x != rec) {
+        return Err("выбрана другая дорога или вода".into());
+    }
+    let s = world.resource::<Editor>().doc.get(rec).and_then(parse).ok_or("этой вещи уже нет в карте")?.0;
+    Ok((rec, s))
+}
+
+/// A lay for the control port: what was set, and the sizes it comes to on the part.
+fn lay_json(l: &crate::road::Lay) -> serde_json::Value {
+    json!({"size_along": l.size[0], "size_across": l.size[1], "turn": l.turn, "shift_along": l.shift[0], "shift_across": l.shift[1], "fit": l.fit, "along": l.along})
+}
+
+/// A road's settings for the control port, the effective ones of every part included.
+pub fn road_json(s: &Spec) -> serde_json::Value {
+    let c = s.road();
+    let side = |right: bool| {
+        c.side(right).map(|x| json!({"kind": x.kind, "width": x.width, "rise": x.rise, "mat": c.side_mat(&x), "own": x.mat, "part": x.part, "lay": lay_json(&x.lay)}))
+    };
+    let (mat, fit, along) = c.surface_look();
+    json!({
+        "lift": s.more.lift, "ease": s.more.ease, "same": c.same(), "edge": s.edge, "right": s.more.right.unwrap_or(s.edge),
+        "surface": {"mat": mat, "fit": fit, "along": along, "lay": lay_json(&s.more.lay("road"))},
+        "left": side(false), "right_side": side(true),
+        "bands": s.bands.iter().map(|b| json!({"id": b.id, "left": b.left, "width": b.width, "rise": b.rise, "gap": b.gap, "mat": b.mat, "lay": lay_json(&b.lay)})).collect::<Vec<_>>(),
+        "stale": s.more.stale, "tight": s.more.tight.iter().map(|p| format!("{p:?}")).collect::<Vec<_>>(),
+        "parts": s.more.parts.iter().map(|(p, n)| json!([format!("{p:?}"), n])).collect::<Vec<_>>(),
+    })
 }
 
 #[derive(Default, Reflect, GizmoConfigGroup)]
@@ -333,7 +611,7 @@ impl Outline {
             let c = points::curve(&spec.pts, &spec.widths, false, STEP);
             let s: Vec<V3> = c.iter().map(|x| x.0).collect();
             // a road's outline takes in its kerbs or shoulders: the ground is levelled under them too
-            let edge = if spec.what == What::Road { crate::road::edge_width(spec.edge) } else { 0.0 };
+            let edge = if spec.what == What::Road { spec.road().reach() } else { 0.0 };
             let half: Vec<f64> = c.iter().map(|x| x.1.max(16.0) / 2.0 + edge).collect();
             let knot = s.iter().map(|p| spec.pts.iter().any(|q| (q[0] - p[0]).abs() < 1e-6 && (q[1] - p[1]).abs() < 1e-6)).collect();
             Some(Outline::Strip { s, half, knot })
@@ -612,19 +890,124 @@ pub fn record(spec: &Spec, ids: &[u64], level: f64, margin: f64, origin: V3) -> 
     e.set(KEY, head);
     let pts: Vec<String> = spec.pts.iter().zip(&spec.widths).map(|(p, w)| format!("{} {} {} {};", fmt(p[0]), fmt(p[1]), fmt(p[2]), fmt(*w))).collect();
     put_long(&mut e, PTS_KEY, &pts.concat());
-    let ids: Vec<String> = ids.iter().map(|i| format!("{i};")).collect();
-    put_long(&mut e, IDS_KEY, &ids.concat());
+    let ids = ids.iter().map(|i| format!("{i};")).collect::<String>();
+    put_long(&mut e, IDS_KEY, &ids);
     if !spec.mats.is_empty() {
         e.set(MATS_KEY, mats_text(&spec.mats));
     }
     if !spec.bands.is_empty() {
         e.set(BANDS_KEY, crate::road::bands_text(&spec.bands));
     }
+    if spec.what == What::Road {
+        let more = crate::road::more_text(&spec.more, &spec.bands, &ids);
+        if !more.is_empty() {
+            put_long(&mut e, ROAD_KEY, &more);
+        }
+    }
     e
 }
 
+/// The pieces a record of road or water lists.
+fn ids_of(e: &Ent) -> Vec<u64> {
+    get_long(e, IDS_KEY).split(';').filter_map(|x| x.trim().parse().ok()).collect()
+}
+
+/// Whether `e` is the record of a road or water.
+pub fn is_record(e: &Ent) -> bool {
+    e.get(KEY).is_some()
+}
+
+/// The records all of whose pieces are among `brushes`, and so go with them when they are copied.
+pub fn records_within(doc: &crate::doc::Doc, brushes: &HashSet<u64>) -> Vec<u64> {
+    doc.points()
+        .filter(|(_, e)| is_record(e))
+        .filter_map(|(rid, e)| {
+            let ids = ids_of(e);
+            (!ids.is_empty() && ids.iter().all(|i| brushes.contains(i))).then_some(rid)
+        })
+        .collect()
+}
+
+/// A record moved with its pieces: its points, and the water's level, go where the pieces went.
+pub fn carry_record(e: &mut Ent, m: &crate::brushedit::Rigid) {
+    if !is_record(e) {
+        return;
+    }
+    let pts: String = get_long(e, PTS_KEY)
+        .split(';')
+        .filter(|s| !s.trim().is_empty())
+        .map(|p| {
+            let v: Vec<f64> = p.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+            if v.len() < 3 {
+                return format!("{p};");
+            }
+            let q = m.point([v[0], v[1], v[2]]);
+            format!("{} {} {} {};", fmt(q[0]), fmt(q[1]), fmt(q[2]), fmt(v.get(3).copied().unwrap_or(0.0)))
+        })
+        .collect();
+    put_long(e, PTS_KEY, &pts);
+    if let Some(head) = e.get(KEY).map(str::to_string) {
+        let head: Vec<String> = head
+            .split_whitespace()
+            .map(|t| match t.strip_prefix("level=").and_then(|v| v.parse::<f64>().ok()) {
+                Some(z) => format!("level={}", fmt(m.point([0.0, 0.0, z])[2])),
+                None => t.to_string(),
+            })
+            .collect();
+        e.set(KEY, head.join(" "));
+    }
+}
+
+/// A copied record pointed at the copies of its pieces (`map`: piece → its copy). False when some piece was not
+/// copied: the copy is then plain blocks and the record is not wanted.
+pub fn renumber_record(e: &mut Ent, map: &HashMap<u64, u64>) -> bool {
+    if !is_record(e) {
+        return true;
+    }
+    let Some(new) = ids_of(e).iter().map(|i| map.get(i).copied()).collect::<Option<Vec<u64>>>().filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    let text: String = new.iter().map(|i| format!("{i};")).collect();
+    put_long(e, IDS_KEY, &text);
+    let more = get_long(e, ROAD_KEY);
+    if !more.is_empty() {
+        let fixed: String = more
+            .split(';')
+            .filter(|x| !x.trim().is_empty())
+            .map(|x| if x.trim().starts_with("ids=") { format!("ids={};", crate::road::ids_mark(&text)) } else { format!("{x};") })
+            .collect();
+        put_long(e, ROAD_KEY, &fixed);
+    }
+    true
+}
+
 fn mats_text(m: &BTreeMap<String, String>) -> String {
-    m.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(";")
+    m.iter().map(|(k, v)| format!("{k}={}", crate::road::enc(v))).collect::<Vec<_>>().join(";")
+}
+
+/// Farther than this from the map's middle a point is no place in a map.
+const COORD_MAX: f64 = 32768.0;
+/// Longer than every point across the whole map and back: no road or water of a real map is.
+const LINE_MAX: f64 = 3_000_000.0;
+
+/// The points and widths make a thing that fits in a map: asked before it is laid, not when a map's record is read.
+pub fn sane(s: &Spec) -> Result<(), String> {
+    if s.pts.iter().flatten().any(|x| !x.is_finite() || x.abs() > COORD_MAX) {
+        return Err("Точка лежит далеко за пределами карты".into());
+    }
+    if s.widths.iter().any(|w| !w.is_finite() || *w < 0.0 || *w > 8192.0) {
+        return Err("Ширина не годится".into());
+    }
+    let n = s.pts.len();
+    let ring = if s.closed && n > 2 { 1 } else { 0 };
+    let length: f64 = (0..n.saturating_sub(1) + ring).map(|i| {
+        let (a, b) = (s.pts[i], s.pts[(i + 1) % n]);
+        ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt()
+    }).sum();
+    if length > LINE_MAX {
+        return Err(format!("Линия слишком длинная: {} м, больше {} м не бывает", (length / crate::tools::UNITS_PER_M as f64).round(), (LINE_MAX / crate::tools::UNITS_PER_M as f64).round()));
+    }
+    Ok(())
 }
 
 /// A rebuilt record takes the fresh one's own materials, or loses the key when there are none.
@@ -634,6 +1017,17 @@ fn keep_mats(keep: &mut Ent, fresh: &Ent) {
             Some(v) => keep.set(k, v),
             None => keep.remove(k),
         }
+    }
+    let more = get_long(fresh, ROAD_KEY);
+    if more.is_empty() {
+        keep.remove(ROAD_KEY);
+        let mut k = 2;
+        while keep.get(&format!("{ROAD_KEY}_{k}")).is_some() {
+            keep.remove(&format!("{ROAD_KEY}_{k}"));
+            k += 1;
+        }
+    } else {
+        put_long(keep, ROAD_KEY, &more);
     }
 }
 
@@ -675,11 +1069,24 @@ pub fn parse(e: &Ent) -> Option<(Spec, Vec<u64>, f64, f64)> {
             .unwrap_or_default()
             .split(';')
             .filter_map(|x| x.split_once('='))
-            .filter(|(k, v)| matches!(*k, "road" | "edge" | "bank") && !v.trim().is_empty())
-            .map(|(k, v)| (k.to_string(), v.trim().to_string()))
+            .filter(|(k, v)| matches!(*k, "road" | "edge" | "edge_r" | "bank") && !v.trim().is_empty())
+            .map(|(k, v)| (k.to_string(), crate::road::dec(v.trim())))
             .collect(),
-        bands: if what == What::Road { crate::road::parse_bands(e.get(BANDS_KEY).unwrap_or_default()) } else { Vec::new() },
+        bands: Vec::new(),
+        more: Default::default(),
     };
+    let mut spec = spec;
+    if spec.pts.iter().flatten().chain(spec.widths.iter()).any(|x| !x.is_finite()) {
+        return None;
+    }
+    if what == What::Road {
+        spec.bands = crate::road::parse_bands(e.get(BANDS_KEY).unwrap_or_default());
+        spec.more = crate::road::parse_more(&get_long(e, ROAD_KEY), &mut spec.bands, &get_long(e, IDS_KEY));
+        // an editor that knew no right side wrote its material away with the settings
+        if spec.more.stale {
+            spec.mats.remove("edge_r");
+        }
+    }
     Some((spec, ids, level, kv.get("margin").copied().unwrap_or(64.0)))
 }
 
@@ -911,6 +1318,28 @@ struct Ground {
     soft: Vec<bool>,
     /// A road on terrain: the cross-sections the ground was levelled to.
     stations: Vec<crate::road::Station>,
+    /// The ground squares' brushes as this build shaped them, written with the thing in one step; the terrain
+    /// already has them, so a build that fails reads them back from the map (`squares`).
+    solids: Vec<(u64, Option<String>, SolidOwner)>,
+    squares: Vec<u64>,
+    /// Square vertices before the change, for things standing on the ground to follow it once it is written.
+    before: HashMap<usize, Vec<V3>>,
+}
+
+impl Ground {
+    /// The terrain as the map has it again: the build did not go through.
+    fn undo(&self, world: &mut World) {
+        if !self.squares.is_empty() {
+            crate::terrain::changed(world, &self.squares);
+        }
+    }
+
+    /// Written: what stood on the ground follows it, in the same step.
+    fn follow(&self, world: &mut World, id: u64, label: &str) {
+        if !self.before.is_empty() && world.resource::<crate::ui::UiState>().terrain.follow {
+            crate::sculpt::follow_ground(world, &self.before, Some(id), label);
+        }
+    }
 }
 
 /// A terrain vertex: (brush, side, power, index).
@@ -929,7 +1358,8 @@ pub struct Orig {
 }
 
 /// Shapes (and for water paints) the ground for `spec` at `level`, first putting back what the record's last
-/// build changed (`restore`, or for a reopened map the old bed filled to the old bank), as part of undo step `id`.
+/// build changed (`restore`, or for a reopened map the old bed filled to the old bank). The terrain is changed here;
+/// the map gets it with the thing, from `Ground::solids`.
 /// A road levels the terrain across its width along its middle line; `blocks` is the top of the blocks under
 /// each sample of that line (the road lies on them where they stand over the terrain).
 #[allow(clippy::too_many_arguments)]
@@ -948,7 +1378,7 @@ fn along(s: &[V3], x: f64, y: f64) -> (usize, f64) {
     (best.1, best.2)
 }
 
-fn shape_ground(world: &mut World, spec: &Spec, o: &Outline, level: Option<f64>, near: f64, id: u64, label: &str, restore: Option<(u64, Option<(Outline, f64, f64)>)>, blocks: &[Option<f64>]) -> Ground {
+fn shape_ground(world: &mut World, spec: &Spec, o: &Outline, level: Option<f64>, near: f64, restore: Option<(u64, Option<(Outline, f64, f64)>)>, blocks: &[Option<f64>]) -> Ground {
     let water = spec.what == What::Water;
     let road = spec.what == What::Road;
     let mut profile: Vec<Option<f64>> = Vec::new();
@@ -1032,7 +1462,7 @@ fn shape_ground(world: &mut World, spec: &Spec, o: &Outline, level: Option<f64>,
                     if let Some((oo, ol, om)) = old {
                         let ob = oo.bbox();
                         for (pi, p) in t.patches.iter_mut().enumerate() {
-                            if p.normal[2] < 0.5 || p.hi[0] < ob[0] - om || p.lo[0] > ob[2] + om || p.hi[1] < ob[1] - om || p.lo[1] > ob[3] + om {
+                            if !p.floor() || p.hi[0] < ob[0] - om || p.lo[0] > ob[2] + om || p.hi[1] < ob[1] - om || p.lo[1] > ob[3] + om {
                                 continue;
                             }
                             for k in 0..p.pos.len() {
@@ -1057,7 +1487,7 @@ fn shape_ground(world: &mut World, spec: &Spec, o: &Outline, level: Option<f64>,
         .or(restore.as_ref().and_then(|r| r.1.as_ref().map(|x| x.1)))
         .unwrap_or(near.round());
         found_level = level;
-        let sp = t.patches.iter().filter(|p| p.normal[2] >= 0.5 && p.hi[0] > b[0] && p.lo[0] < b[2] && p.hi[1] > b[1] && p.lo[1] < b[3]).map(spacing).fold(0.0, f64::max);
+        let sp = t.patches.iter().filter(|p| p.floor() && p.hi[0] > b[0] && p.lo[0] < b[2] && p.hi[1] > b[1] && p.lo[1] < b[3]).map(spacing).fold(0.0, f64::max);
         margin = (2.0 * sp).clamp(32.0, 256.0);
         let levee = margin.max(64.0);
         let blend = (2.0 * sp).max(64.0);
@@ -1080,22 +1510,23 @@ fn shape_ground(world: &mut World, spec: &Spec, o: &Outline, level: Option<f64>,
                 // levelled to them, so it lies flush under every piece however long, and tilted where a piece on
                 // a slope in a bend tilts
                 let fine: Vec<V3> = (0..n).map(|i| [s[i][0], s[i][1], if soft[i] { even[i] } else { filled[i] }]).collect();
-                let edge_w = crate::road::edge_width(spec.edge);
+                let edge_w = spec.road().reach();
                 let road_half: Vec<f64> = half.iter().map(|h| h - edge_w).collect();
                 let cuts = crate::road::keep(&fine, &road_half, knot, &soft);
                 let goal = crate::road::profile_of(&fine, &cuts);
                 let laid: Vec<V3> = (0..n).map(|i| [s[i][0], s[i][1], goal[i]]).collect();
                 stations = crate::road::stations_at(&laid, &road_half, &soft, &cuts);
-                let pieces = crate::road::tris(&stations, spec.mat, spec.edge);
+                // the ground goes under the surface and its kerbs or shoulders; the bands stand on it as it is
+                let pieces = crate::road::build(&stations, &crate::road::Cfg { bands: &[], ..spec.road() }, &|_| [512.0, 512.0]).0;
                 let under = crate::road::Under::new(&pieces);
                 profile = (0..n).map(|i| raw[i].map(|b| if soft[i] { goal[i] } else { b })).collect();
                 // flat across the road and one ground square beyond it, so no square that reaches under the
                 // road leans; then eased into the slope
                 let flat = sp;
-                let ease = (2.0 * sp).max(128.0);
+                let ease = spec.more.ease.unwrap_or((2.0 * sp).max(128.0));
                 let r = flat + ease;
                 for (pi, p) in t.patches.iter_mut().enumerate() {
-                    if p.normal[2] < 0.5 || p.hi[0] < b[0] - r || p.lo[0] > b[2] + r || p.hi[1] < b[1] - r || p.lo[1] > b[3] + r {
+                    if !p.floor() || p.hi[0] < b[0] - r || p.lo[0] > b[2] + r || p.hi[1] < b[1] - r || p.lo[1] > b[3] + r {
                         continue;
                     }
                     let old = before.get(&pi).cloned().unwrap_or_else(|| p.pos.clone());
@@ -1125,7 +1556,7 @@ fn shape_ground(world: &mut World, spec: &Spec, o: &Outline, level: Option<f64>,
             }
         }
         for (pi, p) in t.patches.iter_mut().enumerate().filter(|_| !road) {
-            if p.normal[2] < 0.5 || p.hi[0] < b[0] - reach || p.lo[0] > b[2] + reach || p.hi[1] < b[1] - reach || p.lo[1] > b[3] + reach {
+            if !p.floor() || p.hi[0] < b[0] - reach || p.lo[0] > b[2] + reach || p.hi[1] < b[1] - reach || p.lo[1] > b[3] + reach {
                 continue;
             }
             let old = before.get(&pi).cloned().unwrap_or_else(|| p.pos.clone());
@@ -1235,15 +1666,15 @@ fn shape_ground(world: &mut World, spec: &Spec, o: &Outline, level: Option<f64>,
         all
     });
     times.push(("seams", clock.elapsed().as_millis() as u64));
-    if !touched.is_empty() {
-        crate::sculpt::write_as(world, &touched, Some(id), label);
-        times.push(("write", clock.elapsed().as_millis() as u64));
-        if world.resource::<crate::ui::UiState>().terrain.follow && !before.is_empty() {
-            crate::sculpt::follow_ground(world, &before, Some(id), label);
-        }
-        times.push(("follow", clock.elapsed().as_millis() as u64));
-    }
-    Ground { moved, painted, bottom, margin, note, origin, level: found_level, times, profile, soft, stations }
+    let (solids, squares) = if touched.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        let t = world.resource::<Terrain>();
+        let squares: BTreeSet<u64> = touched.iter().map(|pi| t.patches[*pi].solid).collect();
+        (crate::sculpt::terrain_solids(world, &touched), squares.into_iter().collect())
+    };
+    times.push(("texts", clock.elapsed().as_millis() as u64));
+    Ground { moved, painted, bottom, margin, note, origin, level: found_level, times, profile, soft, stations, solids, squares, before }
 }
 
 /// Whether a patch showing `mat`/`alpha` was painted by hand after a build: the build painted it (`wrote`)
@@ -1291,6 +1722,7 @@ pub fn make(world: &mut World, spec: Spec, rec: Option<u64>) -> Result<u64, Stri
     if spec.pts.len() > MAX_POINTS {
         return Err(format!("не больше {MAX_POINTS} точек"));
     }
+    sane(&spec)?;
     if spec.what == What::Plants {
         if spec.pts.len() < 3 {
             return Err("для контура нужно три точки".into());
@@ -1343,8 +1775,11 @@ pub fn make(world: &mut World, spec: Spec, rec: Option<u64>) -> Result<u64, Stri
     let restore = rec.map(|r| (r, old.as_ref().and_then(|(os, _, ol, om)| Outline::of(os).map(|oo| (oo, *ol, *om)))));
     let id = crate::tools::seed_now();
     let t_ground = t0.elapsed().as_millis() as u64;
-    let g = shape_ground(world, &spec, &o, level, near, id, label, restore, &[]);
+    let mut g = shape_ground(world, &spec, &o, level, near, restore, &[]);
     let t_shaped = t0.elapsed().as_millis() as u64;
+    let ground = std::mem::take(&mut g.solids);
+    let (squares, before) = (std::mem::take(&mut g.squares), std::mem::take(&mut g.before));
+    let res = (|| -> Result<u64, String> {
     let level = g.level;
     if spec.what == What::Flat && g.moved == 0 && rec.is_none() {
         return Err("земля здесь уже ровная на этой высоте — менять нечего".into());
@@ -1432,6 +1867,8 @@ pub fn make(world: &mut World, spec: Spec, rec: Option<u64>) -> Result<u64, Stri
     if spec.what == What::Water || rec.is_some() {
         ents.push((rid, Some(e)));
     }
+    // the ground first: a brush that takes its place in the same step finds it already written
+    let solids: Vec<_> = ground.into_iter().chain(solids).collect();
     if !ents.is_empty() || !solids.is_empty() {
         editor::apply_mixed_stroke(world, label, ents, solids, Some(id))?;
     }
@@ -1472,6 +1909,13 @@ pub fn make(world: &mut World, spec: Spec, rec: Option<u64>) -> Result<u64, Stri
         let _ = crate::brushes::op(world, BrushReq { op: "select".into(), ids: Some(made.clone()), ..Default::default() });
     }
     Ok(rid)
+    })();
+    let done = Ground { squares, before, ..Default::default() };
+    match &res {
+        Ok(_) => done.follow(world, id, label),
+        Err(_) => done.undo(world),
+    }
+    res
 }
 
 /// Lays the road of `spec`, or rebuilds the one of record `rec`, as one undo step: the terrain levelled under
@@ -1487,13 +1931,51 @@ fn make_road(world: &mut World, mut spec: Spec, rec: Option<u64>) -> Result<u64,
     spec.edge = spec.edge.min(crate::road::EDGES.len() - 1);
     // an own material that is the part's ready one is the ready choice: its chip lights and can be left
     let (sm, em) = (crate::road::SURFACES[spec.mat].mat, crate::road::edge_default(spec.mat, spec.edge));
-    spec.mats.retain(|k, v| !(k == "road" && v.eq_ignore_ascii_case(sm) || k == "edge" && v.eq_ignore_ascii_case(em)));
+    let er = crate::road::edge_default(spec.mat, spec.more.right.unwrap_or(spec.edge));
+    let apart = spec.more.right.is_some();
+    spec.mats.retain(|k, v| !(k == "road" && v.eq_ignore_ascii_case(sm) || k == "edge" && v.eq_ignore_ascii_case(em) || k == "edge_r" && (!apart || v.eq_ignore_ascii_case(er))));
+    if !apart {
+        spec.more.rim[1] = Default::default();
+        spec.more.lay.remove("edge_r");
+    }
+    // a band new to the road gets an id none of the others has
+    let mut next = spec.bands.iter().map(|b| b.id).max().unwrap_or(0) + 1;
+    for b in spec.bands.iter_mut().filter(|b| b.id == 0) {
+        b.id = next;
+        next += 1;
+    }
+    spec.more.stale = false;
+    let old = rec.and_then(|r| world.resource::<Editor>().doc.get(r).and_then(parse));
+    let old_ids: Vec<u64> = old.as_ref().map(|x| x.1.clone()).unwrap_or_default();
+    if let Some(who) = crate::collab::client::peer_holding(world, old_ids.iter().copied().chain(rec)) {
+        return Err(format!("Эту дорогу сейчас правит {who} — подождите, пока он закончит"));
+    }
+    let label = What::Road.label(false);
+    let id = crate::tools::seed_now();
+    // the materials are loaded first: a tile set in metres needs the texture's size
+    let sizes = road_textures(world, &spec);
+    let tex = |m: &str| sizes.get(m).copied().unwrap_or([512.0, 512.0]);
+    let shape = laid_key(&spec);
+    // only textures changed: the same cross-sections give the same pieces, and only their faces are written again
+    let cached = rec.and_then(|r| world.resource::<ShapeDraw>().laid.get(&r).filter(|(k, _)| *k == shape).map(|(_, st)| st.clone()));
+    if let (Some(r), Some(st)) = (rec, cached) {
+        let (tris, tight) = crate::road::build(&st, &spec.road(), &tex);
+        if let Some(solids) = retextured(world, &tris, &old_ids) {
+            spec.more.parts = crate::road::runs(&tris);
+            spec.more.tight = tight;
+            let fresh = record(&spec, &old_ids, 0.0, 0.0, [spec.pts[0][0], spec.pts[0][1], spec.pts[0][2] + 16.0]);
+            let e = rebuilt_record(world, r, &fresh);
+            editor::apply_mixed_stroke(world, label, vec![(r, Some(e))], solids, Some(id))?;
+            let mut d = world.resource_mut::<ShapeDraw>();
+            d.report = json!({"what": "road", "made": old_ids.len(), "kept": old_ids.len(), "record": r, "stations": st.len(), "retextured": true, "warn": d.warn, "ms": t0.elapsed().as_millis() as u64});
+            d.sel_key = None;
+            let _ = crate::brushes::op(world, BrushReq { op: "select".into(), ids: Some(old_ids), ..Default::default() });
+            return Ok(r);
+        }
+    }
     let o = Outline::of(&spec).ok_or("для дороги нужно две точки")?;
     let Outline::Strip { s, half, knot } = &o else { return Err("для дороги нужно две точки".into()) };
     let near = spec.pts.iter().map(|p| p[2]).sum::<f64>() / spec.pts.len() as f64;
-    let label = What::Road.label(false);
-    let old = rec.and_then(|r| world.resource::<Editor>().doc.get(r).and_then(parse));
-    let old_ids: Vec<u64> = old.as_ref().map(|x| x.1.clone()).unwrap_or_default();
     // the top of the blocks under the line; the road's own old pieces and water are not ground
     let blocks: Vec<Option<f64>> = match world.get_resource::<Brushes>() {
         None => vec![None; s.len()],
@@ -1512,110 +1994,255 @@ fn make_road(world: &mut World, mut spec: Spec, rec: Option<u64>) -> Result<u64,
             s.iter().map(|p| b.cast([p[0], p[1], p[2] + 256.0], [0.0, 0.0, -1.0], &skip, false, false).map(|(_, t)| p[2] + 256.0 - t).filter(|z| *z > p[2] - 1024.0)).collect()
         }
     };
-    let id = crate::tools::seed_now();
-    let restore = rec.map(|r| (r, old.as_ref().and_then(|(os, _, ol, om)| Outline::of(os).map(|oo| (oo, *ol, *om)))));
+    // the ground put back first reaches as far as the old build eased it: a road's record keeps no margin, half
+    // its ease stands in for one
+    let restore = rec.map(|r| (r, old.as_ref().and_then(|(os, _, ol, om)| Outline::of(os).map(|oo| (oo, *ol, om.max(os.more.ease.unwrap_or(0.0) / 2.0))))));
+    let known = rec.is_some_and(|r| world.resource::<ShapeDraw>().originals.contains_key(&r));
     let t_blocks = t0.elapsed().as_millis() as u64;
-    let g = if world.contains_resource::<Terrain>() {
-        shape_ground(world, &spec, &o, Some(near.round()), near, id, label, restore, &blocks)
+    let mut g = if world.contains_resource::<Terrain>() {
+        shape_ground(world, &spec, &o, Some(near.round()), near, restore, &blocks)
     } else {
         Ground { profile: blocks.clone(), soft: vec![false; s.len()], ..Default::default() }
     };
     let t_ground = t0.elapsed().as_millis() as u64;
-    let prof = fill_gaps(&g.profile).ok_or("под точками дороги нет ни земли, ни пола")?;
-    let fine: Vec<V3> = s.iter().zip(&prof).map(|(p, z)| [p[0], p[1], *z]).collect();
-    let edge_w = crate::road::edge_width(spec.edge);
-    let road_half: Vec<f64> = half.iter().map(|h| h - edge_w).collect();
-    let soft = if g.soft.len() == fine.len() { g.soft.clone() } else { vec![false; fine.len()] };
-    // on terrain the ground was levelled to these very pieces
-    let st = if g.stations.is_empty() { crate::road::stations(&fine, &road_half, knot, &soft) } else { g.stations.clone() };
-    let mut tris = crate::road::tris_own(&st, spec.mat, spec.edge, spec.own());
-    crate::road::bands(&st, spec.edge, &spec.bands, &mut tris);
-    if tris.is_empty() {
-        return Err("из этих точек дорога не складывается".into());
+    let ground = std::mem::take(&mut g.solids);
+    let done = Ground { squares: std::mem::take(&mut g.squares), before: std::mem::take(&mut g.before), ..Default::default() };
+    let res = (|| -> Result<u64, String> {
+        let prof = fill_gaps(&g.profile).ok_or("под точками дороги нет ни земли, ни пола")?;
+        let fine: Vec<V3> = s.iter().zip(&prof).map(|(p, z)| [p[0], p[1], *z]).collect();
+        let edge_w = spec.road().reach();
+        let road_half: Vec<f64> = half.iter().map(|h| h - edge_w).collect();
+        let soft = if g.soft.len() == fine.len() { g.soft.clone() } else { vec![false; fine.len()] };
+        // on terrain the ground was levelled to these very pieces
+        let st = if g.stations.is_empty() { crate::road::stations(&fine, &road_half, knot, &soft) } else { g.stations.clone() };
+        let (tris, tight) = crate::road::build(&st, &spec.road(), &tex);
+        if tris.is_empty() {
+            return Err("из этих точек дорога не складывается".into());
+        }
+        if !crate::road::surface_whole(&st, &tris) {
+            return Err("Дорога слишком широкая для такого поворота — раздвиньте точки или сделайте её уже".into());
+        }
+        let mats: BTreeSet<&'static str> = tris.iter().map(|t| t.mat).collect();
+        let floor = if soft.iter().all(|x| *x) { f64::MIN } else { blocks.iter().flatten().fold(f64::MAX, |a, b| a.min(*b)) + 8.0 };
+        let (zlo, zhi) = prof.iter().fold((f64::MAX, f64::MIN), |(a, b), z| (a.min(*z), b.max(*z)));
+        let things = crossing(world, &o, 0.0, zlo, zhi, &old_ids, floor);
+        let mut warn: Vec<String> = crossing_words(label, &things).into_iter().collect();
+        if !tight.is_empty() {
+            warn.push(tight_words(&tight, &spec.bands));
+        }
+        // after reopening the ground under the old road is not known: what a wider build levelled stays level
+        if !known && old.as_ref().is_some_and(|(os, ..)| narrower(os, &spec)) {
+            warn.push("Земля за новой шириной дороги и спуска осталась выровненной, как была: её прежний вид после открытия карты неизвестен. Поправьте её кистью «Земля».".into());
+        }
+        let (solids, made, kept) = pieces_for(world, &tris, &old_ids);
+        let t_pieces = t0.elapsed().as_millis() as u64;
+        if let Some(n) = g.note.clone() {
+            warn.push(n);
+        }
+        spec.more.parts = crate::road::runs(&tris);
+        spec.more.tight = tight;
+        let first = spec.pts[0];
+        let rid = rec.unwrap_or_else(|| world.resource_mut::<Editor>().doc.alloc_id());
+        let fresh = record(&spec, &made, 0.0, 0.0, [first[0], first[1], first[2] + 16.0]);
+        let e = match rec {
+            Some(r) => rebuilt_record(world, r, &fresh),
+            None => fresh,
+        };
+        // the ground first: a piece laid on it in the same step finds it written
+        let solids: Vec<_> = ground.into_iter().chain(solids).collect();
+        editor::apply_mixed_stroke(world, label, vec![(rid, Some(e))], solids, Some(id))?;
+        let t_apply = t0.elapsed().as_millis() as u64;
+        let length = st.last().map_or(0.0, |x| x.s);
+        {
+            let mut d = world.resource_mut::<ShapeDraw>();
+            let keep = d.originals.entry(rid).or_default();
+            for (k, z) in std::mem::take(&mut g.origin.z) {
+                keep.z.entry(k).or_insert(z);
+            }
+            d.laid.insert(rid, (shape.clone(), st.clone()));
+            d.warn = warn.clone();
+            d.report = json!({
+                "what": "road", "made": made.len(), "kept": kept, "record": rid, "moved": g.moved, "stations": st.len(),
+                "length": length, "mats": mats.iter().collect::<Vec<_>>(), "on_blocks": soft.iter().filter(|x| !**x).count(), "samples": soft.len(),
+                "warn": warn, "ms": t0.elapsed().as_millis() as u64,
+                "ms_parts": {"blocks": t_blocks, "ground": t_ground, "inside_ground": g.times, "pieces": t_pieces, "apply": t_apply},
+            });
+            d.sel_key = None;
+        }
+        let _ = crate::brushes::op(world, BrushReq { op: "select".into(), ids: Some(made), ..Default::default() });
+        Ok(rid)
+    })();
+    match &res {
+        Ok(_) => done.follow(world, id, label),
+        Err(_) => done.undo(world),
     }
-    let mats: BTreeSet<&'static str> = tris.iter().map(|t| t.mat).collect();
-    for m in &mats {
+    res
+}
+
+/// Texture sizes in texels of every material the road is laid with, loaded first.
+fn road_textures(world: &mut World, spec: &Spec) -> HashMap<&'static str, [f64; 2]> {
+    let cfg = spec.road();
+    let mut wanted: BTreeSet<&'static str> = BTreeSet::new();
+    wanted.insert(cfg.surface_look().0);
+    for right in [false, true] {
+        if let Some(s) = cfg.side(right) {
+            wanted.insert(cfg.side_mat(&s));
+        }
+    }
+    for b in &spec.bands {
+        wanted.insert(b.mat.as_deref().map_or_else(|| crate::road::band_default(b.rise), crate::road::intern));
+    }
+    for m in &wanted {
         crate::brushes::ensure_material(world, m);
     }
-    let floor = if soft.iter().all(|x| *x) { f64::MIN } else { blocks.iter().flatten().fold(f64::MAX, |a, b| a.min(*b)) + 8.0 };
-    let (zlo, zhi) = prof.iter().fold((f64::MAX, f64::MIN), |(a, b), z| (a.min(*z), b.max(*z)));
-    let things = crossing(world, &o, 0.0, zlo, zhi, &old_ids, floor);
-    let mut warn: Vec<String> = crossing_words(label, &things).into_iter().collect();
+    wanted
+        .iter()
+        .map(|m| {
+            let (w, h) = crate::brushes::tex_size(world, m);
+            (*m, [w.max(1) as f64, h.max(1) as f64])
+        })
+        .collect()
+}
+
+/// Everything a road's pieces stand on and how wide they are, but not their materials and textures: two specs with
+/// the same key lay the same pieces from the same cross-sections.
+fn laid_key(s: &Spec) -> String {
+    let c = s.road();
+    let sides: Vec<_> = [false, true].iter().map(|r| c.side(*r).map(|x| (x.kind, x.width, x.rise))).collect();
+    let bands: Vec<_> = s.bands.iter().map(|b| (b.left, b.width, b.rise, b.gap)).collect();
+    format!("{:?}", (&s.pts, &s.widths, sides, bands, s.more.lift, s.more.ease))
+}
+
+/// The pieces as solids: one the old build already has stays as it is, one in an old piece's place takes over that
+/// piece's brush with new textures (its ids and the rest of its text stay), the rest are new; old ones left over go.
+/// Also the pieces' ids in order and how many were kept.
+fn pieces_for(world: &mut World, tris: &[crate::road::Piece], old_ids: &[u64]) -> (Vec<(u64, Option<String>, SolidOwner)>, Vec<u64>, usize) {
+    let mut ed = world.resource_mut::<Editor>();
+    let nl = ed.doc.line_break();
+    let mut same: HashMap<String, Vec<u64>> = HashMap::new();
+    let mut place: HashMap<String, Vec<u64>> = HashMap::new();
+    for oid in old_ids.iter().rev() {
+        if let Some(t) = ed.doc.solid(*oid) {
+            same.entry(crate::road::shape_of(t)).or_default().push(*oid);
+            place.entry(crate::road::geo_of(t)).or_default().push(*oid);
+        }
+    }
+    let owner = old_ids.iter().find_map(|i| ed.doc.solid_owner(*i).cloned()).unwrap_or_else(|| {
+        let eid = ed.doc.alloc_id();
+        SolidOwner::New { id: eid, kv: vec![("classname".into(), "func_detail".into())], conn: String::new() }
+    });
     let mut solids: Vec<(u64, Option<String>, SolidOwner)> = Vec::new();
-    let mut made: Vec<u64> = Vec::new();
-    let mut kept: BTreeSet<u64> = BTreeSet::new();
-    {
-        let mut ed = world.resource_mut::<Editor>();
-        let nl = ed.doc.line_break();
-        // the old pieces by their shape: one that came out the same stays as it is
-        let mut reuse: HashMap<String, Vec<u64>> = HashMap::new();
-        for oid in &old_ids {
-            if let Some(t) = ed.doc.solid(*oid) {
-                reuse.entry(crate::road::shape_of(t)).or_default().push(*oid);
+    let mut made: Vec<u64> = Vec::with_capacity(tris.len());
+    let mut used: BTreeSet<u64> = BTreeSet::new();
+    let mut kept = 0;
+    let take = |m: &mut HashMap<String, Vec<u64>>, k: &str, used: &BTreeSet<u64>| -> Option<u64> {
+        let v = m.get_mut(k)?;
+        while let Some(x) = v.pop() {
+            if !used.contains(&x) {
+                return Some(x);
             }
         }
-        let owner = old_ids.iter().find_map(|i| ed.doc.solid_owner(*i).cloned()).unwrap_or_else(|| {
-            let eid = ed.doc.alloc_id();
-            SolidOwner::New { id: eid, kv: vec![("classname".into(), "func_detail".into())], conn: String::new() }
-        });
-        for t in &tris {
-            let probe = crate::road::tri_text(0, &vec![0; t.p.len() + 2], t, nl);
-            if let Some(sid) = reuse.get_mut(&crate::road::shape_of(&probe)).and_then(|v| v.pop()) {
-                kept.insert(sid);
+        None
+    };
+    for t in tris {
+        let probe = crate::road::tri_text(0, &vec![0; t.p.len() + 2], t, nl);
+        if let Some(sid) = take(&mut same, &crate::road::shape_of(&probe), &used) {
+            used.insert(sid);
+            made.push(sid);
+            kept += 1;
+            continue;
+        }
+        if let Some(sid) = take(&mut place, &crate::road::geo_of(&probe), &used) {
+            if let Some(text) = ed.doc.solid(sid).and_then(|old| crate::road::retexture(old, &probe)) {
+                let ow = ed.doc.solid_owner(sid).cloned().unwrap_or_else(|| owner.clone());
+                used.insert(sid);
+                solids.push((sid, Some(text), ow));
                 made.push(sid);
                 continue;
             }
-            let sid = ed.doc.alloc_id();
-            let side_ids: Vec<u64> = (0..t.p.len() + 2).map(|_| ed.doc.alloc_id()).collect();
-            solids.push((sid, Some(crate::road::tri_text(sid, &side_ids, t, nl)), owner.clone()));
-            made.push(sid);
         }
-        // new pieces go in before the old leave, so their entity is never empty
-        for oid in old_ids.iter().filter(|i| !kept.contains(*i)) {
-            if let Some(ow) = ed.doc.solid_owner(*oid).cloned() {
-                solids.push((*oid, None, ow));
-            }
+        let sid = ed.doc.alloc_id();
+        let side_ids: Vec<u64> = (0..t.p.len() + 2).map(|_| ed.doc.alloc_id()).collect();
+        solids.push((sid, Some(crate::road::tri_text(sid, &side_ids, t, nl)), owner.clone()));
+        made.push(sid);
+    }
+    // new pieces go in before the old leave, so their entity is never empty
+    for oid in old_ids.iter().filter(|i| !used.contains(*i)) {
+        if let Some(ow) = ed.doc.solid_owner(*oid).cloned() {
+            solids.push((*oid, None, ow));
         }
     }
-    let t_pieces = t0.elapsed().as_millis() as u64;
-    if let Some(n) = g.note.clone() {
-        warn.push(n);
+    (solids, made, kept)
+}
+
+/// The pieces laid again with other textures, when every one of them stands where one of `old_ids` stands, in the
+/// same order: only their faces change. None when anything else changed.
+fn retextured(world: &mut World, tris: &[crate::road::Piece], old_ids: &[u64]) -> Option<Vec<(u64, Option<String>, SolidOwner)>> {
+    if tris.len() != old_ids.len() {
+        return None;
     }
-    let first = spec.pts[0];
-    let rid = rec.unwrap_or_else(|| world.resource_mut::<Editor>().doc.alloc_id());
-    let fresh = record(&spec, &made, 0.0, 0.0, [first[0], first[1], first[2] + 16.0]);
-    let e = match rec.and_then(|r| world.resource::<Editor>().doc.get(r).cloned()) {
+    let ed = world.resource::<Editor>();
+    let nl = ed.doc.line_break();
+    let mut out = Vec::new();
+    for (t, oid) in tris.iter().zip(old_ids) {
+        let old = ed.doc.solid(*oid)?;
+        let probe = crate::road::tri_text(0, &vec![0; t.p.len() + 2], t, nl);
+        if crate::road::geo_of(old) != crate::road::geo_of(&probe) {
+            return None;
+        }
+        if crate::road::shape_of(old) != crate::road::shape_of(&probe) {
+            out.push((*oid, Some(crate::road::retexture(old, &probe)?), ed.doc.solid_owner(*oid)?.clone()));
+        }
+    }
+    Some(out)
+}
+
+/// The record `rec` as the map has it, with the road's own keys from `fresh`: a name or group set on it stays.
+fn rebuilt_record(world: &World, rec: u64, fresh: &Ent) -> Ent {
+    match world.resource::<Editor>().doc.get(rec).cloned() {
         Some(mut keep) => {
             for k in ["origin", KEY] {
                 keep.set(k, fresh.get(k).unwrap_or_default());
             }
-            put_long(&mut keep, PTS_KEY, &get_long(&fresh, PTS_KEY));
-            put_long(&mut keep, IDS_KEY, &get_long(&fresh, IDS_KEY));
-            keep_mats(&mut keep, &fresh);
+            put_long(&mut keep, PTS_KEY, &get_long(fresh, PTS_KEY));
+            put_long(&mut keep, IDS_KEY, &get_long(fresh, IDS_KEY));
+            keep_mats(&mut keep, fresh);
             keep
         }
-        None => fresh,
-    };
-    editor::apply_mixed_stroke(world, label, vec![(rid, Some(e))], solids, Some(id))?;
-    let t_apply = t0.elapsed().as_millis() as u64;
-    let length = st.last().map_or(0.0, |x| x.s);
-    {
-        let mut d = world.resource_mut::<ShapeDraw>();
-        let keep = d.originals.entry(rid).or_default();
-        for (k, z) in g.origin.z {
-            keep.z.entry(k).or_insert(z);
-        }
-        d.warn = warn.clone();
-        d.report = json!({
-            "what": "road", "made": made.len(), "kept": kept.len(), "record": rid, "moved": g.moved, "stations": st.len(),
-            "length": length, "mats": mats.iter().collect::<Vec<_>>(), "on_blocks": soft.iter().filter(|x| !**x).count(), "samples": soft.len(),
-            "warn": warn, "ms": t0.elapsed().as_millis() as u64,
-            "ms_parts": {"blocks": t_blocks, "ground": t_ground, "inside_ground": g.times, "pieces": t_pieces, "apply": t_apply},
-        });
-        d.sel_key = None;
+        None => fresh.clone(),
     }
-    let _ = crate::brushes::op(world, BrushReq { op: "select".into(), ids: Some(made), ..Default::default() });
-    Ok(rid)
+}
+
+/// The levelled ground of `new` is narrower somewhere than that of `old`: the road, its edges or its ease.
+fn narrower(old: &Spec, new: &Spec) -> bool {
+    let reach = |s: &Spec| s.widths.iter().cloned().fold(0.0, f64::max) / 2.0 + s.road().reach();
+    let ease = |s: &Spec| s.more.ease.unwrap_or(128.0);
+    reach(new) + ease(new) < reach(old) + ease(old) - 1.0
+}
+
+/// The parts drawn in on a bend too tight for them, in words.
+fn tight_words(parts: &[crate::road::Part], bands: &[crate::road::Band]) -> String {
+    use crate::road::Part;
+    // the road first, then the edge, then the bands in their order
+    let mut names: Vec<(usize, String)> = parts
+        .iter()
+        .map(|p| match p {
+            Part::Road => (0, "полотно".to_string()),
+            Part::Edge | Part::EdgeR => (1, "край".to_string()),
+            Part::Band(id) => {
+                let k = bands.iter().position(|b| b.id == *id).map_or(0, |k| k + 1);
+                (1 + k, format!("полоса {k}"))
+            }
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    let list: Vec<String> = names.into_iter().map(|x| x.1).collect();
+    if list.len() == 1 {
+        format!("Поворот слишком крутой для такой ширины: {} на внутренней стороне поворота сужается. Уменьшите ширину или сделайте поворот плавнее.", list[0])
+    } else {
+        format!("Поворот слишком крутой для такой ширины: {} на внутренней стороне поворота сужаются. Уменьшите ширину или сделайте поворот плавнее.", list.join(", "))
+    }
 }
 
 /// The road whose piece is `id`: what its card shows.
@@ -1632,6 +2259,40 @@ pub struct RoadCard {
     /// Its brushes in the map.
     pub pieces: usize,
     pub bands: Vec<crate::road::Band>,
+    pub more: crate::road::More,
+    /// Texture sizes in texels of the materials it is laid with, filled in where the world is at hand.
+    pub tex: BTreeMap<String, [f64; 2]>,
+    /// The map's epoch: a value held for record `rec` belongs to this map only.
+    pub epoch: u64,
+}
+
+impl RoadCard {
+    /// Every material its parts are laid with.
+    pub fn materials(&self) -> Vec<String> {
+        let c = self.cfg();
+        let mut v = vec![c.surface_look().0.to_string()];
+        for right in [false, true] {
+            if let Some(s) = c.side(right) {
+                v.push(c.side_mat(&s).to_string());
+            }
+        }
+        for b in &self.bands {
+            v.push(b.mat.clone().unwrap_or_else(|| crate::road::band_default(b.rise).to_string()));
+        }
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    /// A material's texture size in texels; 512 square for one not read.
+    pub fn tex_of(&self, m: &str) -> [f64; 2] {
+        self.tex.get(m).or_else(|| self.tex.iter().find(|(k, _)| k.eq_ignore_ascii_case(m)).map(|x| x.1)).copied().unwrap_or([512.0, 512.0])
+    }
+
+    pub fn cfg(&self) -> crate::road::Cfg<'_> {
+        let m = |k: &str| self.mats.get(k).map(String::as_str);
+        crate::road::Cfg { surface: self.mat, edge: self.edge, own: crate::road::Own { road: m("road"), edge: m("edge"), edge_r: m("edge_r") }, more: &self.more, bands: &self.bands }
+    }
 }
 
 pub fn road_info(ed: &Editor, id: u64) -> Option<RoadCard> {
@@ -1643,17 +2304,37 @@ pub fn road_info(ed: &Editor, id: u64) -> Option<RoadCard> {
     let length: f64 = c.windows(2).map(|w| ((w[1].0[0] - w[0].0[0]).powi(2) + (w[1].0[1] - w[0].0[1]).powi(2)).sqrt()).sum();
     let width = s.widths.iter().sum::<f64>() / s.widths.len().max(1) as f64;
     let pieces = ids.iter().filter(|i| ed.doc.solid(**i).is_some()).count();
-    Some(RoadCard { rec, points: s.pts.len(), length, width, mat: s.mat, edge: s.edge, mats: s.mats.clone(), pieces, bands: s.bands.clone() })
+    Some(RoadCard { rec, points: s.pts.len(), length, width, mat: s.mat, edge: s.edge, mats: s.mats.clone(), pieces, bands: s.bands.clone(), more: s.more.clone(), tex: BTreeMap::new(), epoch: ed.doc.epoch })
 }
 
-/// The part of its road that brush `id` is: its record, and `road` (the surface) or `edge`. Told by place:
-/// a surface piece's middle lies within the road's half width, an edge piece's beyond it.
+/// The part of its road that brush `id` is: its record, and `road` (the surface), `edge` (both sides, or the left
+/// one when the sides are set apart), `edge_r` or `band`. From the record's list of parts; for a road laid without
+/// one, by place: a surface piece's farthest corner lies within the road's half width, an edge piece's beyond it, a
+/// band's further.
 pub fn road_part(ed: &Editor, id: u64) -> Option<(u64, &'static str)> {
-    let (rec, s, _) = record_of(ed, id)?;
+    let (rec, s, ids) = record_of(ed, id)?;
     if s.what != What::Road {
         return None;
     }
-    let edge_w = crate::road::edge_width(s.edge);
+    // the record says which part each piece was laid as
+    if s.more.parts.iter().map(|x| x.1).sum::<usize>() == ids.len() {
+        let k = ids.iter().position(|x| *x == id)?;
+        let mut at = 0;
+        for (p, n) in &s.more.parts {
+            at += n;
+            if k < at {
+                return Some((rec, match p {
+                    crate::road::Part::Road => "road",
+                    crate::road::Part::Edge => "edge",
+                    crate::road::Part::EdgeR => "edge_r",
+                    crate::road::Part::Band(_) => "band",
+                }));
+            }
+        }
+    }
+    // laid by an editor that kept no list: told by place
+    let cfg = s.road();
+    let edge_w = cfg.reach();
     if edge_w <= 0.0 && s.bands.is_empty() {
         return Some((rec, "road"));
     }
@@ -1661,11 +2342,11 @@ pub fn road_part(ed: &Editor, id: u64) -> Option<(u64, &'static str)> {
     let zmax = top.iter().map(|p| p[2]).fold(f64::MIN, f64::max);
     let up: Vec<_> = top.iter().filter(|p| p[2] > zmax - 0.5).collect();
     let c = points::curve(&s.pts, &s.widths, false, 16.0);
-    // how far the top's farthest corner lies past the half width there: a surface piece reaches it, an edge piece
-    // the edge's width beyond, a band further. The farthest corner and not the middle: a long piece along a bend
-    // has its middle well inside the bend
+    // how far the top's farthest corner lies past the half width there, and on which side: a surface piece
+    // reaches the half width, an edge piece the edge's width beyond, a band further. The farthest corner and not
+    // the middle: a long piece along a bend has its middle well inside the bend
     let past = |p: &V3| {
-        let mut best = (f64::MAX, 0.0);
+        let mut best = (f64::MAX, 0.0, false);
         for w in c.windows(2) {
             let (a, b) = (w[0].0, w[1].0);
             let d = [b[0] - a[0], b[1] - a[1]];
@@ -1674,22 +2355,30 @@ pub fn road_part(ed: &Editor, id: u64) -> Option<(u64, &'static str)> {
             let q = [a[0] + d[0] * t, a[1] + d[1] * t];
             let dist = ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt();
             if dist < best.0 {
-                best = (dist, w[0].1 + (w[1].1 - w[0].1) * t);
+                let left = d[0] * (p[1] - a[1]) - d[1] * (p[0] - a[0]) > 0.0;
+                best = (dist, w[0].1 + (w[1].1 - w[0].1) * t, left);
             }
         }
-        best.0 - best.1 / 2.0
+        (best.0 - best.1 / 2.0, best.2)
     };
-    let far = up.iter().map(|p| past(p)).fold(f64::MIN, f64::max);
+    let (far, left) = up.iter().map(|p| past(p)).fold((f64::MIN, true), |a, b| if b.0 > a.0 { b } else { a });
+    let side = cfg.side(!left);
+    let w = side.as_ref().map_or(0.0, |s| s.width);
     // a band is 8 wide at least: half of that past the edge tells it from the edge
-    let band_from = edge_w + 4.0;
-    Some((rec, if far >= band_from { "band" } else if edge_w > 0.0 && far > edge_w / 2.0 { "edge" } else { "road" }))
+    Some((rec, if far >= w + 4.0 { "band" } else if w > 0.0 && far > w / 2.0 { side.map_or("edge", |s| s.part) } else { "road" }))
 }
 
 /// A road part in words, for the menu and the hint: what a repaint will change.
 pub fn part_words(ed: &Editor, rec: u64, part: &str) -> String {
-    let edge = ed.doc.get(rec).and_then(parse).map_or(0, |x| x.0.edge);
+    let Some((s, ..)) = ed.doc.get(rec).and_then(parse) else { return "полотно дороги".into() };
+    let cfg = s.road();
+    let kerb = |right: bool| cfg.side(right).is_some_and(|x| crate::road::EDGES[x.kind].rise > 0.0);
     match part {
-        "edge" if crate::road::EDGES.get(edge).is_some_and(|e| e.rise > 0.0) => "бордюр дороги".into(),
+        "edge_r" if kerb(true) => "бордюр дороги справа".into(),
+        "edge_r" => "обочина дороги справа".into(),
+        "edge" if !cfg.same() && kerb(false) => "бордюр дороги слева".into(),
+        "edge" if !cfg.same() => "обочина дороги слева".into(),
+        "edge" if kerb(false) => "бордюр дороги".into(),
         "edge" => "обочина дороги".into(),
         _ => "полотно дороги".into(),
     }
@@ -1750,7 +2439,7 @@ fn info(world: &mut World) -> ActionResult {
     Ok(json!({
         "armed": d.armed, "what": d.what.code(), "pts": d.pts.pts, "widths": d.pts.widths, "closed": d.pts.closed, "finished": d.pts.finished,
         "width": d.width, "road_width": d.road_width, "depth": d.depth, "bank": d.bank, "level": d.level, "mat": d.mat, "edge": d.edge, "last": d.last, "warn": d.warn, "report": d.report,
-        "sel": d.sel.as_ref().map(|(r, s, ids)| json!({"record": r, "what": s.what.code(), "pts": s.pts, "widths": s.widths, "closed": s.closed, "depth": s.depth, "bank": s.bank, "mat": s.mat, "edge": s.edge, "mats": s.mats, "ids": ids, "bands": crate::road::bands_text(&s.bands)})),
+        "sel": d.sel.as_ref().map(|(r, s, ids)| json!({"record": r, "what": s.what.code(), "pts": s.pts, "widths": s.widths, "closed": s.closed, "depth": s.depth, "bank": s.bank, "mat": s.mat, "edge": s.edge, "mats": s.mats, "ids": ids, "bands": crate::road::bands_text(&s.bands), "road": (s.what == What::Road).then(|| road_json(s))})),
         "mats": d.mats,
         "pts_px": d.pts_px,
         "edit": d.edit.pts, "labels": d.labels, "tilts": d.tilts, "cur": d.cur, "lengths": d.pts.lengths().iter().map(|x| x.1).collect::<Vec<_>>(),
@@ -1793,37 +2482,30 @@ pub fn op(world: &mut World, r: ShapeReq) -> ActionResult {
         }
         "set" => {
             // the selected body's own settings, rebuilt as one undo step
-            let (rec, mut s) = {
-                let d = world.resource::<ShapeDraw>();
-                let (r, s, _) = d.sel.clone().ok_or("ничего не выбрано")?;
-                (r, s)
-            };
-            if r.rec.is_some_and(|x| x != rec) {
-                return Err("выбрана другая дорога или вода".into());
-            }
-            if let Some(w) = r.width {
+            let (rec, mut s) = selected_now(world, &r)?;
+            if let Some(w) = r.width.filter(|x| x.is_finite()) {
                 let range = if s.what == What::Road { crate::road::WIDTH } else { WIDTH };
                 let w = w.clamp(*range.start(), *range.end());
                 s.widths.iter_mut().for_each(|x| *x = w);
             }
-            if let Some(m) = r.mat {
-                s.mat = m.min(crate::road::SURFACES.len() - 1);
-                s.mats.remove("road");
-            }
-            if let Some(e) = r.edge {
-                s.edge = e.min(crate::road::EDGES.len() - 1);
-            }
-            if let (Some(p), Some(m)) = (&r.part, &r.material) {
-                set_part(&mut s.mats, p, m)?;
-            }
-            if let Some(x) = r.depth {
-                s.depth = x.clamp(*DEPTH.start(), *DEPTH.end());
-            }
-            if let Some(b) = r.bank {
-                s.bank = b.min(2);
-            }
-            if r.level.is_some() {
-                s.level = r.level;
+            if s.what == What::Road {
+                set_road(&mut s, &r)?;
+            } else {
+                if let Some(e) = r.edge {
+                    s.edge = e.min(crate::road::EDGES.len() - 1);
+                }
+                if let (Some(p), Some(m)) = (&r.part, &r.material) {
+                    set_part(&mut s.mats, p, m)?;
+                }
+                if let Some(x) = r.depth {
+                    s.depth = x.clamp(*DEPTH.start(), *DEPTH.end());
+                }
+                if let Some(b) = r.bank {
+                    s.bank = b.min(2);
+                }
+                if r.level.is_some() {
+                    s.level = r.level;
+                }
             }
             make(world, s, Some(rec))?;
             let mut d = world.resource_mut::<ShapeDraw>();
@@ -1832,47 +2514,31 @@ pub fn op(world: &mut World, r: ShapeReq) -> ActionResult {
         }
         "band_add" | "band_set" | "band_del" => {
             // a strip along the selected road's edge: part of its record, rebuilt with it
-            let (rec, mut s) = {
-                let d = world.resource::<ShapeDraw>();
-                let (r, s, _) = d.sel.clone().ok_or("ничего не выбрано")?;
-                (r, s)
-            };
+            let (rec, mut s) = selected_now(world, &r)?;
             if s.what != What::Road {
                 return Err("полоса вдоль края бывает только у дороги".into());
             }
-            if r.rec.is_some_and(|x| x != rec) {
-                return Err("выбрана другая дорога".into());
-            }
-            match r.op.as_str() {
-                "band_add" => {
-                    if s.bands.len() >= crate::road::BANDS_MAX {
-                        return Err(format!("У дороги уже {} полос вдоль края — больше нельзя", crate::road::BANDS_MAX));
-                    }
-                    s.bands.push(crate::road::Band { left: r.left.unwrap_or(true), width: r.width.unwrap_or(64.0), rise: r.rise.unwrap_or(6.0), mat: None });
+            if r.op == "band_add" {
+                if s.bands.len() >= crate::road::BANDS_MAX {
+                    return Err(format!("У дороги уже {} полос вдоль края — больше нельзя", crate::road::BANDS_MAX));
                 }
-                _ => {
-                    let k = r.band.filter(|k| *k < s.bands.len()).ok_or("нет такой полосы")?;
-                    if r.op == "band_del" {
-                        s.bands.remove(k);
-                    } else {
-                        let b = &mut s.bands[k];
-                        if let Some(w) = r.width {
-                            b.width = w.clamp(*crate::road::BAND_WIDTH.start(), *crate::road::BAND_WIDTH.end()).round();
-                        }
-                        if let Some(x) = r.rise {
-                            b.rise = x.clamp(*crate::road::BAND_RISE.start(), *crate::road::BAND_RISE.end()).round();
-                        }
-                        if let Some(l) = r.left {
-                            b.left = l;
-                        }
-                        if let Some(m) = &r.material {
-                            let m = m.trim();
-                            if m.contains([';', ':', '=', '"']) {
-                                return Err("в имени материала не может быть ; : = или кавычек".into());
-                            }
-                            b.mat = (!m.is_empty()).then(|| crate::vfs::normalize(m).to_uppercase());
-                        }
-                    }
+                if r.band.is_some() || r.band_id.is_some() {
+                    return Err("новой полосе номер не нужен".into());
+                }
+                let mut b = crate::road::Band::new(true, 64.0, 6.0);
+                b.id = s.bands.iter().map(|b| b.id).max().unwrap_or(0) + 1;
+                set_band(&mut b, &r)?;
+                s.bands.push(b);
+            } else {
+                let k = match r.band_id {
+                    Some(id) => s.bands.iter().position(|b| b.id == id),
+                    None => r.band.filter(|k| *k < s.bands.len()),
+                }
+                .ok_or("нет такой полосы")?;
+                if r.op == "band_del" {
+                    s.bands.remove(k);
+                } else {
+                    set_band(&mut s.bands[k], &r)?;
                 }
             }
             make(world, s, Some(rec))?;
@@ -1921,29 +2587,34 @@ pub fn op(world: &mut World, r: ShapeReq) -> ActionResult {
                     s.pts = p.iter().filter(|v| v.len() >= 3).map(|v| [v[0], v[1], v[2]]).collect();
                     s.widths = p.iter().filter(|v| v.len() >= 3).map(|v| v.get(3).copied().unwrap_or(w)).collect();
                 }
-                if let Some(m) = r.mat {
-                    s.mat = m;
-                }
-                if let Some(e) = r.edge {
-                    s.edge = e;
-                }
-                if let (Some(p), Some(m)) = (&r.part, &r.material) {
-                    set_part(&mut s.mats, p, m)?;
-                }
-                if let Some(c) = r.closed {
-                    s.closed = c;
-                }
-                if s.what == What::Flat {
-                    s.closed = true;
-                }
-                if let Some(x) = r.depth {
-                    s.depth = x;
-                }
-                if let Some(b) = r.bank {
-                    s.bank = b.min(2);
-                }
-                if r.level.is_some() {
-                    s.level = r.level;
+                if s.what == What::Road {
+                    // the sides, materials and textures as `set` takes them
+                    set_road(&mut s, &r)?;
+                } else {
+                    if let Some(m) = r.mat {
+                        s.mat = m;
+                    }
+                    if let Some(e) = r.edge {
+                        s.edge = e;
+                    }
+                    if let (Some(p), Some(m)) = (&r.part, &r.material) {
+                        set_part(&mut s.mats, p, m)?;
+                    }
+                    if let Some(c) = r.closed {
+                        s.closed = c;
+                    }
+                    if s.what == What::Flat {
+                        s.closed = true;
+                    }
+                    if let Some(x) = r.depth {
+                        s.depth = x;
+                    }
+                    if let Some(b) = r.bank {
+                        s.bank = b.min(2);
+                    }
+                    if r.level.is_some() {
+                        s.level = r.level;
+                    }
                 }
                 (s, None)
             };
@@ -2020,6 +2691,32 @@ fn grab_radius(ray: &Ray3d, hit: Vec3) -> f64 {
 fn snap_step(world: &World) -> f64 {
     let v = world.resource::<ViewState>();
     if v.snap { (v.block_grid() as f64).min(64.0) } else { 1.0 }
+}
+
+/// The grid round the next point of a road, river or fence being drawn, or round a point being dragged: level
+/// at the ground there, on the world's grid of the step points snap to. The line still to be put down is measured
+/// by its middle; the ones put down have their own lengths.
+pub(crate) fn guide(world: &World, _: &crate::ui::workgrid::Look) -> Option<crate::ui::workgrid::Guide> {
+    use crate::ui::workgrid::{Guide, Note, len_text};
+    let d = world.get_resource::<ShapeDraw>()?;
+    let drawing = d.armed && !d.pts.finished;
+    let dragging = !d.armed && d.sel.is_some() && d.edit.drag.is_some() && matches!(world.resource::<crate::ui::UiState>().tool, crate::ui::Tool::Select | crate::ui::Tool::Move);
+    if !drawing && !dragging {
+        return None;
+    }
+    let at = d.cur?;
+    let step = snap_step(world);
+    let mut g = Guide::level_at(at, [0.0; 3], step, step <= 1.0);
+    if drawing && d.pts.drag.is_none() {
+        if let Some(last) = d.pts.pts.last().copied() {
+            g.pts.push(last);
+            let run = (at[0] - last[0]).hypot(at[1] - last[1]).round();
+            if run >= 1.0 {
+                g.notes.push(Note { a: last, b: at, text: len_text(run), line: false });
+            }
+        }
+    }
+    Some(g)
 }
 
 /// Input while drawing by points, or on the points of a selected thing; true when it took the input.
@@ -2547,8 +3244,6 @@ fn edge_row(ui: &mut egui::Ui, cur: usize, mark: &str, mut pick: impl FnMut(usiz
     });
 }
 
-/// The card of a selected road: its width, surface and edges, each a rebuild; its points; delete.
-/// A road that takes a hundredth of the map's brush limit or more says so in its card.
 /// A road is told it is heavy from this share of the map's brush limit on: a twentieth, so an ordinary road
 /// with kerbs (a few hundred pieces) is not.
 const HEAVY_SHARE: usize = 20;
@@ -2556,122 +3251,6 @@ const HEAVY_SHARE: usize = 20;
 /// Pieces from which a road's card says how much of `limit` it takes.
 pub fn heavy_from(limit: usize) -> usize {
     limit.div_ceil(HEAVY_SHARE)
-}
-
-/// «Полоса вдоль края»: the road's bands, each with its side, width, height over the road and material, and
-/// the buttons that add one on either side. Every change rebuilds the road as one undo step.
-fn band_rows(ui: &mut egui::Ui, icons: &crate::icons::IconSet, actions: &mut crate::actions::Actions, r: &RoadCard) {
-    let rec = r.rec;
-    let band = move |op: &str, k: Option<usize>, q: ShapeReq| Action::Shape(ShapeReq { op: op.into(), rec: Some(rec), band: k, ..q });
-    ui.add_space(4.0);
-    ui.label(egui::RichText::new("Полоса вдоль края").strong());
-    for (k, b) in r.bands.iter().enumerate() {
-        let mark = format!("road:band:{k}");
-        ui.horizontal(|ui| {
-            for (left, name) in [(true, "слева"), (false, "справа")] {
-                let s = ui.selectable_label(b.left == left, name).on_hover_text("Сторона по ходу дороги от первой точки к последней");
-                theme::mark(ui.ctx(), format!("{mark}:side:{}", if left { "l" } else { "r" }), s.rect);
-                if s.clicked() && b.left != left {
-                    actions.push(band("band_set", Some(k), ShapeReq { left: Some(left), ..Default::default() }));
-                }
-            }
-            let mut w = b.width;
-            let resp = ui.add(crate::water::in_metres(egui::DragValue::new(&mut w).range(crate::road::BAND_WIDTH).speed(2.0))).on_hover_text("Ширина полосы");
-            theme::mark(ui.ctx(), format!("{mark}:width"), resp.rect);
-            if crate::water::settled(ui, &format!("{mark}:width"), &resp, &mut w) {
-                actions.push(band("band_set", Some(k), ShapeReq { width: Some(w), ..Default::default() }));
-            }
-            ui.label("выше дороги");
-            let mut h = b.rise;
-            let resp = ui.add(egui::DragValue::new(&mut h).range(crate::road::BAND_RISE).speed(1.0).suffix(" ед.")).on_hover_text("Насколько верх полосы выше полотна дороги: 0 — вровень, 6 — как бордюр, 32 — ограждение по колено");
-            theme::mark(ui.ctx(), format!("{mark}:rise"), resp.rect);
-            if crate::water::settled(ui, &format!("{mark}:rise"), &resp, &mut h) {
-                actions.push(band("band_set", Some(k), ShapeReq { rise: Some(h), ..Default::default() }));
-            }
-            let del = ui.small_button("×").on_hover_text(crate::cmds::fill("Убрать эту полосу; {key:edit.undo} вернёт"));
-            theme::mark(ui.ctx(), format!("{mark}:del"), del.rect);
-            if del.clicked() {
-                actions.push(band("band_del", Some(k), ShapeReq::default()));
-            }
-        });
-        let cur = b.mat.clone().unwrap_or_else(|| crate::road::band_default(b.rise).to_string());
-        let tip = crate::cmds::fill("Материал этой полосы; дорога не меняется. {key:edit.undo} — назад");
-        let own = move |n: String| Action::Shape(ShapeReq { op: "band_set".into(), rec: Some(rec), band: Some(k), material: Some(n), ..Default::default() });
-        if let Some(i) = crate::ui::matrow::row(ui, "  материал", &format!("{mark}:mat"), &crate::road::EDGE_MATS, &cur, &tip, own) {
-            let m = crate::road::EDGE_MATS[i].1;
-            let name = if m == crate::road::band_default(b.rise) { String::new() } else { m.to_string() };
-            actions.push(band("band_set", Some(k), ShapeReq { material: Some(name), ..Default::default() }));
-        }
-    }
-    if r.bands.len() < crate::road::BANDS_MAX {
-        ui.horizontal(|ui| {
-            for (left, name) in [(true, "+ слева"), (false, "+ справа")] {
-                let b = theme::chip(ui, icons, Some(crate::icons::Icon::EdgeStrip), name, None, false).on_hover_text("Полоса вдоль края дороги снаружи от бордюра или обочины: тротуар, ограждение, вторая полоса. Идёт за точками дороги");
-                theme::mark(ui.ctx(), format!("road:band_add:{}", if left { "l" } else { "r" }), b.rect);
-                if b.clicked() {
-                    actions.push(band("band_add", None, ShapeReq { left: Some(left), ..Default::default() }));
-                }
-            }
-        });
-    }
-}
-
-pub fn road_card(ui: &mut egui::Ui, set_icons: &crate::icons::IconSet, actions: &mut crate::actions::Actions, r: &RoadCard) {
-    let set = |actions: &mut crate::actions::Actions, q: ShapeReq| actions.push(Action::Shape(ShapeReq { op: "set".into(), ..q }));
-    ui.label(egui::RichText::new("Дорога").strong().size(16.0));
-    ui.label(theme::dim(format!(
-        "{} · длина {} · ширина {}",
-        crate::names::count(r.points, "точка", "точки", "точек"),
-        crate::water::metres(r.length),
-        crate::water::metres(r.width)
-    )));
-    // the same table «Лимиты движка» counts every brush against
-    let limit = crate::limits::DEFS.iter().find(|d| d.id == "brushes").and_then(|d| d.limit).unwrap_or(65_536) as usize;
-    if r.pieces >= heavy_from(limit) {
-        let l = ui.label(egui::RichText::new(format!(
-            "Эта дорога занимает {} из {} блоков карты ({} %). Меньше поворотов и точек — меньше блоков.",
-            r.pieces,
-            crate::limits::fmt_n(limit as f64),
-            format!("{:.1}", r.pieces as f64 * 100.0 / limit as f64).replace('.', ",")
-        )).color(theme::WARN));
-        theme::mark(ui.ctx(), "road:heavy", l.rect);
-    }
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.label("Ширина");
-        let mut v = ui.ctx().data(|d| d.get_temp::<f64>(egui::Id::new("road_width").with("typed"))).unwrap_or(r.width);
-        let rec = r.rec;
-        let dv = crate::water::in_metres(egui::DragValue::new(&mut v).range(crate::road::WIDTH).speed(4.0));
-        let t = crate::water::typed_metres(ui, crate::ui::typing::Owner::Ent(rec), "road_width", dv, r.width, move |w| Some(Action::Shape(ShapeReq { op: "set".into(), rec: Some(rec), width: Some(w), ..Default::default() })));
-        let resp = t.resp.on_hover_text("Ширина дороги по всей длине");
-        theme::mark(ui.ctx(), "road:width", resp.rect);
-        if !t.typing && crate::water::settled(ui, "road_width", &resp, &mut v) {
-            set(actions, ShapeReq { width: Some(v), ..Default::default() });
-        }
-    });
-    let mut q = None;
-    let rec = r.rec;
-    road_mat_rows(ui, r.mat, r.edge, &r.mats, "road", |m| q = Some(m), move |part, name| {
-        Action::Shape(ShapeReq { op: "set".into(), rec: Some(rec), part: Some(part.into()), material: Some(name), ..Default::default() })
-    });
-    edge_row(ui, r.edge, "road:edge", |k| q = Some(ShapeReq { edge: Some(k), ..Default::default() }));
-    if let Some(q) = q {
-        set(actions, q);
-    }
-    band_rows(ui, set_icons, actions, r);
-    ui.add_space(4.0);
-    ui.label(theme::dim(crate::cmds::fill("Тащите точки — дорога и земля под ней пересоберутся; {mouse:left} по линии — новая точка. {key:edit.undo} — назад.")));
-    let b = ui.button("Править точки").on_hover_text("Вид сверху на всю дорогу: точки можно тащить");
-    theme::mark(ui.ctx(), "road:points", b.rect);
-    if b.clicked() {
-        actions.push(Action::Shape(ShapeReq { op: "look".into(), ..Default::default() }));
-    }
-    ui.add_space(6.0);
-    let del = ui.button("Удалить дорогу").on_hover_text(crate::cmds::fill("Дорога уходит, выровненная земля остаётся; {key:edit.undo} — назад"));
-    theme::mark(ui.ctx(), "road:delete", del.rect);
-    if del.clicked() {
-        actions.push(Action::Shape(ShapeReq { op: "delete".into(), ..Default::default() }));
-    }
 }
 
 /// What a selected thing made by points says over the view: how to change it, and its warnings.
@@ -2734,7 +3313,7 @@ mod tests {
 
     fn spec(pts: Vec<V3>, closed: bool) -> Spec {
         let n = pts.len();
-        Spec { what: What::Water, pts, widths: vec![200.0; n], closed, depth: 96.0, bank: 1, level: None, mat: 0, edge: 0, mats: BTreeMap::new(), bands: Vec::new() }
+        Spec { what: What::Water, pts, widths: vec![200.0; n], closed, depth: 96.0, bank: 1, level: None, mat: 0, edge: 0, mats: BTreeMap::new(), bands: Vec::new(), more: Default::default() }
     }
 
     #[test]
@@ -2753,6 +3332,82 @@ mod tests {
         // the road's outline takes in its kerbs
         let o = Outline::of(&b).unwrap();
         assert!((o.signed(500.0, 200.0) - (100.0 + crate::road::edge_width(1))).abs() < 20.0);
+        // an old record has no road settings key and reads back with the defaults
+        assert!(e.get(ROAD_KEY).is_none() && b.more == crate::road::More::default());
+    }
+
+    #[test]
+    fn a_road_set_apart_and_laid_reads_back() {
+        let mut s = spec(vec![[0.0, 0.0, 10.0], [500.0, 200.0, 40.0], [900.0, 0.0, 12.0]], false);
+        s.what = What::Road;
+        s.edge = 1;
+        s.mats.insert("edge".into(), "MINE/KERB".into());
+        s.bands = vec![crate::road::Band { id: 1, ..crate::road::Band::new(true, 64.0, 6.0) }];
+        let lay = LayReq { turn: Some(45.0), size_along: Some(200.0), along: Some(json!(true)), ..Default::default() };
+        set_road(&mut s, &ShapeReq { side: Some("right".into()), edge: Some(2), edge_width: Some(80.0), edge_height: Some(6.0), lift: Some(9.0), ..Default::default() }).unwrap();
+        set_road(&mut s, &ShapeReq { part: Some("edge_r".into()), lay: Some(lay), ..Default::default() }).unwrap();
+        // the right side started as a copy of the left one, then changed alone
+        assert_eq!((s.edge, s.more.right, s.mats.get("edge_r").map(String::as_str)), (1, Some(2), Some("MINE/KERB")));
+        let c = s.road();
+        let (l, r) = (c.side(false).unwrap(), c.side(true).unwrap());
+        assert_eq!((l.width, l.rise), (16.0, [6.0, 6.0]));
+        assert_eq!((r.width, r.rise, r.lay.turn), (80.0, [-1.0, -7.0], 45.0));
+        assert_eq!(c.reach(), 80.0);
+        let e = record(&s, &[1], 0.0, 0.0, [0.0; 3]);
+        let (b, ..) = parse(&e).unwrap();
+        assert_eq!((b.more.clone(), b.mats.clone(), b.bands.clone()), (s.more.clone(), s.mats.clone(), s.bands.clone()));
+        // alike again: the right side's own settings go
+        set_road(&mut s, &ShapeReq { same: Some(true), ..Default::default() }).unwrap();
+        assert!(s.more.right.is_none() && !s.mats.contains_key("edge_r") && !s.more.lay.contains_key("edge_r"));
+    }
+
+    #[test]
+    fn a_request_goes_where_it_says() {
+        let mut s = spec(vec![[0.0; 3], [500.0, 0.0, 0.0]], false);
+        s.what = What::Road;
+        s.edge = 1;
+        // a right side of its own, from one request: the left stays
+        set_road(&mut s, &ShapeReq { side: Some("right".into()), edge: Some(2), ..Default::default() }).unwrap();
+        assert_eq!((s.edge, s.more.right), (1, Some(2)));
+        // a material for the right side alone sets the sides apart and stays
+        let mut t = spec(vec![[0.0; 3], [500.0, 0.0, 0.0]], false);
+        t.what = What::Road;
+        t.edge = 1;
+        set_road(&mut t, &ShapeReq { part: Some("edge_r".into()), material: Some("my/k;erb=1".into()), ..Default::default() }).unwrap();
+        assert_eq!((t.more.right, t.mats.get("edge_r").map(String::as_str)), (Some(1), Some("MY/K;ERB=1")));
+        let (back, ..) = parse(&record(&t, &[1], 0.0, 0.0, [0.0; 3])).unwrap();
+        assert_eq!(back.mats, t.mats, "a name with ; and = reads back");
+        // what a road has not got is refused, not dropped
+        assert!(set_road(&mut s, &ShapeReq { depth: Some(64.0), ..Default::default() }).is_err());
+        assert!(set_road(&mut s, &ShapeReq { gap: Some(8.0), ..Default::default() }).is_err());
+        assert!(set_road(&mut s, &ShapeReq { material: Some("X".into()), ..Default::default() }).is_err());
+        // a band takes its material and texture when it is added, and nothing that is not a band's
+        let mut b = crate::road::Band::new(true, 64.0, 6.0);
+        set_band(&mut b, &ShapeReq { material: Some("mine/walk".into()), gap: Some(20.0), lay: Some(LayReq { turn: Some(90.0), ..Default::default() }), width: Some(f64::NAN), ..Default::default() }).unwrap();
+        assert_eq!((b.mat.as_deref(), b.gap, b.lay.turn, b.width), (Some("MINE/WALK"), 20.0, 90.0, 64.0));
+        assert!(set_band(&mut b, &ShapeReq { edge: Some(1), ..Default::default() }).is_err());
+    }
+
+    #[test]
+    fn points_far_outside_any_map_are_refused() {
+        let far = spec(vec![[0.0; 3], [1.0e7, 0.0, 0.0]], false);
+        assert!(sane(&far).is_err());
+        // inside the map but wound round and round far longer than any road
+        // as long as a map can hold: allowed, and sampled no finer than the editor can lay in time
+        let pts: Vec<V3> = (0..64).map(|k| [if k % 2 == 0 { -16000.0 } else { 16000.0 }, k as f64 * 100.0, 0.0]).collect();
+        assert!(sane(&spec(pts.clone(), false)).is_ok());
+        assert!(points::curve(&pts, &[], false, 16.0).len() <= points::CURVE_SAMPLES as usize + 64);
+        assert!(sane(&spec(vec![[0.0; 3], [f64::NAN, 0.0, 0.0]], false)).is_err());
+        assert!(sane(&spec(vec![[0.0; 3], [9000.0, 9000.0, 0.0]], false)).is_ok());
+        // an old long road is still read as a road: only a new one is checked
+        let mut s = spec(vec![[0.0; 3], [100.0, 0.0, 0.0]], false);
+        s.what = What::Road;
+        let mut e = record(&s, &[1], 0.0, 0.0, [0.0; 3]);
+        let long: String = (0..9).map(|k| format!("{} {} 0 192;", if k % 2 == 0 { -12000 } else { 12000 }, k * 200)).collect();
+        e.set(PTS_KEY, &long);
+        assert!(parse(&e).is_some());
+        e.set(PTS_KEY, "0 0 0 192;nan 0 0 192;");
+        assert!(parse(&e).is_none());
     }
 
     #[test]

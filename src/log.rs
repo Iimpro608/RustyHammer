@@ -79,12 +79,6 @@ pub fn ru(e: &str) -> String {
     if l.contains("brush") && l.contains("read-only") {
         return "блоки в этом редакторе не меняются".into();
     }
-    if l.contains("not the working copy") {
-        return "на месте сохраняется только рабочая копия карты".into();
-    }
-    if l.contains("edits.py save failed") {
-        return "карта записана, но правки не записались — подробности в окне отчёта и в журнале".into();
-    }
     if l.contains("a build is already running") {
         return "сборка уже идёт".into();
     }
@@ -96,9 +90,6 @@ pub fn ru(e: &str) -> String {
     }
     if l.contains("top-down map was not drawn") {
         return "карта сверху не успела нарисоваться — попробуйте ещё раз".into();
-    }
-    if l.contains("only the working copy can be built") {
-        return "собрать в игру можно только рабочую копию Вдовьего поля".into();
     }
     if l.contains("nothing to focus on") {
         return "не на что навести камеру".into();
@@ -137,10 +128,9 @@ pub fn ru(e: &str) -> String {
         ("no models to scatter", "в кисти нет моделей — выберите их в каталоге"),
         ("no world geometry", "у карты нет геометрии"),
         ("not drawn in time", "карта сверху не успела нарисоваться — попробуйте ещё раз"),
-        ("only the working copy can be built", "собирается только рабочая копия карты"),
         ("no fixable problems", "для этих вещей нет исправлений — обновите список проблем"),
         ("nothing like the missing brushes", "рядом с прежним местом похожих блоков нет"),
-        ("does not match this working copy", "этот вариант сделан для другой версии карты"),
+        ("does not match this map", "этот вариант сделан для другой версии карты"),
         ("its brushes cannot be put back", "после сохранения блоки этого варианта не вернуть, вернутся только вещи"),
         ("is a brush entity", "блоки этого объекта не меняются"),
         ("not an editable brush", "этот блок не меняется (земля только для чтения)"),
@@ -177,7 +167,7 @@ mod tests {
 
     #[test]
     fn interface_errors_read_in_russian() {
-        for e in ["select a brush first", "the top-down map was not drawn in time", "nothing to copy", "variant «a» does not match this working copy: 3 of 9", "some new failure nobody mapped"] {
+        for e in ["select a brush first", "the top-down map was not drawn in time", "nothing to copy", "variant «a» does not match this map: 3 of 9", "some new failure nobody mapped"] {
             let r = ru_ui(e);
             assert!(r.chars().any(|c| ('а'..='я').contains(&c)), "{e} -> {r}");
         }

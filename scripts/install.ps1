@@ -27,14 +27,14 @@ param(
     [string]$Source = (Split-Path -Parent $PSScriptRoot),
     [string]$FromDev = "",
     [string]$BuildDir = "",
-    [string]$TargetDir = "C:\Users\user\Desktop\RustyHammer\builds",
+    [string]$TargetDir = (Join-Path $env:LOCALAPPDATA "Programs\RustyHammer"),
     [string]$DesktopDir = [Environment]::GetFolderPath("Desktop"),
     [string]$StartMenuDir = [Environment]::GetFolderPath("Programs"),
     [switch]$Build,
     [switch]$AllowDev,
     [switch]$NoShortcuts,
     [switch]$Licensed,
-    [string]$LicenseConfig = "C:/Users/user/Desktop/RustyHammer/license_build.json"
+    [string]$LicenseConfig = (Join-Path $env:LOCALAPPDATA "RustyHammer\license_build.json")
 )
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "license_build.ps1")
@@ -111,7 +111,7 @@ if (Test-Path (Join-Path $verDir "rusty-hammer.exe")) {
         Copy-Item -Recurse (Join-Path $FromDev "scripts") (Join-Path $part "scripts")
     } else {
         New-Item -ItemType Directory -Force (Join-Path $part "assets") | Out-Null
-        foreach ($a in @("icons", "app", "projects")) {
+        foreach ($a in @("icons", "app", "heads", "fonts", "lang", "lessons", "mouse", "brand")) {
             Copy-Item -Recurse (Join-Path $Source "assets\$a") (Join-Path $part "assets\$a")
         }
         Copy-Item (Join-Path $Source "assets\FiraSans-License.txt") (Join-Path $part "assets")

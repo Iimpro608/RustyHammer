@@ -29,9 +29,9 @@ use crate::render::WfMaterial;
 pub const BUFFER: Handle<ShaderBuffer> = uuid_handle!("6f3c2a1e-9b7d-4c55-8e21-3a0f6b9d7c14");
 pub const ATLAS: Handle<Image> = uuid_handle!("2d8e4b90-1c3f-4a77-b6e5-91c0d2f4a835");
 
-const HEADER: usize = 32;
+const HEADER: usize = 36;
 const LIGHT_REC: usize = 20;
-const GRID_CELL: f32 = 512.0;
+const GRID_CELL: f32 = 384.0;
 /// Sky cover cell. 32 took a big map 0.6-0.75 s to cover instead of 0.1-0.2, and the underside layer already keeps
 /// an attic dark at 64.
 const SKY_CELL: f32 = 64.0;
@@ -859,25 +859,17 @@ fn atlas_image(size: u32, layers: u32, data: Vec<u8>) -> Image {
     img
 }
 
-/// The compiled map to read: WF_LIGHT_BSP; for the working copy the newest of the editor's own build
-/// and the generator's; for any other VMF the newest of its project's build and a BSP of the same name beside it.
+/// The compiled map to read: WF_LIGHT_BSP, or the newest of its project's build and a BSP of the same name
+/// beside it.
 pub fn find_bsp(world: &World) -> Option<PathBuf> {
     if let Ok(p) = std::env::var("WF_LIGHT_BSP") {
         return Some(PathBuf::from(p));
     }
     let doc = &world.get_resource::<crate::editor::Editor>()?.doc.path;
-    let paths = &world.get_resource::<crate::AppPaths>()?.0;
-    let cands = if crate::app::is_plain(world) {
-        let (out, name) = crate::limits::target_of(world);
-        vec![out.join(format!("{name}.bsp")), doc.with_extension("bsp")]
-    } else {
-        let name = &paths.map_name;
-        vec![
-            crate::limits::out_dir(paths).join(format!("{}.bsp", crate::limits::TEST_NAME)),
-            paths.wf.join("build/out").join(format!("{name}.bsp")),
-            paths.wf.join("build").join(format!("{name}.bsp")),
-        ]
-    };
+    let mut cands = vec![doc.with_extension("bsp")];
+    if let Some((out, name)) = crate::limits::target_of(world) {
+        cands.push(out.join(format!("{name}.bsp")));
+    }
     cands.into_iter().filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p))).max_by_key(|x| x.0).map(|x| x.1)
 }
 
@@ -1272,6 +1264,64 @@ fn get_fn(e: &crate::doc::Ent) -> impl Fn(&str) -> Option<String> + '_ {
     move |k: &str| e.get(k).map(|s| s.to_string())
 }
 
+/// Partition by height too: a city street and a room far below it can have the same footprint.
+/// Coarsen the grid for long-range lights instead of dropping any of them or growing without bound.
+struct LightGrid {
+    lo: Vec3,
+    cell: f32,
+    dims: UVec3,
+    cells: Vec<Vec<u32>>,
+}
+
+impl LightGrid {
+    fn build(lights: &[DocLight]) -> Self {
+        let spheres: Vec<_> = lights.iter().enumerate().filter_map(|(id, l)| {
+            let p = bv(l.origin);
+            let r = l.reach() + 0.05;
+            (p.is_finite() && r.is_finite()).then_some((id, p, r))
+        }).collect();
+        if spheres.is_empty() {
+            return Self { lo: Vec3::ZERO, cell: GRID_CELL, dims: UVec3::ZERO, cells: vec![] };
+        }
+        let mut lo = Vec3::splat(f32::MAX);
+        let mut hi = Vec3::splat(f32::MIN);
+        for &(_, p, r) in &spheres {
+            lo = lo.min(p - Vec3::splat(r));
+            hi = hi.max(p + Vec3::splat(r));
+        }
+        let mut cell = GRID_CELL;
+        let dims = loop {
+            let d = ((hi - lo) / cell).ceil().max(Vec3::ONE);
+            let total = d.x * d.y * d.z;
+            let refs: f32 = spheres.iter().map(|&(_, _, r)| (1.0 + 2.0 * r / cell).powi(3)).sum();
+            if (total <= 524_288.0 && refs <= 3_000_000.0) || total <= 1.0 {
+                break d.as_uvec3();
+            }
+            cell *= 1.5;
+            if !cell.is_finite() {
+                return Self { lo: Vec3::ZERO, cell: GRID_CELL, dims: UVec3::ZERO, cells: vec![] };
+            }
+        };
+        let mut cells = vec![Vec::new(); (dims.x * dims.y * dims.z) as usize];
+        let index = |p: Vec3| ((p - lo) / cell).floor().as_uvec3().min(dims - UVec3::ONE);
+        for (id, p, r) in spheres {
+            let a = index(p - Vec3::splat(r));
+            let b = index(p + Vec3::splat(r));
+            for y in a.y..=b.y {
+                for z in a.z..=b.z {
+                    for x in a.x..=b.x {
+                        let min = lo + Vec3::new(x as f32, y as f32, z as f32) * cell;
+                        if p.distance_squared(p.clamp(min, min + Vec3::splat(cell))) <= r * r {
+                            cells[((y * dims.z + z) * dims.x + x) as usize].push(id as u32);
+                        }
+                    }
+                }
+            }
+        }
+        Self { lo, cell, dims, cells }
+    }
+}
+
 fn rebuild_buffer(world: &mut World) {
     let t = Instant::now();
     let (lights, sun, range) = {
@@ -1315,36 +1365,25 @@ fn rebuild_buffer(world: &mut World) {
         r[19] = l.fade.1;
         buf.extend_from_slice(&r);
     }
-    // a coarse grid of the lights reaching each cell
-    let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-    for l in &lights {
-        let p = bv(l.origin);
-        let r = l.reach();
-        lo = lo.min(p - Vec3::splat(r));
-        hi = hi.max(p + Vec3::splat(r));
-    }
-    let (gw, gh) = if lights.is_empty() { (0, 0) } else { (((hi.x - lo.x) / GRID_CELL).ceil() as usize, ((hi.z - lo.z) / GRID_CELL).ceil() as usize) };
-    let mut cells: Vec<Vec<u32>> = vec![Vec::new(); gw * gh];
-    for (i, l) in lights.iter().enumerate() {
-        let p = bv(l.origin);
-        let r = l.reach();
-        let x0 = (((p.x - r) - lo.x) / GRID_CELL).floor().max(0.0) as usize;
-        let x1 = ((((p.x + r) - lo.x) / GRID_CELL).floor() as usize).min(gw.saturating_sub(1));
-        let z0 = (((p.z - r) - lo.z) / GRID_CELL).floor().max(0.0) as usize;
-        let z1 = ((((p.z + r) - lo.z) / GRID_CELL).floor() as usize).min(gh.saturating_sub(1));
-        for z in z0..=z1 {
-            for x in x0..=x1 {
-                cells[z * gw + x].push(i as u32);
-            }
-        }
-    }
+    let LightGrid { lo, cell, dims, cells } = LightGrid::build(&lights);
     let cells_off = buf.len();
     let mut list = Vec::new();
+    // Most lamps are points without a fade. Their uninterrupted run avoids the spot and fade
+    // branches for every pixel. reach() already includes any hard radius.
+    let simple = |i: u32| {
+        let l = &lights[i as usize];
+        !l.spot && l.fade.1 <= l.fade.0
+    };
     for c in &cells {
+        // The shader reads four nearby lamp addresses at once, including in odd-sized grids.
+        list.resize(list.len().next_multiple_of(4), 0.0);
         buf.push(list.len() as f32);
-        buf.push(c.len() as f32);
-        list.extend(c.iter().map(|v| *v as f32));
+        list.extend(c.iter().copied().filter(|i| simple(*i)).map(|i| ((lights_off + i as usize * LIGHT_REC) / 4) as f32));
+        buf.push(list.len() as f32);
+        list.extend(c.iter().copied().filter(|i| !simple(*i)).map(|i| i as f32));
+        buf.push(list.len() as f32);
     }
+    buf.resize(buf.len().next_multiple_of(4), 0.0);
     let list_off = buf.len();
     buf.extend_from_slice(&list);
     // props: engine static prop light from the compiled map, at the prop's current place
@@ -1373,9 +1412,11 @@ fn rebuild_buffer(world: &mut World) {
     h[3] = lights_off as f32;
     h[4] = lo.x;
     h[5] = lo.z;
-    h[6] = GRID_CELL;
-    h[7] = gw as f32;
-    h[8] = gh as f32;
+    h[6] = cell;
+    h[7] = dims.x as f32;
+    h[8] = dims.z as f32;
+    h[31] = lo.y;
+    h[32] = dims.y as f32;
     h[9] = cells_off as f32;
     h[10] = list_off as f32;
     h[11] = props_off as f32;
@@ -1838,6 +1879,13 @@ fn shadow_lights(world: &mut World) {
     let (n, _) = quality(world);
     let n = if world.resource::<Lit>().mode == Mode::Baked { 0 } else { n };
     let n = if n > 0 { shadow_cap(world, n) } else { n };
+    if n == 0 {
+        remove_shadow_lights(world);
+        if let Some(mut seen) = world.get_resource_mut::<ShadowSeen>() {
+            seen.0.clear();
+        }
+        return;
+    }
     let Some((cam, frustum)) = world.query_filtered::<(&GlobalTransform, &bevy::camera::primitives::Frustum), With<MainCam>>().iter(world).next().map(|(t, f)| (t.translation(), *f)) else { return };
     // a light whose reach misses the view lights nothing on screen, so its shadow slot goes to the next
     // one; a light that has a slot keeps it for SLOT_GRACE after leaving the view, so turning the camera
@@ -1850,15 +1898,20 @@ fn shadow_lights(world: &mut World) {
         l.lights
             .iter()
             .enumerate()
-            .filter(|(i, x)| {
-                let on = frustum.intersects_sphere(&bevy::camera::primitives::Sphere { center: bv(x.origin).into(), radius: x.reach() }, false);
-                if on {
-                    seen.insert(*i, now);
+            .filter_map(|(i, x)| {
+                let p = bv(x.origin);
+                let radius = x.reach();
+                let dist2 = p.distance_squared(cam);
+                if dist2 >= (1.25 * radius).powi(2) {
+                    return None;
                 }
-                on || (held.contains(i) && seen.get(i).is_some_and(|t| now.duration_since(*t) < SLOT_GRACE))
+                let on = frustum.intersects_sphere(&bevy::camera::primitives::Sphere { center: p.into(), radius }, false);
+                if on {
+                    seen.insert(i, now);
+                }
+                (on || (held.contains(&i) && seen.get(&i).is_some_and(|t| now.duration_since(*t) < SLOT_GRACE)))
+                    .then(|| (dist2.sqrt() - 0.25 * radius, i))
             })
-            .map(|(i, x)| (bv(x.origin).distance(cam) - x.reach() * 0.25, i))
-            .filter(|(d, i)| *d < l.lights[*i].reach())
             .collect()
     };
     seen.retain(|_, t| now.duration_since(*t) < SLOT_GRACE);
@@ -2094,6 +2147,33 @@ fn things(n: usize) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lights_reach_every_intersected_cell_but_not_distant_floors() {
+        let lamp = |z: f32| DocLight {
+            id: 1, origin: Vec3::new(-640.0, 75.0, z), spot: false, intensity: Vec3::ONE,
+            attn: [1.0, 0.0, 0.0], radius: 480.0, dir: Vec3::ZERO, stopdot: 0.0,
+            stopdot2: 0.0, exponent: 0.0, fade: (0.0, -1.0),
+        };
+        let lights = [lamp(-8200.0), lamp(20.0), lamp(120.0)];
+        let grid = LightGrid::build(&lights);
+        let at = |p: Vec3| {
+            let a = ((p - grid.lo) / grid.cell).floor().as_uvec3();
+            &grid.cells[((a.y * grid.dims.z + a.z) * grid.dims.x + a.x) as usize]
+        };
+        assert_eq!(at(bv(lights[0].origin)), &[0]);
+        assert_eq!(at(bv(lights[1].origin)), &[1, 2]);
+        for (i, l) in lights.iter().enumerate() {
+            for d in [Vec3::X, Vec3::Y, Vec3::Z, Vec3::ONE.normalize()] {
+                for sign in [-1.0, 1.0] {
+                    assert!(at(bv(l.origin) + d * l.reach() * sign).contains(&(i as u32)));
+                }
+            }
+        }
+        assert!(LightGrid::build(&[]).cells.is_empty());
+        let huge = LightGrid::build(&[lamp(-1.0e6), lamp(1.0e6)]);
+        assert!(huge.cells.len() <= 524_288);
+    }
 
     #[test]
     fn a_fog_controller_with_its_fog_off_still_cuts_the_view() {

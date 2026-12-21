@@ -734,7 +734,6 @@ fn join_last_two(world: &mut World) {
     g1.solids.extend(g2.solids);
     g1.heads.extend(g2.heads);
     g1.world.extend(g2.world);
-    g1.forget.extend(g2.forget);
     g1.shells.extend(g2.shells);
 }
 

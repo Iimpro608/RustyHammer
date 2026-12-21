@@ -1,5 +1,4 @@
-//! Rusty Hammer as a program rather than a Widows Field tool: which map is open and in what mode, the
-//! start screen, opening and closing maps, «Сохранить как», recent maps, the data folder and the
+//! Rusty Hammer as a program: which map is open, the start screen, opening and closing maps, «Сохранить как», recent maps, the data folder and the
 //! window's name and icon. The map itself is still loaded by `start_reload` and edited by the rest.
 
 pub mod data;
@@ -22,7 +21,7 @@ use serde_json::{Value, json};
 
 use crate::actions::{Action, ActionResult, Actions};
 use crate::editor::{EntRoot, Editor, WorldPart};
-use crate::{AppPaths, Loaded};
+use crate::Loaded;
 
 pub const NAME: &str = "Rusty Hammer";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -44,43 +43,11 @@ pub fn resource_dir(rel: &str, probe: &str) -> Option<PathBuf> {
     c.into_iter().find(|d| d.join(probe).is_file()).map(|d| d.to_string_lossy().trim_start_matches(r"\\?\").into())
 }
 
-/// How the open map is saved.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum MapMode {
-    /// The Widows Field generator's working copy: saving also records the owner's edits (edits.py).
-    WorkingCopy,
-    /// Any other VMF: written back to its own file, the previous version kept as a backup.
-    Plain,
-}
-
-impl MapMode {
-    pub fn code(self) -> &'static str {
-        match self {
-            MapMode::WorkingCopy => "working_copy",
-            MapMode::Plain => "plain",
-        }
-    }
-
-    /// Short name for the status line and what it means.
-    pub fn label(self) -> (&'static str, &'static str) {
-        match self {
-            MapMode::WorkingCopy => (
-                "Рабочая копия генератора",
-                "Карта из генератора Вдовьего поля. «Сохранить» пишет файл и записывает ваши правки, чтобы они пережили пересборку карты",
-            ),
-            MapMode::Plain => ("Обычная карта", "«Сохранить» пишет прямо в этот файл; прежняя версия уходит в резервные копии. Правки для генератора не записываются"),
-        }
-    }
-}
-
 /// What to do once the unsaved-changes question is answered.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(tag = "then", rename_all = "snake_case", deny_unknown_fields)]
 pub enum After {
     Open { path: PathBuf },
-    WorkingCopy,
-    /// The working copy made anew by edits.py from the generator's base and the recorded edits.
-    Rebuild,
     Close,
     Quit,
 }
@@ -89,8 +56,6 @@ impl After {
     fn text(&self) -> String {
         match self {
             After::Open { path } => format!("открыть {}", path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()),
-            After::WorkingCopy => "открыть рабочую копию Вдовьего поля".into(),
-            After::Rebuild => "пересобрать рабочую копию Вдовьего поля".into(),
             After::Close => "закрыть карту".into(),
             After::Quit => "выйти".into(),
         }
@@ -112,7 +77,6 @@ pub enum DialogKind {
 pub struct Session {
     /// The start screen is up instead of the editor.
     pub start: bool,
-    pub mode: Option<MapMode>,
     /// The file on screen, once it has loaded.
     pub current: Option<PathBuf>,
     /// The last open that failed, in words.
@@ -131,8 +95,6 @@ pub struct Session {
     pub dialog_kind: Option<DialogKind>,
     /// A file is being dragged over the window.
     pub drop_hover: Option<PathBuf>,
-    /// The generator's named places, kept for when the working copy is open again.
-    wf_places: Option<Vec<(String, [f32; 3], [f32; 2])>>,
     seen_load: Option<Instant>,
     /// The `--start` / no-file launch: nothing to load.
     pub launched_empty: bool,
@@ -143,6 +105,26 @@ pub struct Session {
     /// The «Новая карта» card is up.
     pub new_map: bool,
     pub new_map_error: Option<String>,
+    /// The map a file dialog was opened over: its answer is for that map only.
+    dialog_on: Option<DocMark>,
+    /// Said once this map is on screen: it took the place of another in a window with one map.
+    instead_note: Option<(PathBuf, String)>,
+}
+
+/// Which document is on screen: its file and when it was loaded.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DocMark {
+    path: Option<PathBuf>,
+    loaded: Option<Instant>,
+}
+
+fn doc_mark(world: &World) -> DocMark {
+    DocMark { path: world.get_resource::<Editor>().filter(|_| has_map(world)).map(|e| e.doc.path.clone()), loaded: world.resource::<Loaded>().at }
+}
+
+#[cfg(test)]
+pub fn test_doc_mark(world: &World) -> DocMark {
+    doc_mark(world)
 }
 
 impl Session {
@@ -159,7 +141,7 @@ pub struct NoMap;
 #[derive(Deserialize, Debug, Clone, PartialEq)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AppReq {
-    /// Start screen, mode, open file, recent maps, last save, pending question.
+    /// Start screen, open file, recent maps, last save, pending question.
     State,
     /// Open a VMF the way the window does: checks the file, asks about unsaved changes unless `force`
     /// (which drops them).
@@ -170,14 +152,6 @@ pub enum AppReq {
     },
     #[serde(skip)]
     OpenShared { path: PathBuf },
-    /// The Widows Field working copy (made by edits.py when missing), as the start screen button does.
-    WorkingCopy {
-        #[serde(default)]
-        force: bool,
-        /// Make the copy anew (edits.py open) even when it exists: the way out of a broken copy.
-        #[serde(default)]
-        rebuild: bool,
-    },
     /// Close the map and go back to the start screen.
     Close {
         #[serde(default)]
@@ -190,6 +164,9 @@ pub enum AppReq {
         kind: DialogKind,
         #[serde(default)]
         path: Option<PathBuf>,
+        /// The map the native dialog was opened over; none from the control port.
+        #[serde(skip)]
+        on: Option<DocMark>,
     },
     /// Answer the unsaved-changes question: save, discard or cancel.
     Answer { choice: String },
@@ -256,19 +233,6 @@ pub fn early_init() -> data::Migration {
     data::migrate()
 }
 
-pub fn paths_edit_vmf(world: &World) -> PathBuf {
-    world.resource::<AppPaths>().0.edit_vmf()
-}
-
-pub fn mode_of(world: &World, path: &Path) -> MapMode {
-    if recent::same_path(path, &paths_edit_vmf(world)) { MapMode::WorkingCopy } else { MapMode::Plain }
-}
-
-/// The open map is not the generator's working copy.
-pub fn is_plain(world: &World) -> bool {
-    world.get_resource::<Editor>().map(|e| mode_of(world, &e.doc.path) == MapMode::Plain).unwrap_or(false)
-}
-
 fn dirty(world: &World) -> bool {
     world.get_resource::<Editor>().map(|e| e.doc.is_dirty() && !crate::collab::active(world)).unwrap_or(false)
 }
@@ -282,13 +246,6 @@ pub fn execute(world: &mut World, req: AppReq) -> AppOut {
         AppReq::State => AppOut::Done(Ok(state_json(world))),
         AppReq::Open { path, force } => open(world, path, force),
         AppReq::OpenShared { path } => open(world, path, true),
-        AppReq::WorkingCopy { force, rebuild } => {
-            if dirty(world) && !force {
-                return ask(world, if rebuild { After::Rebuild } else { After::WorkingCopy });
-            }
-            world.resource_mut::<Session>().error = None;
-            AppOut::Then(Action::Open { path: None, fresh: rebuild, force: true })
-        }
         AppReq::Close { force } => {
             if !has_map(world) {
                 return AppOut::Done(Err("no map is open".into()));
@@ -299,7 +256,19 @@ pub fn execute(world: &mut World, req: AppReq) -> AppOut {
             close_after_shot(world)
         }
         AppReq::Dialog { kind } => AppOut::Done(native_dialog(world, kind)),
-        AppReq::DialogResult { kind, path } => {
+        AppReq::DialogResult { kind, path, on } => {
+            // a save or a paste picked for one map never lands on another that took the window meanwhile
+            if path.is_some() && kind != DialogKind::Open && on.is_some_and(|m| m != doc_mark(world)) {
+                let what = match kind {
+                    DialogKind::SaveAs => "«Сохранить как…»",
+                    DialogKind::Export => "«Сохранить выбранное…»",
+                    _ => "«Вставить карту…»",
+                };
+                let e = format!("Пока было открыто окно выбора файла, на экране сменилась карта: {what} не выполнено. Повторите для нужной карты.");
+                crate::wlog!("{e}");
+                world.resource_mut::<Actions>().report = Some(crate::actions::Report { title: "Карта сменилась".into(), lines: vec![e.clone()], warnings: vec![], error: true });
+                return AppOut::Done(Err(e));
+            }
             match (kind, path) {
                 (_, None) => AppOut::Done(Ok(json!({"cancelled": true}))),
                 (DialogKind::Open, Some(p)) => open(world, p, false),
@@ -380,14 +349,13 @@ fn answer(world: &mut World, choice: &str) -> AppOut {
 fn run_after(world: &mut World, after: After) -> AppOut {
     match after {
         After::Open { path } => AppOut::Then(Action::App(AppReq::Open { path, force: true })),
-        After::WorkingCopy => AppOut::Then(Action::Open { path: None, fresh: false, force: true }),
-        After::Rebuild => AppOut::Then(Action::Open { path: None, fresh: true, force: true }),
         After::Close => close_after_shot(world),
         After::Quit => AppOut::Then(Action::Quit),
     }
 }
 
 fn open(world: &mut World, path: PathBuf, force: bool) -> AppOut {
+    let path = std::path::absolute(&path).unwrap_or(path);
     if let Err(e) = files::check_vmf(&path) {
         crate::wlog!("не открыта {}: {e}", path.display());
         if has_map(world) {
@@ -397,7 +365,23 @@ fn open(world: &mut World, path: PathBuf, force: bool) -> AppOut {
         }
         return AppOut::Done(Err(e));
     }
-    if !force && world.get_resource::<Editor>().is_some_and(|e| !recent::same_path(&e.doc.path, &path)) {
+    let on_screen = has_map(world) && world.get_resource::<Editor>().is_some_and(|e| recent::same_path(&e.doc.path, &path));
+    if !force && on_screen {
+        // picked again: unsaved work stays, and a clean map is read again only when its file changed on disk
+        if dirty(world) {
+            crate::ui::modebar::say(world, "Эта карта уже открыта, в ней есть несохранённые изменения".into(), None);
+            return AppOut::Done(Ok(json!({"already_open": true, "unsaved": true})));
+        }
+        if crate::collab::active(world) || world.resource::<Editor>().doc.disk == crate::doc::stamp(&path) {
+            crate::ui::modebar::say(world, "Эта карта уже открыта".into(), None);
+            return AppOut::Done(Ok(json!({"already_open": true})));
+        }
+    } else if !force && world.get_resource::<Editor>().is_some() {
+        if world.get_resource::<crate::lessons::Lessons>().is_some_and(|l| l.run.is_some()) {
+            let e = crate::tabs::LESSON_HELD.to_string();
+            world.resource_mut::<Actions>().last_ui = Some(e.clone());
+            return AppOut::Done(Err(e));
+        }
         // another map opens in a tab of its own; the unsaved work of this one waits in its tab
         if crate::tabs::can_park(world) {
             if world.contains_resource::<crate::ui::UiState>() {
@@ -406,9 +390,12 @@ fn open(world: &mut World, path: PathBuf, force: bool) -> AppOut {
             crate::tabs::park_for(&path);
         } else if dirty(world) {
             return ask(world, After::Open { path });
+        } else if !crate::tabs::keeper() {
+            let name = |p: &Path| p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            let was = world.resource::<Editor>().doc.path.clone();
+            let text = format!("Карта «{}» открыта вместо «{}»: в этом окне одна карта", name(&path), name(&was));
+            world.resource_mut::<Session>().instead_note = Some((path.clone(), text));
         }
-    } else if dirty(world) && !force {
-        return ask(world, After::Open { path });
     }
     let mut s = world.resource_mut::<Session>();
     s.error = None;
@@ -429,10 +416,8 @@ pub fn save_as(world: &mut World, path: &Path) -> ActionResult {
         return Err(format!("Папки {} нет", d.display()));
     }
     let was = world.resource::<Editor>().doc.path.clone();
-    // the working copy is written only together with the record of the owner's edits
-    if mode_of(world, &path) == MapMode::WorkingCopy && !recent::same_path(&was, &path) {
-        return Err("Это файл рабочей копии Вдовьего поля: его нельзя перезаписать другой картой. Выберите другое имя.".into());
-    }
+    let open: Vec<PathBuf> = crate::tabs::list().into_iter().map(|t| t.path).collect();
+    history::check_target(&was, &path, &open, true)?;
     let copy = crate::collab::client::viewer(world);
     let r = files::write_doc(world, &path, project::backups_keep(world), !copy)?;
     if !copy {
@@ -440,32 +425,29 @@ pub fn save_as(world: &mut World, path: &Path) -> ActionResult {
         crate::tabs::renamed(&was, &path);
     }
     crate::wlog!("сохранено как {} (было {})", path.display(), was.display());
-    let mode = mode_of(world, &path);
-    Ok(json!({"saved_as": r, "was": was.display().to_string(), "mode": mode.code()}))
+    Ok(json!({"saved_as": r, "was": was.display().to_string()}))
 }
 
-/// Saving a map that is not the working copy: the file itself, with a backup.
+/// Saving the map: the file itself, with a backup.
 pub fn save_plain(world: &mut World) -> ActionResult {
     let path = world.resource::<Editor>().doc.path.clone();
     let r = files::write_doc(world, &path, project::backups_keep(world), true)?;
     crate::wlog!("сохранено: {}", path.display());
     after_write(world, &path);
     world.resource_mut::<Actions>().last_ui = Some(format!("Сохранено: {}", path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()));
-    Ok(json!({"written": r, "mode": "plain"}))
+    Ok(json!({"written": r}))
 }
 
 /// After the map is written: when, the recent list, its picture, the autosave name.
 fn after_write(world: &mut World, path: &Path) {
     crate::content::after_save(world, path);
-    let mode = mode_of(world, path);
     {
         let mut s = world.resource_mut::<Session>();
         s.saved_at = Some(SystemTime::now());
         s.current = Some(path.to_path_buf());
-        s.mode = Some(mode);
     }
     retarget_autosave(world, path);
-    let e = entry_now(world, path, mode);
+    let e = entry_now(world, path);
     world.resource_mut::<Session>().recent = recent::touch(e);
     queue_thumb(world, path);
 }
@@ -484,7 +466,7 @@ fn camera_view(world: &mut World) -> Option<([f32; 3], [f32; 2])> {
     Some((pos, ang))
 }
 
-fn entry_now(world: &mut World, path: &Path, mode: MapMode) -> recent::Entry {
+fn entry_now(world: &mut World, path: &Path) -> recent::Entry {
     let view = camera_view(world);
     let points = world.get_resource::<Editor>().map(|ed| ed.doc.points().count()).unwrap_or(0);
     let brushes = world.get_resource::<crate::brushes::Brushes>().map(|b| b.info.len()).unwrap_or(0);
@@ -494,7 +476,6 @@ fn entry_now(world: &mut World, path: &Path, mode: MapMode) -> recent::Entry {
         points,
         brushes,
         bytes: std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
-        mode: mode.code().into(),
         view,
     }
 }
@@ -613,7 +594,6 @@ pub fn close_map(world: &mut World) {
     let mut s = world.resource_mut::<Session>();
     s.start = true;
     s.current = None;
-    s.mode = None;
     s.saved_at = None;
     s.opening = None;
     s.recent = recent::load();
@@ -633,8 +613,10 @@ fn native_dialog(world: &mut World, kind: DialogKind) -> ActionResult {
         return Err("no map is open".into());
     }
     let cur = world.get_resource::<Editor>().map(|e| e.doc.path.clone());
+    // an old copy opened for a look lives in the editor's own folder: the dialog starts by the maps instead
     let start_dir = cur
         .as_ref()
+        .filter(|p| !history::is_view_copy(p))
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .or_else(|| world.resource::<Session>().recent.first().and_then(|e| e.path.parent().map(|d| d.to_path_buf())));
     let name = cur.as_ref().and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_string()));
@@ -664,9 +646,11 @@ fn native_dialog(world: &mut World, kind: DialogKind) -> ActionResult {
             let _ = tx.send((kind, r));
         })
         .map_err(|e| e.to_string())?;
+    let on = doc_mark(world);
     let mut s = world.resource_mut::<Session>();
     s.dialog = Some(Mutex::new(rx));
     s.dialog_kind = Some(kind);
+    s.dialog_on = Some(on);
     Ok(json!({"dialog": format!("{kind:?}").to_lowercase()}))
 }
 
@@ -683,8 +667,9 @@ fn poll_dialog(world: &mut World) {
     let mut s = world.resource_mut::<Session>();
     s.dialog = None;
     s.dialog_kind = None;
+    let on = s.dialog_on.take();
     if let Some((kind, path)) = got {
-        world.resource_mut::<Actions>().push(Action::App(AppReq::DialogResult { kind, path }));
+        world.resource_mut::<Actions>().push(Action::App(AppReq::DialogResult { kind, path, on }));
     }
 }
 
@@ -729,16 +714,12 @@ fn drops(mut ev: MessageReader<FileDragAndDrop>, mut s: ResMut<Session>, mut act
     }
 }
 
-/// Notices a finished load: mode, recent list, the view the map was left with, the start screen.
+/// Notices a finished load: recent list, the view the map was left with, the start screen.
 fn watch_load(world: &mut World) {
     let (done, at, error, park_failed) = {
         let l = world.resource::<Loaded>();
         (l.done, l.at, l.error.clone(), l.park_failed)
     };
-    if world.resource::<Session>().wf_places.is_none() {
-        let p = world.resource::<crate::Places>().0.clone();
-        world.resource_mut::<Session>().wf_places = Some(p);
-    }
     if !done || at.is_none() || world.resource::<Session>().seen_load == at {
         return;
     }
@@ -775,10 +756,7 @@ fn watch_load(world: &mut World) {
     let Some(path) = world.get_resource::<Editor>().map(|e| e.doc.path.clone()) else { return };
     world.remove_resource::<NoMap>();
     project::loaded(world);
-    let mode = mode_of(world, &path);
     let new_map = !world.resource::<Session>().current.as_ref().is_some_and(|c| recent::same_path(c, &path));
-    let places = if mode == MapMode::WorkingCopy { world.resource::<Session>().wf_places.clone().unwrap_or_default() } else { Vec::new() };
-    world.insert_resource(crate::Places(places));
     if new_map {
         // a tab coming back has put its own camera
         if let Some((pos, ang)) = recent::get(&path).and_then(|e| e.view).filter(|_| !crate::tabs::own_camera(&path)) {
@@ -786,21 +764,26 @@ fn watch_load(world: &mut World) {
         }
         retarget_autosave(world, &path);
     }
-    let e = entry_now(world, &path, mode);
-    let list = recent::touch(e);
+    // an old copy opened for a look is not a map of the person's own and is tidied away in a month
+    let list = if history::is_view_copy(&path) { recent::load() } else { recent::touch(entry_now(world, &path)) };
     let mut s = world.resource_mut::<Session>();
     s.recent = list;
     s.start = false;
     s.error = None;
     s.opening = None;
     s.current = Some(path.clone());
-    s.mode = Some(mode);
     if new_map {
         // the file's own time is not a save: a map just copied or downloaded would read «сохранено только что»
         s.saved_at = None;
+    }
+    let note = s.instead_note.take().filter(|(p, _)| recent::same_path(p, &path));
+    if new_map {
         queue_thumb(world, &path);
     }
-    crate::wlog!("открыта {} — {}", path.display(), mode.label().0);
+    crate::wlog!("открыта {}", path.display());
+    if let Some((_, text)) = note {
+        crate::ui::modebar::say(world, text, None);
+    }
 }
 
 fn window_title(s: Res<Session>, ed: Option<Res<Editor>>, mut win: Query<&mut Window, With<PrimaryWindow>>) {
@@ -874,8 +857,6 @@ pub fn state_json(world: &World) -> Value {
         "app": NAME, "version": VERSION,
         "start_screen": s.start,
         "map": ed.map(|e| e.doc.path.display().to_string()),
-        "mode": s.mode.map(|m| m.code()),
-        "mode_text": s.mode.map(|m| m.label().0),
         "unsaved": ed.map(|e| e.doc.is_dirty()).unwrap_or(false),
         "saved": s.saved_at.map(time::ago),
         "opening": s.opening.as_ref().map(|p| p.display().to_string()),
@@ -891,7 +872,7 @@ pub fn state_json(world: &World) -> Value {
         "dialog": s.dialog_kind.map(|k| format!("{k:?}").to_lowercase()),
         "drop_hover": s.drop_hover.as_ref().map(|p| p.display().to_string()),
         "data_dir": data::dir().display().to_string(),
-        "recent": s.recent.iter().map(|e| json!({"path": e.path.display().to_string(), "exists": e.path.exists(), "opened": e.opened, "points": e.points, "brushes": e.brushes, "bytes": e.bytes, "mode": e.mode, "view": e.view, "thumb": e.thumb().exists()})).collect::<Vec<_>>(),
+        "recent": s.recent.iter().map(|e| json!({"path": e.path.display().to_string(), "exists": e.path.exists(), "opened": e.opened, "points": e.points, "brushes": e.brushes, "bytes": e.bytes, "view": e.view, "thumb": e.thumb().exists()})).collect::<Vec<_>>(),
     })
 }
 

@@ -83,7 +83,7 @@ impl UiMaterial for EdgeMaterial {
 pub struct OutlineTwin;
 
 #[derive(Component)]
-struct MaskCam;
+pub(crate) struct MaskCam;
 
 #[derive(Component)]
 struct EdgeNode;

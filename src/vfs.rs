@@ -479,13 +479,13 @@ impl Vfs {
 
     pub fn exists(&self, rel: &str) -> bool {
         let key = normalize(rel);
-        self.project.read().unwrap().files.contains_key(&key) || self.lib_file(&key).is_some() || self.map.contains_key(&key)
+        self.project.read().unwrap().files.contains_key(&key) || self.lib_file(&key).is_some() || self.map.contains_key(&key) || crate::tone::virtual_exists(self, &key)
     }
 
     /// Like [`Vfs::exists`], skipping the project's own folder (reads library packs and game content only).
     pub fn exists_without_project(&self, rel: &str) -> bool {
         let key = normalize(rel);
-        self.lib_file(&key).is_some() || self.map.contains_key(&key)
+        self.lib_file(&key).is_some() || self.map.contains_key(&key) || crate::tone::virtual_exists(self, &key)
     }
 
     pub fn read(&self, rel: &str) -> Option<Vec<u8>> {
@@ -509,7 +509,9 @@ impl Vfs {
                 return Some(b);
             }
         }
-        match self.map.get(key)? {
+        // a recoloured variant no folder has yet is made from its original
+        let Some(src) = self.map.get(key) else { return crate::tone::virtual_read(self, key) };
+        match src {
             Src::Loose(p) => std::fs::read(p).ok(),
             Src::Vpk(i) => self.vpks[*i as usize].read(key).ok(),
             Src::Gma(i, at, len) => {

@@ -3,7 +3,7 @@ import json, os, shutil, socket, subprocess, sys, time
 
 import ownport
 
-SB = 'C:/rh_sandbox'
+SB = 'C:/Users/user/AppData/Local/Temp/tmp/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad'
 W = os.environ.get('TER_SB') or SB + '/sbter'
 SHOTS = W + '/shots'
 PORT = int(os.environ.get('TER_PORT', '27860'))

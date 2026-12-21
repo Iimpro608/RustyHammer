@@ -106,6 +106,9 @@ pub struct MatDesc {
     /// uv' = rot*scale*(uv - center) + center + translate, packed as [a b tx; c d ty]
     pub xf1: Option<[f32; 6]>,
     pub xf2: Option<[f32; 6]>,
+    /// `$blendmodulatetexture` of a two-texture blend (`heightmix`) and its `$blendmasktransform`.
+    pub blendmod: Option<String>,
+    pub xfm: Option<[f32; 6]>,
     pub alphatest: Option<f32>,
     pub translucent: bool,
     pub additive: bool,
@@ -131,7 +134,15 @@ pub struct MatDesc {
     pub anim_fps: Option<f32>,
     /// `$seamless_scale`: world-space triplanar projection scale (repeats every `1 / scale` world units).
     pub seamless_scale: Option<f32>,
+    /// See-through glass: translucent with `$surfaceprop` glass or an `$envmap`, or a `Refract` pane.
+    pub glass: bool,
 }
+
+/// Least opacity of a glass pane in the view. Clean window textures carry an alpha near zero, and the game
+/// makes them out by the cubemap reflection the view does not have.
+pub const GLASS_MIN_ALPHA: f32 = 0.18;
+/// Opacity of a `Refract` pane, which has no picture of its own.
+const REFRACT_ALPHA: f32 = 0.3;
 
 /// Frames a second of an AnimatedTexture that steps the base picture's frames.
 pub fn parse_animation(proxies: &Node) -> Option<f32> {
@@ -498,6 +509,10 @@ pub fn resolve(vfs: &Vfs, name: &str) -> MatDesc {
     if d.shader.contains("worldvertextransition") || d.shader.contains("lightmapped_4wayblend") || d.shader == "pbr_brush" {
         d.base2 = get("$basetexture2").filter(|s| !s.is_empty()).map(vtf_path);
     }
+    if d.shader.contains("worldvertextransition") && d.base2.is_some() {
+        d.blendmod = get("$blendmodulatetexture").filter(|s| !s.trim().is_empty()).map(vtf_path);
+        d.xfm = get("$blendmasktransform").and_then(parse_transform);
+    }
     d.xf1 = get("$basetexturetransform").and_then(parse_transform);
     d.xf2 = get("$basetexturetransform2").and_then(parse_transform);
     d.seamless_scale = get("$seamless_scale").and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v > 0.0);
@@ -549,6 +564,20 @@ pub fn resolve(vfs: &Vfs, name: &str) -> MatDesc {
     if d.shader == "lightmappedreflective" && d.base.is_none() {
         // a mirror draws what is in front of it, which the view cannot: a silvery sheen stands for it
         d.tint = [0.78, 0.84, 0.9];
+        d.shine = 0.6;
+        return d;
+    }
+    if d.shader == "refract" && d.base.is_none() {
+        // the game bends what is behind it, which the view cannot: a pane tinted by $refracttint stands for it
+        d.tint = get("$refracttint").and_then(parse_color).map(|c| c.map(|x| x.clamp(0.0, 1.0))).unwrap_or([0.85, 0.9, 0.95]);
+        d.alpha = d.alpha.min(REFRACT_ALPHA);
+        d.translucent = true;
+        d.glass = true;
+        d.shine = if get("$envmap").is_some_and(|v| !v.trim().is_empty()) {
+            get("$envmaptint").and_then(parse_color).map_or(1.0, |t| ((t[0] + t[1] + t[2]) / 3.0).clamp(0.0, 1.0))
+        } else {
+            0.5
+        };
         return d;
     }
     let wvt = d.shader.contains("worldvertextransition");
@@ -636,6 +665,9 @@ pub fn resolve(vfs: &Vfs, name: &str) -> MatDesc {
         d.envmap_mask = None;
         d.shine_mask = ShineMask::None;
     }
+    d.glass = d.translucent
+        && !d.additive
+        && (get("$surfaceprop").is_some_and(|s| s.to_ascii_lowercase().contains("glass")) || get("$envmap").is_some_and(|v| !v.trim().is_empty()));
     d.selfillum = lit_brush && is_true(get("$selfillum"));
     d.motion = proxies.and_then(parse_motion);
     d.anim_fps = proxies.and_then(parse_animation);
@@ -644,6 +676,10 @@ pub fn resolve(vfs: &Vfs, name: &str) -> MatDesc {
 
 /// The material lives in the map's project or a library pack: one the person made or brought.
 pub fn is_own(vfs: &Vfs, name: &str) -> bool {
+    // a recoloured variant is drawn the way its original is
+    if let Some((src, _)) = crate::tone::split(name) {
+        return is_own(vfs, &src);
+    }
     let p = vmt_path(name);
     vfs.is_project(&p) || vfs.is_library(&p)
 }
@@ -1353,6 +1389,15 @@ mod tests {
     }
 
     #[test]
+    fn blend_reads_its_joint_mask() {
+        let d = resolve_vmt("\"WorldVertexTransition\"\n{\n\t\"$basetexture\" \"m/a\"\n\t\"$basetexture2\" \"m/b\"\n\t\"$blendmodulatetexture\" \"rh_m/seams_a_4_a1b2c3\"\n\t\"$blendmasktransform\" \"center .5 .5 scale 2 2 rotate 0 translate 0 0\"\n}\n");
+        assert_eq!(d.blendmod.as_deref(), Some("materials/rh_m/seams_a_4_a1b2c3.vtf"));
+        assert!(d.xfm.is_some_and(|x| (x[0] - 2.0).abs() < 1e-6));
+        let plain = resolve_vmt("\"LightmappedGeneric\"\n{\n\t\"$basetexture\" \"m/a\"\n\t\"$blendmodulatetexture\" \"rh_m/x\"\n}\n");
+        assert!(plain.blendmod.is_none(), "only a two-texture blend has one");
+    }
+
+    #[test]
     fn brush_bump_reads_normalmap_synonym_and_skips_ssbump() {
         let a = resolve_vmt("\"LightmappedGeneric\" { \"$basetexture\" \"brick/a\" \"$bumpmap\" \"brick/a_n\" }");
         assert_eq!(a.bump.as_deref(), Some("materials/brick/a_n.vtf"));
@@ -1374,6 +1419,44 @@ mod tests {
         let b = resolve_vmt("\"VertexLitGeneric\" { \"$basetexture\" \"models/b\" \"$bumpmap\" \"models/b_n\" \"$phong\" \"1\" \"$basemapalphaphongmask\" \"1\" }");
         assert!(b.shine > 0.05);
         assert_eq!(b.shine_mask, ShineMask::BaseAlpha);
+    }
+
+    #[test]
+    fn see_through_glass_is_told_from_other_translucent_surfaces() {
+        let pane = resolve_vmt("\"LightmappedGeneric\" { \"$basetexture\" \"Glass/w\" \"$surfaceprop\" \"glass\" \"$translucent\" 1 \"$envmapmask\" \"glass/w_mask\" \"$envmap\" \"env_cubemap\" }");
+        assert!(pane.translucent && pane.glass);
+        assert_eq!((pane.shine, pane.shine_mask), (1.0, ShineMask::EnvmapMask));
+        assert_eq!(pane.envmap_mask.as_deref(), Some("materials/glass/w_mask.vtf"));
+        for vmt in [
+            "\"LightmappedGeneric\" { \"$basetexture\" \"glass/dirty\" \"$surfaceprop\" \"Glass\" \"$translucent\" \"1\" }",
+            "\"LightmappedGeneric\" { \"$basetexture\" \"glass/combine\" \"$translucent\" 1 \"$envmap\" \"env_cubemap\" }",
+            "\"LightmappedGeneric\" { \"$basetexture\" \"glass/faded\" \"$alpha\" \".5\" \"$surfaceprop\" \"glass\" }",
+            "\"VertexLitGeneric\" { \"$basetexture\" \"models/car/window\" \"$translucent\" 1 \"$envmap\" \"env_cubemap\" }",
+        ] {
+            assert!(resolve_vmt(vmt).glass, "{vmt}");
+        }
+        for vmt in [
+            "\"LightmappedGeneric\" { \"$basetexture\" \"decals/x\" \"$translucent\" \"1\" \"$decal\" \"1\" }",
+            "\"VertexLitGeneric\" { \"$basetexture\" \"models/leaf\" \"$translucent\" \"1\" \"$surfaceprop\" \"foliage\" }",
+            "\"LightmappedGeneric\" { \"$basetexture\" \"metal/grate\" \"$alphatest\" \"1\" \"$envmap\" \"env_cubemap\" }",
+            "\"UnlitGeneric\" { \"$basetexture\" \"sprites/glow\" \"$additive\" \"1\" \"$translucent\" \"1\" \"$surfaceprop\" \"glass\" }",
+            "\"Water\" { \"$surfaceprop\" \"water\" \"$envmap\" \"env_cubemap\" \"$fogcolor\" \"{20 30 40}\" }",
+            "\"LightmappedGeneric\" { \"$basetexture\" \"glass/painted\" \"$surfaceprop\" \"glass\" }",
+        ] {
+            assert!(!resolve_vmt(vmt).glass, "{vmt}");
+        }
+
+        let refract = resolve_vmt("\"Refract\" { \"$refractamount\" \".025\" \"$REFRACTTINT\" \"{183 204 218}\" \"$normalmap\" \"glass/glass_normal\" \"$dudvmap\" \"glass/glass_normal\" \"$envmap\" \"env_cubemap\" \"$envmaptint\" \"[.71 .79 .85]\" }");
+        assert!(refract.translucent && refract.glass && refract.base.is_none() && refract.bump.is_none());
+        assert!((refract.alpha - REFRACT_ALPHA).abs() < 1e-6);
+        assert!((refract.tint[0] - 183.0 / 255.0).abs() < 1e-4 && (refract.tint[2] - 218.0 / 255.0).abs() < 1e-4);
+        assert!((refract.shine - (0.71 + 0.79 + 0.85) / 3.0).abs() < 1e-4);
+        let bare = resolve_vmt("\"Refract\" { \"$normalmap\" \"glass/glass_normal\" }");
+        assert!(bare.glass && bare.shine > 0.0 && bare.tint.iter().all(|c| *c > 0.8));
+
+        // a mirror stays solid, with a sheen
+        let mirror = resolve_vmt("\"LightmappedReflective\" { \"$normalmap\" \"dev/flat_normal\" \"$surfaceprop\" \"glass\" }");
+        assert!(!mirror.translucent && !mirror.glass && mirror.shine > 0.0);
     }
 
     #[test]

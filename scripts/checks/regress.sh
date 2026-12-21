@@ -1,4 +1,4 @@
-S=/c/rh_sandbox
+S=/c/Users/user/AppData/Local/Temp/tmp/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad
 for t in ovl hd simple fc; do
   powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='wfedit.exe'\" | Where-Object { \$_.CommandLine -like '*--control 27735*' } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force }"
   sleep 1

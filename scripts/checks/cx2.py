@@ -1,6 +1,6 @@
 """Face tool through real input: hover, click, shift-click, browser tile, dragged number, fit, eyedropper, save."""
 import json, socket, sys, time, collections
-SB = 'C:/rh_sandbox'
+SB = 'C:/Users/user/AppData/Local/Temp/tmp/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad'
 SHOTS = SB + '/sb3/shots'
 for _ in range(600):
     try:

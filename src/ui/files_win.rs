@@ -74,7 +74,6 @@ fn project_window(ctx: &egui::Context, icons: &IconSet, w: &mut Win, st: &mut Pr
         egui::ScrollArea::vertical().max_height(h).min_scrolled_height(h.min(620.0)).show(ui, |ui| {
             ui.set_width(460.0);
             let what = match l.kind {
-                Kind::WidowsField => "рабочая копия Вдовьего поля",
                 Kind::Found => "файл проекта рядом с картой",
                 Kind::Private => "своя настройка карты (в папке программы)",
             };
@@ -264,9 +263,10 @@ fn copies_window(ctx: &egui::Context, w: &mut Win, d: &mut Diffs, actions: &mut 
         return;
     }
     let mut open = true;
-    egui::Window::new("Копии карты").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("app_copies")).open(&mut open).collapsible(false).default_width(560.0).default_pos(egui::pos2(240.0, 90.0)).show(ctx, |ui| {
-        ui.set_width(550.0);
+    egui::Window::new("Копии карты").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("app_copies")).open(&mut open).collapsible(false).default_width(670.0).default_pos(egui::pos2(240.0, 90.0)).show(ctx, |ui| {
+        ui.set_width(660.0);
         ui.label(theme::dim("Копии при сохранении, автокопия, версии и варианты. Восстановление — один шаг отмены, файл карты не трогается до сохранения."));
+        ui.label(theme::faint(crate::cmds::fill("Нужна только часть копии — «Открыть рядом», выделите и скопируйте, в своей карте {key:edit.paste_place} вернёт это на прежнее место.")));
         if w.copies.is_empty() {
             ui.add_space(6.0);
             ui.label(theme::faint("Копий пока нет: они появляются при сохранении"));
@@ -328,6 +328,13 @@ fn copies_window(ctx: &egui::Context, w: &mut Win, d: &mut Diffs, actions: &mut 
                     theme::mark(ui.ctx(), format!("copies:{i}:restore"), b.rect);
                     if b.clicked() {
                         w.confirm = Some(c.clone());
+                    }
+                    let o = ui.button("Открыть рядом").on_hover_text(crate::cmds::fill(
+                        "Открыть эту копию в новой вкладке, только для просмотра: выделите там нужное, {key:sel.copy}, вернитесь в свою карту и нажмите {key:edit.paste_place} — оно встанет на прежнее место",
+                    ));
+                    theme::mark(ui.ctx(), format!("copies:{i}:open"), o.rect);
+                    if o.clicked() {
+                        actions.push(Action::Backups(BackupsReq::Open { file: if c.kind == history::CopyKind::Variant { c.name.clone() } else { c.file.display().to_string() } }));
                     }
                     });
                 }

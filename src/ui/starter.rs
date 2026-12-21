@@ -135,7 +135,7 @@ pub fn system(
     mut st: Local<Starter>,
 ) -> Result {
     let Some(ed) = ed else { return Ok(()) };
-    if s.start || s.mode != Some(crate::app::MapMode::Plain) {
+    if s.start || s.current.is_none() {
         return Ok(());
     }
     let key = (ed.doc.epoch, ed.revision);

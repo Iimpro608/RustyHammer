@@ -86,6 +86,27 @@ fn axis(i: usize) -> Vec3 {
     [Vec3::X, Vec3::NEG_Z, Vec3::Y][i]
 }
 
+const WORLD_AXES: [Vec3; 3] = [Vec3::X, Vec3::NEG_Z, Vec3::Y];
+
+/// The arrows' directions in the 3D view: the selection's frame, the same axes «Расставить» goes along. A
+/// selection standing turned about the vertical gets its own X and Y; Z is always up.
+fn move_axes(world: &World) -> [Vec3; 3] {
+    let f = crate::arrange::frame(world);
+    if !f.turned() {
+        return WORLD_AXES;
+    }
+    [0, 1, 2].map(|k| Vec3::from_array(crate::scene::to_bevy(f.axis(k))))
+}
+
+fn turned(axes: &[Vec3; 3]) -> bool {
+    *axes != WORLD_AXES
+}
+
+/// The drag goes along turned arrows: off the world's axes.
+fn off_world(d: &Drag) -> bool {
+    turned(&d.axes) && matches!(d.part, Part::X | Part::Y | Part::XY | Part::XZ | Part::YZ)
+}
+
 impl Handles {
     /// Lets go of a drag or a press without doing anything.
     pub fn drop_held(&mut self) {
@@ -172,6 +193,8 @@ pub struct Shape {
     pub centre: Vec2,
     /// Arrow tips of Source X, Y, Z; none when that axis points at the eye.
     pub tips: [Option<Vec2>; 3],
+    /// The directions of those arrows in the view: see [`move_axes`].
+    pub axes: [Vec3; 3],
     /// XY, XZ, YZ squares; none when seen edge-on.
     pub planes: [Option<[Vec2; 4]>; 3],
     /// Rings about Source X, Y, Z (roll, pitch, yaw) on screen, 65 points each; empty when not offered.
@@ -198,10 +221,42 @@ pub fn moving(world: &World) -> Option<crate::collab::proto::Moving> {
     Some(crate::collab::proto::Moving { t: d.t.to_array(), pivot: d.pivot.to_array(), axis: d.axis.to_array(), angle: d.yaw })
 }
 
+/// A drag going on as the guides round it need it: the pivot where it began and the move so far (Bevy), the
+/// box of what moves where it began (Bevy), whether that is blocks, an Alt lift.
+pub(super) struct DragNow {
+    pub part: Part,
+    pub pivot: Vec3,
+    pub t: Vec3,
+    pub start_box: Option<(Vec3, Vec3)>,
+    pub blocks: bool,
+    pub lifting: bool,
+}
+
+pub(super) fn drag_now(world: &World) -> Option<DragNow> {
+    let d = world.get_resource::<UiState>()?.hd.drag.as_ref()?;
+    Some(DragNow { part: d.part, pivot: d.pivot, t: d.t, start_box: d.start_box, blocks: matches!(d.target, Target::Brushes), lifting: d.lifting })
+}
+
+/// The box of what a drag carries where it began, Bevy; found once, as the drag starts.
+fn start_box(world: &World, d: &Drag) -> Option<(Vec3, Vec3)> {
+    if matches!(d.target, Target::Brushes) {
+        let s = world.get_resource::<crate::brushes::BrushSel>()?;
+        let ids: std::collections::BTreeSet<u64> = s.ids.iter().chain(&s.carried_solids).copied().collect();
+        world.get_resource::<crate::brushes::Brushes>()?.bounds(&ids).map(|(lo, hi)| {
+            let (a, b) = (Vec3::from_array(crate::scene::to_bevy(lo)), Vec3::from_array(crate::scene::to_bevy(hi)));
+            (a.min(b), a.max(b))
+        })
+    } else {
+        start_boxes(world, d).into_iter().reduce(|(a, b), (l, h)| (a.min(l), b.max(h)))
+    }
+}
+
 pub struct Drag {
     pub part: Part,
     pivot: Vec3,
     target: Target,
+    /// The arrows' directions when it began.
+    axes: [Vec3; 3],
     /// Grab point: on the axis as a parameter `s0`, or in the world as `anchor`.
     anchor: Vec3,
     s0: f32,
@@ -239,6 +294,8 @@ pub struct Drag {
     /// The move of the blocks as last shown, Source: an axis laid on a neighbour off whole units keeps its
     /// fraction when the drag goes on along another one (Alt lifts, say).
     exact: Option<[f64; 3]>,
+    /// What it carries, boxed where it began: see [`start_box`].
+    start_box: Option<(Vec3, Vec3)>,
 }
 
 enum Target {
@@ -274,6 +331,11 @@ fn yaw_only_ent(e: &crate::doc::Ent) -> bool {
 ///   point things;
 /// - point-entity-only selections follow the first selected thing's Source angles unless any selected
 ///   thing is yaw-only.
+/// The selection may be tipped over, not only turned about the vertical.
+pub(crate) fn tilts(world: &World) -> bool {
+    matches!(ring_frame(world), RingFrame::World)
+}
+
 fn ring_frame(world: &World) -> RingFrame {
     let Some(ed) = world.get_resource::<editor::Editor>() else { return RingFrame::YawOnly };
     if crate::brushes::handle_pivot(world).is_some() {
@@ -372,7 +434,8 @@ fn ring_basis(frame: RingFrame) -> [(Vec3, Vec3, Vec3); 3] {
     }
 }
 
-fn shape(cam: &Camera, gt: &GlobalTransform, pivot: Vec3, rotate: bool, zoom: f32, frame: RingFrame, only: Option<usize>) -> Option<Shape> {
+#[allow(clippy::too_many_arguments)]
+fn shape(cam: &Camera, gt: &GlobalTransform, pivot: Vec3, rotate: bool, zoom: f32, frame: RingFrame, only: Option<usize>, axes: [Vec3; 3]) -> Option<Shape> {
     let fwd = gt.forward().as_vec3();
     if (pivot - gt.translation()).dot(fwd) < 8.0 {
         return None;
@@ -389,7 +452,7 @@ fn shape(cam: &Camera, gt: &GlobalTransform, pivot: Vec3, rotate: bool, zoom: f3
     let unit = 1.0 / px;
     let k = zoom * unit;
     let basis = ring_basis(frame);
-    let mut s = Shape { pivot, centre: c, tips: [None; 3], planes: [None; 3], rings: Default::default(), basis, unit, z_on_screen: false, z_from: 0.22 };
+    let mut s = Shape { pivot, centre: c, tips: [None; 3], axes, planes: [None; 3], rings: Default::default(), basis, unit, z_on_screen: false, z_from: 0.22 };
     if rotate {
         let r = RING * k;
         for (i, (_, u, v)) in basis.iter().enumerate() {
@@ -408,7 +471,7 @@ fn shape(cam: &Camera, gt: &GlobalTransform, pivot: Vec3, rotate: bool, zoom: f3
         return Some(s);
     }
     for i in 0..3 {
-        if let Some(t) = w2v(pivot + axis(i) * ARM * k) {
+        if let Some(t) = w2v(pivot + axes[i] * ARM * k) {
             // an axis pointing at the eye is too short to aim at
             if (t - c).length() > 0.28 * ARM * zoom {
                 s.tips[i] = Some(t);
@@ -426,7 +489,7 @@ fn shape(cam: &Camera, gt: &GlobalTransform, pivot: Vec3, rotate: bool, zoom: f3
     }
     for (n, (_, i, j)) in PLANES.iter().enumerate() {
         let (lo, hi) = (PLANE_LO * k, PLANE_HI * k);
-        let (a, b) = (axis(*i), axis(*j));
+        let (a, b) = (axes[*i], axes[*j]);
         let q = [w2v(pivot + a * lo + b * lo), w2v(pivot + a * hi + b * lo), w2v(pivot + a * hi + b * hi), w2v(pivot + a * lo + b * hi)];
         if let [Some(p0), Some(p1), Some(p2), Some(p3)] = q {
             let area = ((p2 - p0).perp_dot(p3 - p1)).abs() * 0.5;
@@ -580,11 +643,11 @@ fn ray_plane(ray: Ray3d, o: Vec3, n: Vec3) -> Option<Vec3> {
     (t > 0.0).then(|| ray.origin + d * t)
 }
 
-fn plane_normal(p: Part) -> Vec3 {
+fn plane_normal(p: Part, axes: &[Vec3; 3]) -> Vec3 {
     match p {
-        Part::XY => Vec3::Y,
-        Part::XZ => Vec3::NEG_Z,
-        _ => Vec3::X,
+        Part::XY => axes[2],
+        Part::XZ => axes[1],
+        _ => axes[0],
     }
 }
 
@@ -672,9 +735,10 @@ pub fn update(world: &mut World) {
         }
         let (piv, only) = world.resource::<UiState>().hd.drag.as_ref().map(|d| (Some(d.pivot + d.t), ring_of(d.part))).unwrap_or((None, None));
         let frame = if rotate { ring_frame(world) } else { RingFrame::YawOnly };
+        let axes = world.resource::<UiState>().hd.drag.as_ref().map_or(WORLD_AXES, |d| d.axes);
         let s = match (piv.or_else(|| if rotate { rotate_pivot(world) } else { pivot(world) }), cam.as_ref()) {
             // while a ring is dragged only that ring is drawn
-            (Some(pv), Some((c, gt))) => shape(c, gt, pv, rotate, k, frame, only.or(Some(3))).map(|mut s| {
+            (Some(pv), Some((c, gt))) => shape(c, gt, pv, rotate, k, frame, only.or(Some(3)), axes).map(|mut s| {
                 clear_z(world, &mut s, c, gt, k);
                 s
             }),
@@ -687,8 +751,9 @@ pub fn update(world: &mut World) {
     let on = matches!(tool, Tool::Select | Tool::Move | Tool::Rotate);
     let frame = if rotate { ring_frame(world) } else { RingFrame::YawOnly };
     let pv = on.then(|| if rotate { rotate_pivot(world) } else { pivot(world) }).flatten();
+    let axes = if on && !rotate { move_axes(world) } else { WORLD_AXES };
     let s = match (pv, cam.as_ref()) {
-        (Some(pv), Some((c, gt))) => shape(c, gt, pv, rotate, k, frame, None).map(|mut s| {
+        (Some(pv), Some((c, gt))) => shape(c, gt, pv, rotate, k, frame, None, axes).map(|mut s| {
             if crate::brushes::handle_pivot(world).is_none() {
                 clear_z(world, &mut s, c, gt, k);
             }
@@ -856,9 +921,11 @@ fn start(world: &mut World, part: Part, ray: Ray3d, ids: Option<Vec<u64>>, at: O
         .as_ref()
         .map(|s| (s.basis, s.centre))
         .unwrap_or_else(|| (ring_basis(if ring_of(part).is_some() { ring_frame(world) } else { RingFrame::YawOnly }), Vec2::ZERO));
+    let axes = if ring_of(part).is_some() { WORLD_AXES } else { world.resource::<UiState>().hd.shape.as_ref().map_or_else(|| move_axes(world), |s| s.axes) };
     let mut d = Drag {
         part,
         pivot,
+        axes,
         target,
         anchor: pivot,
         s0: 0.0,
@@ -881,7 +948,9 @@ fn start(world: &mut World, part: Part, ray: Ray3d, ids: Option<Vec<u64>>, at: O
         alt_from_press: false,
         free: Vec3::ZERO,
         exact: None,
+        start_box: None,
     };
+    d.start_box = start_box(world, &d);
     if matches!(part, Part::Centre | Part::Body) && matches!(d.target, Target::Ents(_)) {
         d.copy = alt_at_press;
         let k = world.resource::<ButtonInput<KeyCode>>();
@@ -891,9 +960,9 @@ fn start(world: &mut World, part: Part, ray: Ray3d, ids: Option<Vec<u64>>, at: O
         Part::Z if drawn_z || axis_param(ray, pivot, Vec3::Y).is_none() => d.by_px = at.map(|p| (p, unit, zdir)),
         Part::X | Part::Y | Part::Z => {
             let i = AXES.iter().position(|a| *a == part).unwrap();
-            d.s0 = axis_param(ray, pivot, axis(i)).unwrap_or(0.0);
+            d.s0 = axis_param(ray, pivot, d.axes[i]).unwrap_or(0.0);
         }
-        Part::XY | Part::XZ | Part::YZ => d.anchor = ray_plane(ray, pivot, plane_normal(part)).unwrap_or(pivot),
+        Part::XY | Part::XZ | Part::YZ => d.anchor = ray_plane(ray, pivot, plane_normal(part, &d.axes)).unwrap_or(pivot),
         // a level plane through the thing, not the ground behind it: at a grazing view the ground
         // hit runs off by hundreds of units per pixel
         Part::Centre | Part::Body => {
@@ -969,17 +1038,37 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
         }
         Part::X | Part::Y | Part::Z => {
             let i = AXES.iter().position(|a| *a == d.part).unwrap();
-            if let Some(s) = axis_param(ray, d.pivot, axis(i)) {
+            let ax = d.axes[i];
+            if let Some(s) = axis_param(ray, d.pivot, ax) {
                 let mut v = s - d.s0;
-                d.free = axis(i) * v;
+                d.free = ax * v;
                 if snap_on {
-                    v = on_grid(abs, d.pivot.dot(axis(i)), v, grid);
+                    v = on_grid(abs, d.pivot.dot(ax), v, grid);
+                } else if !abs && turned(&d.axes) {
+                    v = v.round();
                 }
-                d.t = axis(i) * v;
+                d.t = ax * v;
+            }
+        }
+        Part::XY | Part::XZ | Part::YZ if off_world(&d) => {
+            // along the selection's own axes: each of the two is stepped by itself
+            if let Some(h) = ray_plane(ray, d.pivot, plane_normal(d.part, &d.axes)) {
+                let t = h - d.anchor;
+                d.free = t;
+                let (i, j) = PLANES.iter().find(|p| p.0 == d.part).map(|p| (p.1, p.2)).unwrap();
+                let (a, b) = (d.axes[i], d.axes[j]);
+                let (mut u, mut v) = (t.dot(a), t.dot(b));
+                if snap_on {
+                    u = on_grid(abs, d.pivot.dot(a), u, grid);
+                    v = on_grid(abs, d.pivot.dot(b), v, grid);
+                } else if !abs {
+                    (u, v) = (u.round(), v.round());
+                }
+                d.t = a * u + b * v;
             }
         }
         Part::XY | Part::XZ | Part::YZ => {
-            if let Some(h) = ray_plane(ray, d.pivot, plane_normal(d.part)) {
+            if let Some(h) = ray_plane(ray, d.pivot, plane_normal(d.part, &d.axes)) {
                 let mut t = h - d.anchor;
                 match d.part {
                     Part::XY => t.y = 0.0,
@@ -1074,7 +1163,7 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
         }
     }
     // blocks stay on whole units without snapping too: the drop rounds there, the preview shows it already
-    if !snap_on && matches!(d.target, Target::Brushes) && ring_of(d.part).is_none() {
+    if !snap_on && matches!(d.target, Target::Brushes) && ring_of(d.part).is_none() && !off_world(&d) {
         d.t = d.t.round();
     }
     stick_carried(world, &mut d, ctrl, shift);
@@ -1170,6 +1259,17 @@ fn kit_snap(world: &World, d: &Drag, yaw: f32) -> Option<crate::kit::Hit> {
 /// met with no gap.
 fn stick_carried(world: &mut World, d: &mut Drag, ctrl: bool, shift: bool) {
     crate::stick::set_move(None);
+    // along turned arrows the move is off the world's axes: it goes as it is, the drop must not round it
+    // to whole units on each world axis, and the neighbours' faces below are looked for along the world's
+    if off_world(d) {
+        crate::stick::clear();
+        if matches!(d.target, Target::Brushes) {
+            let s = to_source(d.t);
+            d.exact = Some(s.map(|v| v as f64));
+            crate::stick::set_move(Some(s.map(|v| v as f64)));
+        }
+        return;
+    }
     // Shift keeps a carry on one ground axis: only that one may be pulled to a neighbour
     let one = if d.free.x.abs() >= d.free.z.abs() { &[0][..] } else { &[1][..] };
     let axes: &[usize] = match d.part {
@@ -1551,6 +1651,7 @@ pub fn paint(ctx: &egui::Context, h: &mut Handles, zoom: f32, view: egui::Rect) 
         let r = egui::Rect::from_min_size(at, galley.size()).expand2(egui::vec2(8.0, 4.0));
         theme::over_view_box(&painter, r, 5.0);
         painter.galley(at, galley, theme::TEXT);
+        theme::mark(ctx, "handles:readout", r);
     }
 }
 
@@ -1606,6 +1707,7 @@ mod tests {
             pivot: Vec3::ZERO,
             centre: c,
             tips: [Some(c + Vec2::X * ARM), Some(c - Vec2::Y * ARM), Some(c + Vec2::new(-0.3, 0.3) * ARM)],
+            axes: WORLD_AXES,
             planes: [Some(sq(Vec2::X, -Vec2::Y)), None, None],
             rings: Default::default(),
             basis: ring_basis(RingFrame::YawOnly),
@@ -1760,10 +1862,6 @@ mod tests {
             saved_revision: 0,
             touched: std::collections::HashSet::new(),
             found: std::collections::HashMap::new(),
-            unrecorded: None,
-            forget: Vec::new(),
-            recorded: std::collections::HashSet::new(),
-            opened_recorded: None,
         });
         world.insert_resource(crate::AppPaths(crate::scene::default_paths()));
         world.insert_resource(Settings::default());

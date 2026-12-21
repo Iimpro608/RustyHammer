@@ -18,7 +18,9 @@ use crate::icons::{self, Icon, IconSet};
 use crate::scene::{self, to_source};
 use crate::settings::Settings;
 use crate::work::{self, Finder, Problems, Trouble};
-use crate::{MainCam, Places};
+use crate::MainCam;
+
+pub type ArrangeKey = (Cmd, u64, usize, usize, Option<u64>, Option<u64>);
 
 pub enum CtxTarget {
     Things,
@@ -98,8 +100,6 @@ pub struct ExtraUi {
     pub ortho: ortho::Views,
     /// Turn and size of the next placed copy when placement varies.
     pub jitter: (f32, f32),
-    pub finder_sig: (usize, u64),
-    pub finder_sites: Vec<(String, usize)>,
     pub scan_seen: Option<(u64, Instant)>,
     pub light_edit: Option<(u64, [u8; 3])>,
     /// Brushes selected last frame, to open the card when a brush selection starts.
@@ -116,6 +116,10 @@ pub struct ExtraUi {
     pub menu_keys: Vec<(String, String)>,
     /// The problem whose fix is under the mouse, previewed in the 3D view.
     pub problem_hover: Option<(u64, Trouble)>,
+    /// The «Расставить» item under the mouse this frame, and the lines it shows in the 3D view (Bevy) with the
+    /// colour of its axis; kept for the item, the map's revision and the selection they were found for.
+    pub arrange_hover: Option<Cmd>,
+    pub arrange_lines: Option<(ArrangeKey, Vec<(Vec3, Vec3)>, usize)>,
     /// What the view switches on the top bar showed this frame, for the `ui` report.
     pub viewbar: serde_json::Value,
 }
@@ -278,6 +282,11 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         Cmd::ViewTop => u.extra.ortho.toggle(ortho::Axis::Top),
         Cmd::ViewFront => u.extra.ortho.toggle(ortho::Axis::Front),
         Cmd::ViewSide => u.extra.ortho.toggle(ortho::Axis::Side),
+        Cmd::ViewLayout => {
+            drop(u);
+            let mut s = world.resource_mut::<crate::settings::Settings>();
+            s.view_layout = if s.view_layout == "3d" { s.view_layout_split.clone() } else { "3d".into() };
+        }
         Cmd::TerrainImage => {
             drop(u);
             let mut h = world.resource_mut::<crate::heightmap::HeightmapState>();
@@ -288,6 +297,10 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         Cmd::TerrainNew => {
             drop(u);
             world.resource_mut::<Actions>().push(crate::actions::Action::Disp(crate::disp_make::DispReq { op: "draw".into(), on: Some(true), ..Default::default() }));
+        }
+        Cmd::WallPaint => {
+            drop(u);
+            crate::wallpaint::command(world);
         }
         Cmd::WaterPoints | Cmd::FlatPoints | Cmd::FencePoints | Cmd::RoadPoints => {
             let what = match c {
@@ -323,6 +336,16 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
             let mut s = world.resource_mut::<Settings>();
             s.ground_grid = !s.ground_grid;
         }
+        Cmd::WorkGrid => {
+            drop(u);
+            let mut s = world.resource_mut::<Settings>();
+            s.work_grid = !s.work_grid;
+        }
+        Cmd::BlockSizes => {
+            drop(u);
+            let mut s = world.resource_mut::<Settings>();
+            s.block_sizes = !s.block_sizes;
+        }
         Cmd::Markers => {
             drop(u);
             let mut s = world.resource_mut::<Settings>();
@@ -346,11 +369,33 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
     true
 }
 
+/// The lines of the «Расставить» item under the mouse, found again only when the item, the map or the selection
+/// changes.
+fn arrange_guides(world: &mut World) {
+    let Some(c) = world.resource_mut::<UiState>().extra.arrange_hover.take() else {
+        world.resource_mut::<UiState>().extra.arrange_lines = None;
+        return;
+    };
+    let key: ArrangeKey = {
+        let b = world.get_resource::<crate::brushes::BrushSel>();
+        let s = world.resource::<Selection>();
+        (c, world.resource::<Editor>().revision, b.map_or(0, |b| b.ids.len()), s.ids.len(), b.and_then(|b| b.ids.first().copied()), s.ids.iter().next().copied())
+    };
+    if world.resource::<UiState>().extra.arrange_lines.as_ref().is_some_and(|l| l.0 == key) {
+        return;
+    }
+    let op = cmds::def(c).id.trim_start_matches("sel.");
+    let k = crate::arrange::Op::parse(op).map_or(0, |o| o.axis());
+    let lines = crate::arrange::preview(world, op).into_iter().map(|(a, b)| (Vec3::from_array(scene::to_bevy(a)), Vec3::from_array(scene::to_bevy(b)))).collect();
+    world.resource_mut::<UiState>().extra.arrange_lines = Some((key, lines, k));
+}
+
 /// Runs the frame's commands, opens a requested context menu and keeps the caches of the windows fresh.
 pub fn run_cmds(world: &mut World) {
     if world.get_resource::<UiState>().is_none() {
         return;
     }
+    arrange_guides(world);
     let list = std::mem::take(&mut world.resource_mut::<UiState>().extra.cmds);
     for c in list {
         if crate::collab::client::viewer_cmd(world, c) {
@@ -364,7 +409,12 @@ pub fn run_cmds(world: &mut World) {
                 cmds::Need::SelProp => "сначала выберите модель",
                 _ => "карта ещё грузится",
             };
-            let msg = format!("{}: {need}", cmds::def(c).label);
+            let held_by = if matches!(c, cmds::Cmd::Copy) { crate::collab::client::refused_names(world) } else { Vec::new() };
+            let msg = if held_by.is_empty() {
+                format!("{}: {need}", cmds::def(c).label)
+            } else {
+                format!("Нечего копировать: ничего не выбрано. Вещь, которую сейчас держит {}, тоже можно скопировать: выберите её снова", held_by.join(", "))
+            };
             world.resource_mut::<Actions>().last_ui = Some(msg.clone());
             // the same refusal twice in a row shows again
             world.resource_mut::<UiState>().toast = Some((msg, Instant::now()));
@@ -412,18 +462,6 @@ pub fn run_cmds(world: &mut World) {
     if stats_open && stale {
         let s = work::stats(world);
         world.resource_mut::<UiState>().extra.stats = Some(s);
-    }
-    // the finder's sites
-    let sig = {
-        let f = world.resource::<Finder>();
-        (f.ids.len(), f.ids.first().copied().unwrap_or(0) ^ f.ids.last().copied().unwrap_or(0))
-    };
-    if world.resource::<UiState>().extra.finder_sig != sig {
-        let ids = world.resource::<Finder>().ids.clone();
-        let sites = work::site_counts(world, &ids);
-        let mut u = world.resource_mut::<UiState>();
-        u.extra.finder_sig = sig;
-        u.extra.finder_sites = sites;
     }
     // problems follow the edits, once the edits pause
     let want = world.resource::<UiState>().extra.problems_open || world.resource::<Settings>().problem_marks;
@@ -597,7 +635,6 @@ pub struct Cx<'a> {
     pub settings: &'a mut Settings,
     pub finder: &'a Finder,
     pub problems: &'a Problems,
-    pub places: &'a Places,
     pub clip: bool,
     pub groups: &'a crate::tools::Groups,
     pub brush: Option<&'a crate::brushes::BrushView>,
@@ -913,7 +950,11 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                     ui.painter().text(r.right_center() - vec2(8.0, 0.0), egui::Align2::RIGHT_CENTER, "›", egui::FontId::proportional(14.0), TEXT_FAINT);
                     theme::mark(ui.ctx(), "ctx:Поставить сюда…", r);
                     if item(ui, icons, Some(Icon::Paste), "Вставить сюда", &keycap::menu(Cmd::Paste), cx.clip) {
-                        push.push(Action::Paste { pos: Some(s) });
+                        push.push(Action::Paste { pos: Some(s), in_place: false });
+                        close = true;
+                    }
+                    if item(ui, icons, Some(Icon::PastePlace), "Вставить на прежнее место", &keycap::menu(Cmd::PastePlace), cx.clip) {
+                        push.push(Action::Paste { pos: None, in_place: true });
                         close = true;
                     }
                     if item(ui, icons, Some(Icon::Move), "Перенести выбранное сюда", "", has_sel) {
@@ -1112,7 +1153,7 @@ pub fn float_bar(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: &Camera
                     }
                     _ => {}
                 }
-                arrange_menu(ui, cx.sel.ids.len(), &mut out);
+                arrange_menu(ui, cx.sel.ids.len(), &mut out, &mut u.extra.arrange_hover);
                 b(ui, Cmd::Delete, false, &mut out);
             });
         });
@@ -1128,11 +1169,11 @@ pub fn float_bar(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: &Camera
 }
 
 /// «Расставить» on the bars over a selection: mirror, line up, space out. Each is a command of the search too.
-fn arrange_menu(ui: &mut egui::Ui, n: usize, out: &mut Vec<Cmd>) {
+fn arrange_menu(ui: &mut egui::Ui, n: usize, out: &mut Vec<Cmd>, hover: &mut Option<Cmd>) {
     let m = ui.menu_button("Расставить", |ui| {
         ui.set_min_width(330.0);
-        ui.label(theme::faint(crate::cmds::fill("X — красная стрелка у выбранного в окне, Y — зелёная. Всё одним шагом: {key:edit.undo} вернёт.")));
-        let row = |ui: &mut egui::Ui, title: &str, need: usize, items: &[(Cmd, &str)], out: &mut Vec<Cmd>| {
+        ui.label(theme::faint(crate::cmds::fill("X — красная стрелка у выбранного в окне, Y — зелёная. Наведите на действие — в окне видна линия, к которой всё встанет. Всё одним шагом: {key:edit.undo} вернёт.")));
+        let mut row = |ui: &mut egui::Ui, title: &str, need: usize, items: &[(Cmd, &str)], out: &mut Vec<Cmd>| {
             ui.horizontal(|ui| {
                 ui.add_sized([118.0, 20.0], egui::Label::new(theme::dim(title)));
                 for (c, short) in items {
@@ -1140,6 +1181,9 @@ fn arrange_menu(ui: &mut egui::Ui, n: usize, out: &mut Vec<Cmd>) {
                     let tip = if ok { cmds::def(*c).label.to_string() } else { format!("{} — выберите хотя бы {need}", cmds::def(*c).label) };
                     let r = ui.add_enabled(ok, egui::Button::new(*short)).on_hover_text(&tip).on_disabled_hover_text(&tip);
                     theme::mark(ui.ctx(), format!("arrange:{}", cmds::def(*c).id), r.rect);
+                    if ok && r.hovered() {
+                        *hover = Some(*c);
+                    }
                     if r.clicked() {
                         out.push(*c);
                         ui.close();
@@ -1189,7 +1233,7 @@ pub fn brush_bar(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: &Camera
                 if r.clicked() {
                     out.push(Cmd::ToolFaces);
                 }
-                arrange_menu(ui, v.count, &mut out);
+                arrange_menu(ui, v.count, &mut out, &mut u.extra.arrange_hover);
                 let n = v.carried_things();
                 if n > 0 || !v.take_along {
                     let label = if v.take_along { format!("с вещами внутри: {n}") } else { "без вещей внутри".to_string() };
@@ -1339,13 +1383,9 @@ pub fn finder_bar(ctx: &egui::Context, u: &mut UiState, f: &Finder, actions: &mu
                     close = true;
                 }
             });
-            if !u.extra.finder_sites.is_empty() {
-                let txt = u.extra.finder_sites.iter().take(6).map(|(n, c)| format!("{n} {c}")).collect::<Vec<_>>().join(" · ");
-                ui.label(theme::faint(txt));
-            }
         });
     });
-    let none = || Action::Where { ids: None, model: None, class: None, step: None, select_all: false, clear: false, exact: false, tag: None, site: None, layer: None, expr: None };
+    let none = || Action::Where { ids: None, model: None, class: None, step: None, select_all: false, clear: false, exact: false, tag: None, layer: None, expr: None };
     if let Some(st) = step {
         // the camera flies off; a «what is here» list would point at the old spot
         u.overlay.pick = None;
@@ -1752,7 +1792,7 @@ pub fn problems_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, bu: &m
             });
         }
         ui.collapsing("Как проверяется", |ui| {
-            ui.label(theme::faint("Висит — низ выше земли под серединой больше чем на 12 ед. и под ним ничего нет; лампы, флаги, верёвки и подобное висеть могут. Утонула — в земле больше 60 % высоты (камни, пни и корни — больше 95 %); проверяются только ваши вещи: генератор закапывает камни и руины нарочно. Двойник — та же модель ближе 2 ед. За краем — дальше 512 ед. от блоков карты."));
+            ui.label(theme::faint("Висит — низ выше земли под серединой больше чем на 12 ед. и под ним ничего нет; лампы, флаги, верёвки и подобное висеть могут. Утонула — в земле больше 60 % высоты (камни, пни и корни — больше 95 %); проверяются только ваши вещи. Двойник — та же модель ближе 2 ед. За краем — дальше 512 ед. от блоков карты."));
         });
     });
     if hover.is_some() {
@@ -1811,7 +1851,7 @@ pub fn stats_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
     }
     let mut open = true;
     let mut find: Option<Action> = None;
-    let where_q = |ids: Option<Vec<u64>>, model: Option<String>, class: Option<String>, tag: Option<String>, site: Option<String>, layer: Option<String>, expr: Option<String>| Action::Where {
+    let where_q = |ids: Option<Vec<u64>>, model: Option<String>, class: Option<String>, tag: Option<String>, layer: Option<String>, expr: Option<String>| Action::Where {
         ids,
         model,
         class,
@@ -1820,7 +1860,6 @@ pub fn stats_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
         clear: false,
         exact: false,
         tag,
-        site,
         layer,
         expr,
     };
@@ -1829,9 +1868,9 @@ pub fn stats_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
             ui.spinner();
             return;
         };
-        ui.label(format!("Всего вещей: {} · от генератора {} · моих: добавлено {}, изменено {}, удалено {}", st.total, st.generated, st.added, st.changed, st.removed));
+        ui.label(format!("Всего вещей: {} · из файла {} · моих: добавлено {}, изменено {}, удалено {}", st.total, st.generated, st.added, st.changed, st.removed));
         ui.horizontal(|ui| {
-            for (k, t) in ["По видам", "По моделям", "По меткам", "По местам", "Мои правки"].iter().enumerate() {
+            for (k, t) in ["По видам", "По моделям", "По меткам", "Мои правки"].iter().enumerate() {
                 let r = ui.selectable_label(u.extra.stats_tab == k, *t);
                 theme::mark(ui.ctx(), format!("stats:tab:{k}"), r.rect);
                 if r.clicked() {
@@ -1859,7 +1898,7 @@ pub fn stats_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
             0 => {
                 for (l, n) in &st.by_layer {
                     if row(ui, l.label(), *n, None) {
-                        find = Some(where_q(None, None, None, None, None, Some(l.code().to_string()), None));
+                        find = Some(where_q(None, None, None, None, Some(l.code().to_string()), None));
                     }
                 }
             }
@@ -1881,8 +1920,8 @@ pub fn stats_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                     let extra = (*m > 0).then(|| format!("моих {m}"));
                     if row(ui, title, *n, extra) {
                         find = Some(match k.strip_prefix("class:") {
-                            Some(c) => where_q(None, None, Some(c.to_string()), None, None, None, None),
-                            None => where_q(None, Some(k.clone()), None, None, None, None, None),
+                            Some(c) => where_q(None, None, Some(c.to_string()), None, None, None),
+                            None => where_q(None, Some(k.clone()), None, None, None, None),
                         });
                     }
                 }
@@ -1893,24 +1932,16 @@ pub fn stats_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                 }
                 for (t, n) in &st.by_tag {
                     if row(ui, &crate::tagger::label(t), *n, None) {
-                        find = Some(where_q(None, None, None, Some(t.clone()), None, None, None));
+                        find = Some(where_q(None, None, None, Some(t.clone()), None, None));
                     }
                 }
-            }
-            3 => {
-                for (s, n) in &st.by_site {
-                    if row(ui, s, *n, None) {
-                        find = Some(where_q(None, None, None, None, Some(s.clone()), None, None));
-                    }
-                }
-                ui.label(theme::faint("Место — ближайшее из списка мест в пределах 3200 ед."));
             }
             _ => {
                 if row(ui, "Добавлено или изменено мной", st.added + st.changed, None) {
-                    find = Some(where_q(None, None, None, None, None, None, Some("mine=true".into())));
+                    find = Some(where_q(None, None, None, None, None, Some("mine=true".into())));
                 }
-                if row(ui, "От генератора, не тронуто", st.total - st.added - st.changed, None) {
-                    find = Some(where_q(None, None, None, None, None, None, Some("mine=false".into())));
+                if row(ui, "Как было в файле, не тронуто", st.total - st.added - st.changed, None) {
+                    find = Some(where_q(None, None, None, None, None, Some("mine=false".into())));
                 }
                 ui.label(theme::faint(format!("Удалено мной: {} — их на карте уже нет", st.removed)));
                 if !st.built.is_empty() {

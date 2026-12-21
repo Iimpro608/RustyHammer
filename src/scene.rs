@@ -159,6 +159,10 @@ pub struct MatCpu {
     pub motion: [f32; 3],
     /// An animated picture: frames stacked in its texture, and frames a second; [1, 0] = still.
     pub anim: [f32; 2],
+    /// See-through glass ([`material::MatDesc::glass`]): drawn with a least opacity and a reflection.
+    pub glass: bool,
+    /// Texture key (ends in [`LINEAR`]) of the blend's `$blendmodulatetexture` and its `$blendmasktransform`.
+    pub blendmod: Option<(String, [f32; 6])>,
 }
 
 /// Marks a texture key whose data is not colour: the same file is uploaded without the sRGB curve.
@@ -339,8 +343,13 @@ pub struct Stats {
     pub world_tris: usize,
 }
 
-/// Brush faces of one material in one 4096-unit cell; displacements in cells of their own.
-pub type ChunkKey = (String, i32, i32, bool);
+/// Material, spatial cell in Source axes and displacement flag. Keep whole faces together:
+/// actual mesh bounds, not the cell boundaries, decide whether a piece is visible.
+pub type ChunkKey = (String, [i32; 3], bool);
+
+fn render_cell(p: [f64; 3]) -> [i32; 3] {
+    p.map(|v| (v / 2048.0).floor() as i32)
+}
 
 #[derive(Default, Clone)]
 pub struct Acc {
@@ -424,8 +433,8 @@ pub fn mesh_solid(solid: &source_vmf::prelude::Solid, ctx: &BrushCtx, out: &mut 
                 continue;
             };
             n.disp += 1;
-            let c = cell_of(d.flat[d.flat.len() / 2]);
-            let acc = out.entry((mname.clone(), c.0, c.1, true)).or_default();
+            let c = render_cell(d.pos[d.pos.len() / 2]);
+            let acc = out.entry((mname.clone(), c, true)).or_default();
             let base = acc.pos.len() as u32;
             let mut normals = vec![[0.0f64; 3]; d.pos.len()];
             for t in &d.tris {
@@ -451,8 +460,8 @@ pub fn mesh_solid(solid: &source_vmf::prelude::Solid, ctx: &BrushCtx, out: &mut 
             n.faces += 1;
             let ctr = f.verts.iter().fold([0.0; 3], |a, v| [a[0] + v[0], a[1] + v[1], a[2] + v[2]]);
             let k = f.verts.len() as f64;
-            let c = cell_of([ctr[0] / k, ctr[1] / k, 0.0]);
-            let acc = out.entry((mname.clone(), c.0, c.1, false)).or_default();
+            let c = render_cell(ctr.map(|v| v / k));
+            let acc = out.entry((mname.clone(), c, false)).or_default();
             let base = acc.pos.len() as u32;
             for v in &f.verts {
                 acc.pos.push(to_bevy(*v));
@@ -757,8 +766,12 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
     let mut spawn: Option<(usize, [f32; 3], [f32; 3])> = None;
     let mut model_set: HashSet<String> = HashSet::new();
     let mut static_users: HashSet<String> = HashSet::new();
+    let mut brush_mats: HashSet<String> = HashSet::new();
     for (_, e) in doc.points() {
         let class = e.class().to_ascii_lowercase();
+        if let Some(m) = crate::decal::material(e) {
+            brush_mats.insert(normalize(m));
+        }
         if let Some(rank) = SPAWN_CLASSES.iter().position(|c| *c == class) {
             if spawn.is_none_or(|s| rank < s.0) {
                 if let Some(o) = e.vec3("origin") {
@@ -778,7 +791,6 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
     let mut model_paths: Vec<String> = model_set.into_iter().collect();
     model_paths.sort();
 
-    let mut brush_mats: HashSet<String> = HashSet::new();
     for s in &solids {
         for side in &s.sides {
             brush_mats.insert(normalize(&side.material));
@@ -852,7 +864,7 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
         pieces.extend(p.pieces);
     }
     {
-        let mut disp: Vec<&mut Acc> = pieces.iter_mut().flat_map(|(_, v)| v.iter_mut().filter(|(k, _)| k.3).map(|(_, a)| a)).collect();
+        let mut disp: Vec<&mut Acc> = pieces.iter_mut().flat_map(|(_, v)| v.iter_mut().filter(|(k, _)| k.2).map(|(_, a)| a)).collect();
         weld_disp_normals(&mut disp, None);
     }
     for (_, v) in &pieces {
@@ -881,13 +893,13 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
         if !blend && crate::layers::of_world(&k.0) != crate::layers::Layer::Helpers {
             for t in a.idx.chunks_exact(3) {
                 let tri = [Vec3::from_array(a.pos[t[0] as usize]), Vec3::from_array(a.pos[t[1] as usize]), Vec3::from_array(a.pos[t[2] as usize])];
-                if k.3 {
+                if k.2 {
                     static_tris.push(tri);
                 }
                 world_tris.push(tri);
             }
         }
-        let disp = k.3;
+        let disp = k.2;
         world.push((a.into_mesh(disp), k));
     }
     let world_bvh = Arc::new(Bvh::new(world_tris));
@@ -1038,8 +1050,9 @@ pub fn build_assets(
         let bump = d.bump.as_ref().map(|b| bump_key(b, *own));
         let envmap_mask = d.envmap_mask.as_ref().map(|m| bump_key(m, *own));
         let detail = d.detail.as_ref().map(|x| format!("{}{LINEAR}", x.0));
+        let blendmod = d.blendmod.as_ref().map(|x| format!("{x}{LINEAR}"));
         let base = base_key(d);
-        for b in [base.as_ref(), d.base2.as_ref(), bump.as_ref(), envmap_mask.as_ref(), detail.as_ref()].into_iter().flatten() {
+        for b in [base.as_ref(), d.base2.as_ref(), bump.as_ref(), envmap_mask.as_ref(), detail.as_ref(), blendmod.as_ref()].into_iter().flatten() {
             if !have_tex.contains(b) {
                 tex_paths.insert(b.clone());
             }
@@ -1143,6 +1156,7 @@ pub fn build_assets(
             mask => (d.shine, mask),
         };
         let detail = d.detail.clone().map(|(p, s, f)| (format!("{p}{LINEAR}"), s, f)).filter(|x| tex_ok.contains(&x.0));
+        let blendmod = d.blendmod.as_ref().map(|p| format!("{p}{LINEAR}")).filter(|k| tex2.is_some() && tex_ok.contains(k)).map(|k| (k, d.xfm.unwrap_or(IDENT)));
         out.materials.push((
             name.clone(),
             MatCpu {
@@ -1167,6 +1181,8 @@ pub fn build_assets(
                     (Some(b), Some(fps)) => [strip_frames.get(b).copied().or_else(|| vfs.read(tex_file(b)).map(|x| texture::frame_count(&x))).unwrap_or(1) as f32, fps],
                     _ => [1.0, 0.0],
                 },
+                glass: d.glass,
+                blendmod,
             },
         ));
     }
@@ -1298,45 +1314,37 @@ pub fn cube_mesh(h: f32) -> MeshCpu {
 }
 
 pub struct Paths {
-    pub wf: PathBuf,
     pub vmf: PathBuf,
     pub mount_cfg: PathBuf,
     pub gmod: PathBuf,
     pub python: PathBuf,
-    pub edits_py: PathBuf,
-    pub edit_dir: PathBuf,
+    /// The Hammer palette scripts the model catalogue is exported with.
+    pub palette_tools: PathBuf,
+    /// Prefix of the per-map state files (bookmarks, autosaves); changing it orphans what users have.
     pub map_name: String,
-    pub shots_json: PathBuf,
-}
-
-impl Paths {
-    pub fn edit_vmf(&self) -> PathBuf {
-        self.edit_dir.join(format!("{}.vmf", self.map_name))
-    }
 }
 
 pub fn default_paths() -> Paths {
-    let wf = PathBuf::from("C:/Users/user/Desktop/gmod-server/maps_src/widows_field");
-    let hb = wf.join("build_hammer");
-    let edit_dir = std::env::var_os("WF_EDIT_DIR").map(PathBuf::from).unwrap_or_else(|| hb.join("edit"));
-    let map_name = "rp_widowsfield_a1".to_string();
+    let hb = PathBuf::from("C:/Users/user/Desktop/gmod-server/maps_src/widows_field/build_hammer");
     Paths {
-        vmf: edit_dir.join(format!("{map_name}.vmf")),
+        vmf: PathBuf::new(),
         mount_cfg: hb.join("hammer_game/cfg/mount.cfg"),
         gmod: PathBuf::from("C:/Program Files (x86)/Steam/steamapps/common/GarrysMod"),
-        // the Widows Field machine's Python; anywhere else whatever `python` the system finds
         python: Some(PathBuf::from("C:/Users/user/AppData/Local/Microsoft/WindowsApps/python.exe")).filter(|p| p.is_file()).unwrap_or_else(|| PathBuf::from("python")),
-        edits_py: std::env::var_os("WF_EDITS_PY").map(PathBuf::from).unwrap_or_else(|| hb.join("tools/edits.py")),
-        shots_json: wf.join("build/shots.json"),
-        edit_dir,
-        map_name,
-        wf,
+        palette_tools: hb.join("tools"),
+        map_name: "rp_widowsfield_a1".to_string(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn world_cells_separate_floors_and_negative_coordinates() {
+        assert_eq!(render_cell([-0.01, 2048.0, -8192.0]), [-1, 1, -4]);
+        assert_ne!(render_cell([16.0, 32.0, 70.0]), render_cell([16.0, 32.0, -8100.0]));
+    }
 
     fn square(pos: Vec<[f32; 3]>, fan: Vec<[f32; 3]>) -> Acc {
         let nrm = fan.iter().map(|f| {

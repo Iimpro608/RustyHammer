@@ -110,6 +110,28 @@ impl Bvh {
         let b = e.ray(o, d, a.map_or(max_t, |h| h.t), None);
         b.or(a)
     }
+
+    /// [`Self::ray`] with the tag of the triangle hit: 0 for an untagged one or the patch's extra triangles.
+    pub fn ray_tag(&self, o: Vec3, d: Vec3, max_t: f32) -> Option<(Hit, u64)> {
+        let skip = (!self.skip.is_empty() && !self.core.ids.is_empty()).then_some(self.skip.as_ref());
+        let a = self.core.ray_at(o, d, max_t, skip).map(|(h, i)| (h, self.core.ids.get(i).copied().unwrap_or(0)));
+        let Some(e) = &self.extra else { return a };
+        let b = e.ray_at(o, d, a.map_or(max_t, |h| h.0.t), None).map(|(h, _)| (h, 0));
+        b.or(a)
+    }
+
+    /// Every hit along `o + t * d` with `t` in `(0, max_t)`, unsorted, with the triangle's tag.
+    pub fn ray_all_tag(&self, o: Vec3, d: Vec3, max_t: f32, out: &mut Vec<(Hit, u64)>) {
+        let skip = (!self.skip.is_empty() && !self.core.ids.is_empty()).then_some(self.skip.as_ref());
+        self.core.ray_all(o, d, max_t, skip, out);
+        if let Some(e) = &self.extra {
+            let n = out.len();
+            e.ray_all(o, d, max_t, None, out);
+            for h in &mut out[n..] {
+                h.1 = 0;
+            }
+        }
+    }
 }
 
 impl Core {
@@ -179,11 +201,16 @@ impl Core {
     }
 
     fn ray(&self, o: Vec3, d: Vec3, max_t: f32, skip: Option<&HashSet<u64>>) -> Option<Hit> {
+        self.ray_at(o, d, max_t, skip).map(|h| h.0)
+    }
+
+    /// The closest hit and the index of its triangle.
+    fn ray_at(&self, o: Vec3, d: Vec3, max_t: f32, skip: Option<&HashSet<u64>>) -> Option<(Hit, usize)> {
         if self.nodes.is_empty() {
             return None;
         }
         let inv = Vec3::new(1.0 / d.x, 1.0 / d.y, 1.0 / d.z);
-        let mut best: Option<Hit> = None;
+        let mut best: Option<(Hit, usize)> = None;
         let mut best_t = max_t;
         let mut stack = [0u32; 64];
         let mut sp = 1;
@@ -204,7 +231,7 @@ impl Core {
                         if t < best_t && t > 1e-4 {
                             best_t = t;
                             let nrm = (tri[1] - tri[0]).cross(tri[2] - tri[0]).normalize_or_zero();
-                            best = Some(Hit { t, normal: if nrm.dot(d) > 0.0 { -nrm } else { nrm }, along: nrm.dot(d) > 0.0 });
+                            best = Some((Hit { t, normal: if nrm.dot(d) > 0.0 { -nrm } else { nrm }, along: nrm.dot(d) > 0.0 }, i));
                         }
                     }
                 }
@@ -215,6 +242,88 @@ impl Core {
             }
         }
         best
+    }
+
+    fn ray_all(&self, o: Vec3, d: Vec3, max_t: f32, skip: Option<&HashSet<u64>>, out: &mut Vec<(Hit, u64)>) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let inv = Vec3::new(1.0 / d.x, 1.0 / d.y, 1.0 / d.z);
+        let mut stack = vec![0u32];
+        while let Some(ni) = stack.pop() {
+            let n = self.nodes[ni as usize];
+            match slab(o, inv, n.min, n.max) {
+                Some(t0) if t0 < max_t => {}
+                _ => continue,
+            }
+            if n.count == 0 {
+                stack.push(n.start);
+                stack.push(n.start + 1);
+                continue;
+            }
+            for i in n.start as usize..(n.start + n.count) as usize {
+                if skip.is_some_and(|s| s.contains(&self.ids[i])) {
+                    continue;
+                }
+                let tri = &self.tris[i];
+                if let Some(t) = tri_hit(o, d, tri).filter(|t| *t > 1e-4 && *t < max_t) {
+                    let nrm = (tri[1] - tri[0]).cross(tri[2] - tri[0]).normalize_or_zero();
+                    let along = nrm.dot(d) > 0.0;
+                    out.push((Hit { t, normal: if along { -nrm } else { nrm }, along }, self.ids.get(i).copied().unwrap_or(0)));
+                }
+            }
+        }
+    }
+}
+
+/// Every hit of a ray on a model placed with `world_from_local`, `t` along the world ray.
+pub fn ray_model_all(bvh: &Bvh, world_from_local: &Mat4, o: Vec3, d: Vec3, max_t: f32, out: &mut Vec<Hit>) {
+    let inv = world_from_local.inverse();
+    let (lo, ld) = (inv.transform_point3(o), inv.transform_vector3(d));
+    let nm = inv.transpose();
+    let flip = world_from_local.determinant() < 0.0;
+    let mut hits = Vec::new();
+    bvh.ray_all_tag(lo, ld, max_t, &mut hits);
+    out.extend(hits.into_iter().map(|(h, _)| Hit { t: h.t, normal: nm.transform_vector3(h.normal).normalize_or_zero(), along: h.along != flip }));
+}
+
+/// Entry and exit distances of a ray through a box, entry clamped at 0; `None` when it misses.
+pub fn slab_span(o: Vec3, inv: Vec3, min: Vec3, max: Vec3) -> Option<(f32, f32)> {
+    let (mut enter, mut exit) = (f32::NEG_INFINITY, f32::INFINITY);
+    for k in 0..3 {
+        if inv[k].is_infinite() {
+            if o[k] < min[k] || o[k] > max[k] {
+                return None;
+            }
+            continue;
+        }
+        let a = (min[k] - o[k]) * inv[k];
+        let b = (max[k] - o[k]) * inv[k];
+        enter = enter.max(a.min(b));
+        exit = exit.min(a.max(b));
+    }
+    (exit >= enter && exit > 0.0).then_some((enter, exit))
+}
+
+#[cfg(test)]
+mod all_hits_tests {
+    use super::*;
+
+    #[test]
+    fn every_surface_of_a_thin_slab_is_found() {
+        // two faces 0.01 apart: stepping past the first by a fixed nudge would jump the second
+        let q = |z: f32, up: bool| {
+            let (a, b, c) = (Vec3::new(-1.0, -1.0, z), Vec3::new(1.0, -1.0, z), Vec3::new(0.0, 1.0, z));
+            if up { [a, b, c] } else { [a, c, b] }
+        };
+        let b = Bvh::new(vec![q(10.0, false), q(10.01, true)]);
+        let mut out = Vec::new();
+        b.ray_all_tag(Vec3::ZERO, Vec3::Z, 100.0, &mut out);
+        out.sort_by(|a, b| a.0.t.total_cmp(&b.0.t));
+        assert_eq!(out.len(), 2);
+        assert!((out[1].0.t - out[0].0.t - 0.01).abs() < 1e-4);
+        assert_ne!(out[0].0.along, out[1].0.along, "one going in, one coming out");
+        assert_eq!(slab_span(Vec3::ZERO, Vec3::new(1.0, f32::INFINITY, f32::INFINITY), Vec3::splat(-1.0), Vec3::splat(1.0)), Some((-1.0, 1.0)));
     }
 }
 

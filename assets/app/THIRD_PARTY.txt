@@ -446,3 +446,5 @@ zlib-rs 0.6.9 — Zlib
 zmij 1.0.23 — MIT
 zune-core 0.5.3 — MIT OR Apache-2.0 OR Zlib
 zune-jpeg 0.5.15 — MIT OR Apache-2.0 OR Zlib
+# other works shipped in assets
+assets/heads — heads made from MakeHuman system assets (makehumancommunity.org) with scripts/heads — CC0-1.0

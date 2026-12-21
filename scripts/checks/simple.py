@@ -1,7 +1,7 @@
 """Simple layout: shots and the one-minute path (place, move, turn, delete) through real input."""
 import json, math, socket, sys, time
 
-SB = 'C:/rh_sandbox'
+SB = 'C:/Users/user/AppData/Local/Temp/tmp/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad'
 SHOTS = SB + '/sb3/shots'
 sock = socket.create_connection(('127.0.0.1', int(__import__('os').environ.get('WF_PORT', 27735))))
 f = sock.makefile('rwb')

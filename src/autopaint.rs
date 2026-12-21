@@ -397,7 +397,7 @@ fn requests(world: &mut World) {
             let t = world.resource::<Terrain>();
             // the whole ground: floors only, so cave ceilings and walls keep their paint
             (0..t.patches.len())
-                .filter(|&i| if all { t.patches[i].normal[2] >= 0.5 } else { faces.contains(&(t.patches[i].solid, t.patches[i].side)) })
+                .filter(|&i| if all { t.patches[i].floor() } else { faces.contains(&(t.patches[i].solid, t.patches[i].side)) })
                 .map(|i| (i, vec![1.0; t.patches[i].pos.len()]))
                 .collect()
         };

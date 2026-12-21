@@ -1,6 +1,6 @@
 //! Every editor action, whoever asks for it: the UI, a hotkey, the command line or the control port.
 //! A request goes into [`Actions`]; [`run_actions`] carries them out in order. Actions that take time
-//! (a shot, a save that runs the owner-edits script, reopening the map) hold the queue until they finish.
+//! (a shot, reopening the map) hold the queue until they finish.
 //! A new action is a new [`Action`] variant plus one match arm in [`execute`].
 
 use std::collections::{HashSet, VecDeque};
@@ -21,9 +21,9 @@ use serde_json::{Map, Value, json};
 use crate::catalog::Catalog;
 use crate::layers::Layer;
 use crate::tools;
+use crate::assist_edit::{self, Op as EditOp};
 use crate::doc::{self, Ent, fmt_vec3};
 use crate::editor::{self, Editor, Ents, History, Selection, ViewState};
-use crate::owner::{self, Proc};
 use crate::scene::{self, to_bevy32, to_source};
 use crate::{CamCtl, Loaded, Loader, MainCam, place_camera};
 
@@ -63,28 +63,28 @@ pub enum Action {
     },
     /// PNG of the editor's own window with its panels (not the screen); needs a window, hidden or not.
     WindowShot { path: PathBuf },
-    /// Reopen the working copy, or another VMF. `fresh` rebuilds the working copy from the generator
-    /// output plus recorded edits first (the 1_open_map step). Unsaved changes block it unless `force`.
+    /// Pictures for an outside assistant: colour, depth, normals, object map (see assist_vision).
+    RenderView(crate::assist_vision::VisionReq),
+    /// What is under pixels of the last `render_view` picture or of a given camera.
+    Pick(crate::assist_vision::VisionReq),
+    /// Series of pictures and rays for an outside assistant (see assist_look).
+    InspectObject(crate::assist_look::InspectReq),
+    LookAt(crate::assist_look::LookAtReq),
+    FlyTo(crate::assist_look::FlyToReq),
+    RenderArea(crate::assist_look::AreaReq),
+    TopView(crate::assist_look::TopReq),
+    Walkthrough(crate::assist_look::WalkReq),
+    TraceRay(crate::assist_look::RayReq),
+    /// Open a VMF. Unsaved changes block it unless `force`.
     Open {
-        #[serde(default)]
-        path: Option<PathBuf>,
-        #[serde(default)]
-        fresh: bool,
+        path: PathBuf,
         #[serde(default)]
         force: bool,
     },
-    /// Write the working copy and record the edits (the 2_save_edits step). `path` saves a copy to a new file.
+    /// Write the map to its file. `path` writes a copy to a new file instead.
     Save {
         #[serde(default)]
         path: Option<PathBuf>,
-    },
-    /// Save, then compile the test map in the background (the 3_build_test_map step).
-    Build {
-        #[serde(default)]
-        install: bool,
-        /// Idle priority on half the cores.
-        #[serde(default)]
-        gentle: bool,
     },
     /// Entities by class / model substring / Source box / selection / layer / my edits; `query` matches
     /// id, class, model and targetname. Also returns counts per layer.
@@ -282,11 +282,6 @@ pub enum Action {
         #[serde(default)]
         ids: Option<Vec<u64>>,
     },
-    /// Jump to a named place; without `name` lists them.
-    Teleport {
-        #[serde(default)]
-        name: Option<String>,
-    },
     /// Layer switches: `show`/`hide` layer codes (trees, plants, rocks, buildings, furniture, lights, other,
     /// brushes, water), `only` shows just these, `only_mine` shows only added or changed entities.
     Layers {
@@ -436,10 +431,13 @@ pub enum Action {
     },
     /// Copy the selection, then delete it.
     Cut,
-    /// Paste the clipboard with its bottom middle at `pos` (default: where the view centre meets the ground).
+    /// Paste the clipboard with its bottom middle at `pos` (default: where the view centre meets the ground);
+    /// with `in_place`, where it stood in the map it was copied from, `pos` unused.
     Paste {
         #[serde(default)]
         pos: Option<[f32; 3]>,
+        #[serde(default)]
+        in_place: bool,
     },
     /// Distance and height between two Source points, or between the origins of two entities.
     Measure {
@@ -594,18 +592,16 @@ pub enum Action {
         /// Take exactly `ids`, not everything like them.
         #[serde(default)]
         exact: bool,
-        /// Everything with this catalogue tag, at this site (as `stats` names them), or on this layer.
+        /// Everything with this catalogue tag, or on this layer.
         #[serde(default)]
         tag: Option<String>,
-        #[serde(default)]
-        site: Option<String>,
         #[serde(default)]
         layer: Option<String>,
         /// Everything matching a `list`-style expression.
         #[serde(default)]
         expr: Option<String>,
     },
-    /// Counts by layer, by model (`top` rows, default 50), by tag, by site; my edits against the generator.
+    /// Counts by layer, by model (`top` rows, default 50), by tag; my edits against the file as opened.
     Stats {
         #[serde(default)]
         top: Option<usize>,
@@ -632,7 +628,7 @@ pub enum Action {
         goto: Option<usize>,
     },
     /// Saved variants of the map: `save` (a name; empty numbers it), `restore` or `delete` by name.
-    /// A variant that does not match the working copy is refused unless `force`.
+    /// A variant that does not match the open map is refused unless `force`.
     Variant {
         #[serde(default)]
         save: Option<String>,
@@ -708,6 +704,9 @@ pub enum Action {
     /// when no face is selected), set / nudge (shift_u, shift_v, scale_u, scale_v, rot; stroke), fit,
     /// align (mode world|face), justify (h left|center|right, v top|center|bottom), reset, info.
     Face(crate::faces::FaceReq),
+    /// «Яркость и цвет» of faces: `op` set (light, contrast, saturation, hue, tint; stroke), reset, everywhere
+    /// (material), info, bake.
+    Tone(crate::tone::ToneReq),
     /// Building tools: `op` wall (a, b; base, top, height, thick, sink, out/inn/edge; dry), delete (ent),
     /// settings (height, thick, sink, out/inn/edge, level, clear_level), cancel, info.
     House(crate::build::HouseReq),
@@ -720,7 +719,7 @@ pub enum Action {
     Input {
         steps: Vec<crate::input::Step>,
     },
-    /// Files and the start screen as the window does them: `op` state, open, working_copy, close, dialog,
+    /// Files and the start screen as the window does them: `op` state, open, close, dialog,
     /// dialog_result, answer, about (see app::AppReq).
     App(crate::app::AppReq),
     /// Write the map to a new .vmf and go on editing that file.
@@ -766,6 +765,12 @@ pub enum Action {
     Game(crate::gameobj::GameReq),
     /// «Мои заготовки»: op list, save (name, replace), place (slug, at, yaw), rename, delete, export (path), import (path).
     Prefab(crate::prefab::PrefabReq),
+    /// «Превратить в модель»: op check, make (name, solid, keep), status, back (id).
+    ToModel(crate::tomodel::ToModelReq),
+    /// «Накрыть сверху»: op open, check (opts, ring), make (opts, ring, replace), material (name).
+    Cover(crate::cover::CoverReq),
+    /// «Сузить кверху»: open (the window), check, make.
+    Taper(crate::taper::TaperReq),
     /// Tabs of open maps: op state, switch (index or path), next (back), close (index or path, choice).
     Tabs(crate::tabs::TabsReq),
     /// «Уронить» by physics: op start (ids), scatter (ids, count, radius inches, seed), status, cancel.
@@ -788,6 +793,57 @@ pub enum Action {
     Decal(crate::decal::DecalReq),
     /// Shared editing: join (addr, code, name), leave, status, save, digest, save_copy (path), drop.
     Collab(crate::collab::client::CollabReq),
+    /// The assistant's changes from here to `batch_end` are one undo step named `label`.
+    BatchBegin {
+        #[serde(default)]
+        label: Option<String>,
+    },
+    BatchEnd,
+    /// Undo the assistant's newest step, or with `all` each of its steps on top of the history.
+    UndoBatch {
+        #[serde(default)]
+        all: bool,
+    },
+    /// Scene commands for an assistant (see assist_scene): what is selected, what stands in a region, free space,
+    /// collisions, a map check, and edits by explicit ids.
+    GetSelection(crate::assist_scene::SelReq),
+    GetRegion(crate::assist_scene::RegionReq),
+    FindGaps(crate::assist_space::Request),
+    FindStretched(crate::assist_space::Request),
+    WalkMap(crate::assist_space::Request),
+    WalkPath(crate::assist_space::Request),
+    FindFloating(crate::assist_space::Request),
+    Nearby(crate::assist_space::Request),
+    DescribeArea(crate::assist_space::Request),
+    RegionGrid(crate::assist_space::Request),
+    SceneUsage(crate::assist_usage::UsageReq),
+    FindSpace(crate::assist_scene::SpaceReq),
+    CheckCollisions(crate::assist_scene::CollideReq),
+    ValidateMap(crate::assist_scene::ValidateReq),
+    PlaceModel(assist_edit::Model),
+    PlaceModels(assist_edit::Models),
+    MakeShape(assist_edit::Shape),
+    CutOpening(assist_edit::Opening),
+    Bevel(assist_edit::Bevel),
+    SetUv(assist_edit::Uv),
+    MoveGroup(assist_edit::Move),
+    CopyGroup(assist_edit::Move),
+    Name(assist_edit::Name),
+    GroupInfo(assist_edit::GroupPage),
+    Ungroup(assist_edit::GroupRef),
+    ApplyMany(assist_edit::Many),
+    MakeBlock(crate::assist_scene::BlockReq),
+    EditMesh(crate::assist_scene::MeshReq),
+    PaintFaces(crate::assist_scene::PaintReq),
+    GroundEdit(crate::assist_scene::GroundReq),
+    OptimizeReport(crate::assist_scene::OptReportReq),
+    OptimizeFix(crate::assist_scene::OptFixReq),
+    /// Blender through files (see assist_blend): a region out as OBJ, a model built from a file, put on the map.
+    ExportRegion(crate::assist_blend::ExportReq),
+    ImportModel(crate::assist_blend::ImportReq),
+    PlaceImported(crate::assist_blend::PlaceReq),
+    ReplaceWithModel(crate::assist_blend::ReplaceReq),
+    ModelInfo(crate::assist_blend::InfoReq),
     Quit,
 }
 
@@ -893,18 +949,24 @@ pub struct TfItem {
 
 impl Action {
     pub const NAMES: &[&str] = &[
-        "status", "perf", "camera", "shot", "window_shot", "open", "save", "build", "list", "select", "raycast", "move", "rotate", "scale", "set", "transform", "ground", "duplicate", "delete",
-        "place", "hide", "show", "undo", "redo", "focus", "teleport", "layers", "scatter", "erase", "randomize", "align", "select_like", "group",
+        "status", "perf", "camera", "shot", "window_shot", "open", "save", "list", "select", "raycast", "move", "rotate", "scale", "set", "transform", "ground", "duplicate", "delete",
+        "place", "hide", "show", "undo", "redo", "focus", "layers", "scatter", "erase", "randomize", "align", "select_like", "group",
         "copy", "cut", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
-        "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "water", "disp", "face", "house", "input", "limits", "compile", "foliage", "populate",
+        "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "water", "disp", "face", "tone", "house", "input", "limits", "compile", "foliage", "populate",
         "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings", "bounds", "heightmap", "assets", "row", "copy_to", "repeat",
         "visgroups", "foreign", "io", "mech", "game", "prefab", "drop", "leak", "ready", "cubemaps", "send_pack", "decal", "collab", "shape", "objhist",
+        "batch_begin", "batch_end", "undo_batch",
+        "get_selection", "get_region", "find_space", "check_collisions", "validate_map", "make_block", "edit_mesh", "paint_faces", "ground_edit", "optimize_report", "optimize_fix",
+        "find_gaps", "find_stretched", "walk_map", "walk_path", "find_floating", "nearby", "describe_area", "region_grid", "scene_usage",
+        "render_view", "pick", "inspect_object", "look_at", "fly_to", "render_area", "top_view", "walkthrough", "trace_ray",
+        "place_model", "place_models", "make_shape", "cut_opening", "bevel", "set_uv", "move_group", "copy_group", "name", "group_info", "ungroup", "apply_many",
+        "export_region", "import_model", "place_imported", "replace_with_model", "model_info",
     ];
 
     /// Undo, saving, building, opening or closing a map, selecting another thing: a number typed into a card and not
     /// yet taken with Enter is written first, for the thing it was typed for.
     pub fn leaves_fields(&self) -> bool {
-        matches!(self, Action::Undo | Action::Redo | Action::Save { .. } | Action::SaveAs(_) | Action::SaveVersion(_) | Action::Open { .. } | Action::NewMap(_) | Action::Build { .. } | Action::Compile(_) | Action::Select { .. } | Action::Quit | Action::App(crate::app::AppReq::Close { .. }))
+        matches!(self, Action::Undo | Action::Redo | Action::Save { .. } | Action::SaveAs(_) | Action::SaveVersion(_) | Action::Open { .. } | Action::NewMap(_) | Action::Compile(_) | Action::Select { .. } | Action::Quit | Action::App(crate::app::AppReq::Close { .. }))
     }
 
     fn needs_scene(&self) -> bool {
@@ -914,7 +976,7 @@ impl Action {
                 | Action::CrashTest { .. } | Action::Settings { .. } | Action::Tags { .. } | Action::Sound { entity: None, .. } | Action::Ui(_)
                 | Action::Kit { .. } | Action::Run { name: None } | Action::Limits { .. }
                 | Action::Open { .. } | Action::WindowShot { .. } | Action::App(_) | Action::SaveAs(_) | Action::Recent(_) | Action::Project(_) | Action::NewMap(_) | Action::BuildSettings { .. } | Action::Bounds(_)
-                | Action::Collab(_) | Action::Tabs(_)
+                | Action::Collab(_) | Action::Tabs(_) | Action::BatchBegin { .. } | Action::BatchEnd
         )
     }
 }
@@ -926,6 +988,9 @@ pub struct Pending {
     pub reply: Option<mpsc::Sender<ActionResult>>,
     /// Queued by the editor's own interface, for the map open at the time; the control port's commands are not.
     pub from_view: bool,
+    /// Came over the assistant link: its changes are marked as the assistant's steps (see assist.rs).
+    /// The assistant's request: which link it came over and for which map; `None` for everything else.
+    pub assist: Option<crate::assist::Origin>,
 }
 
 impl Pending {
@@ -999,8 +1064,7 @@ pub struct Actions {
     pub report: Option<Report>,
     pub tool_req: Option<ToolReq>,
     pub warmup: Duration,
-    pub build: Option<BuildState>,
-    /// «Сохранить и выйти»: quit once the save is written and recorded, stay if it fails.
+    /// «Сохранить и выйти»: quit once the save is written, stay if it fails.
     pub quit_after_save: bool,
     /// «Выйти без сохранения»: the autosave is put aside on the way out, not offered next start.
     pub discard_on_exit: bool,
@@ -1014,30 +1078,19 @@ pub struct Actions {
     pub ui_report: Value,
 }
 
-pub struct BuildState {
-    pub proc: Proc,
-    pub started: Instant,
-}
-
 enum Job {
     Shot(ShotJob),
     WindowShot { pending: Pending, path: PathBuf, started: Instant, frames: u32, captured: Arc<Mutex<bool>> },
-    Script { pending: Pending, proc: Proc, kind: ScriptKind },
     Reopen { pending: Pending },
     Thumbs { pending: Pending, models: Vec<String>, until: Instant },
     Minimap { pending: Pending, path: Option<PathBuf>, until: Instant },
-}
-
-enum ScriptKind {
-    Save { written: Value, forget: Vec<String> },
-    Open { path: PathBuf },
 }
 
 impl Actions {
     pub fn new(warmup: Duration) -> Self {
         let (tx, rx) = mpsc::channel();
         Self { tx, rx: Mutex::new(rx), queue: VecDeque::new(),
-            job: None, side: None, pic_req: None, pic: None, quit_at: None, discard_on_exit: false, last_ui: None, report: None, tool_req: None, warmup, build: None, quit_after_save: false, replace_done: false, crash_test: false, hang_test: false, ui_req: Vec::new(), ui_report: Value::Null }
+            job: None, side: None, pic_req: None, pic: None, quit_at: None, discard_on_exit: false, last_ui: None, report: None, tool_req: None, warmup, quit_after_save: false, replace_done: false, crash_test: false, hang_test: false, ui_req: Vec::new(), ui_report: Value::Null }
     }
 
     pub fn sender(&self) -> mpsc::Sender<Pending> {
@@ -1045,7 +1098,7 @@ impl Actions {
     }
 
     pub fn push(&mut self, action: Action) {
-        self.queue.push_back(Pending { action, reply: None, from_view: true });
+        self.queue.push_back(Pending { action, reply: None, from_view: true, assist: None });
     }
 
     #[cfg(test)]
@@ -1056,7 +1109,7 @@ impl Actions {
     /// Queued like `push`, but its outcome is not shown in the status line.
     pub fn push_quiet(&mut self, action: Action) {
         let (tx, _) = mpsc::channel();
-        self.queue.push_back(Pending { action, reply: Some(tx), from_view: true });
+        self.queue.push_back(Pending { action, reply: Some(tx), from_view: true, assist: None });
     }
 
     /// Another map takes the window: what the interface asked of the old map and is still waiting behind the
@@ -1077,6 +1130,11 @@ impl Actions {
         self.job.is_some() || !self.queue.is_empty()
     }
 
+    /// The editor is on its way out: quitting by command or once the save is written.
+    pub fn quitting(&self) -> bool {
+        self.quit_at.is_some() || self.quit_after_save
+    }
+
     /// Whether a map-replacing or tab-switching action is already queued.
     pub(crate) fn has_pending_map_change(&self) -> bool {
         self.queue.iter().any(|p| {
@@ -1095,18 +1153,16 @@ impl Actions {
 
     /// Anything that must be polled next frame: a command, a job, a build, a pending quit.
     pub fn working(&self) -> bool {
-        self.busy() || self.side.is_some() || self.pic.is_some() || self.pic_req.is_some() || self.quit_at.is_some() || self.build.as_ref().is_some_and(|b| !b.proc.done())
+        self.busy() || self.side.is_some() || self.pic.is_some() || self.pic_req.is_some() || self.quit_at.is_some()
     }
 
     pub fn saving(&self) -> bool {
-        matches!(self.job, Some(Job::Script { kind: ScriptKind::Save { .. }, .. })) || self.queue.iter().any(|q| matches!(q.action, Action::Save { .. }))
+        self.queue.iter().any(|q| matches!(q.action, Action::Save { .. }))
     }
 
     pub fn job_label(&self) -> Option<&'static str> {
         match &self.job {
             Some(Job::Shot(_)) | Some(Job::WindowShot { .. }) => Some("Снимок…"),
-            Some(Job::Script { kind: ScriptKind::Save { .. }, .. }) => Some("Сохраняю… записываю правки"),
-            Some(Job::Script { kind: ScriptKind::Open { .. }, .. }) => Some("Готовлю рабочую копию карты…"),
             Some(Job::Reopen { .. }) => Some("Загрузка карты…"),
             Some(Job::Thumbs { .. }) => Some("Значки каталога…"),
             Some(Job::Minimap { .. }) => Some("Рисую карту сверху…"),
@@ -1269,6 +1325,7 @@ pub fn ent_json(id: u64, e: &Ent, world: &World) -> Value {
 
 fn perf_report(world: &mut World) -> Value {
     let mut r = world.resource::<crate::perf::Perf>().report(world.get_resource::<bevy::render::renderer::RenderDevice>());
+    r["map_rendering"] = crate::visibility::stats(world);
     let gpu: Vec<Value> = world
         .resource::<DiagnosticsStore>()
         .iter()
@@ -1328,7 +1385,6 @@ fn status(world: &mut World) -> Value {
     {
         let s = world.resource::<crate::app::Session>();
         v["start_screen"] = json!(s.start);
-        v["mode"] = json!(s.mode.map(|m| m.code()));
         v["asking"] = json!(s.confirm.is_some());
     }
     if let Some(u) = world.get_resource::<crate::ui::UiState>() {
@@ -1338,15 +1394,6 @@ fn status(world: &mut World) -> Value {
     #[cfg(feature = "licensed")]
     if world.contains_resource::<crate::license::LicenseUi>() {
         v["license"] = crate::license::status(world);
-    }
-    if let Some(b) = &actions.build {
-        let lines = b.proc.lines();
-        v["build"] = json!({
-            "running": !b.proc.done(),
-            "exit": b.proc.exit(),
-            "elapsed_s": r1(b.started.elapsed().as_secs_f32()),
-            "last_lines": lines.iter().rev().take(8).rev().collect::<Vec<_>>(),
-        });
     }
     if !loaded.done {
         let p = loader.prog.lock().unwrap();
@@ -1364,7 +1411,6 @@ fn status(world: &mut World) -> Value {
         let sel = world.resource::<Selection>();
         v["file"] = json!(ed.doc.path.display().to_string());
         v["unsaved"] = json!(ed.needs_save());
-        v["unrecorded"] = json!(ed.unrecorded);
         v["changed_entities"] = json!(ed.doc.changed_ent_count());
         v["changed_brushes"] = json!(ed.doc.changed_solid_count());
         v["undo"] = json!(h.undo.len());
@@ -1573,7 +1619,7 @@ fn model_static(world: &mut World, model: &str) -> Result<(bool, bool), String> 
     Ok((info.static_prop, info.physics_only))
 }
 
-fn prop_class_for(model: &str, st: bool, phys: bool, wanted: Option<&str>) -> Result<String, String> {
+pub(crate) fn prop_class_for(model: &str, st: bool, phys: bool, wanted: Option<&str>) -> Result<String, String> {
     match wanted {
         Some(c) if c.eq_ignore_ascii_case("prop_static") && !st => Err(format!(
             "{model} has no $staticprop: as prop_static it would stand in its bind pose in game; use prop_dynamic"
@@ -1613,10 +1659,6 @@ pub(crate) fn view_ground(world: &mut World) -> Option<Vec3> {
     Some(t.translation + d * h.t)
 }
 
-fn places(world: &World) -> Vec<(String, [f32; 3], [f32; 2])> {
-    world.resource::<crate::Places>().0.clone()
-}
-
 /// Delete, duplicate, hide, move and ground route through brushes when brushes (alone or mixed with
 /// point entities) are selected so everything moves, copies or deletes in one atomic undo step.
 fn brush_route(world: &World, a: &Action) -> Option<crate::brushes::BrushReq> {
@@ -1646,7 +1688,7 @@ pub(crate) fn replaces_map(a: &Action) -> bool {
     use crate::app::{AppReq, DialogKind};
     match a {
         Action::Open { .. } | Action::NewMap(_) => true,
-        Action::App(r) => matches!(r, AppReq::Open { .. } | AppReq::OpenShared { .. } | AppReq::WorkingCopy { .. } | AppReq::Close { .. } | AppReq::DialogResult { kind: DialogKind::Open, path: Some(_) }),
+        Action::App(r) => matches!(r, AppReq::Open { .. } | AppReq::OpenShared { .. } | AppReq::Close { .. } | AppReq::DialogResult { kind: DialogKind::Open, path: Some(_), .. }),
         _ => false,
     }
 }
@@ -1658,7 +1700,7 @@ fn opens_in_tab(a: &Action) -> bool {
         Action::NewMap(r) => !r.force,
         Action::App(r) => matches!(
             r,
-            AppReq::Open { force: false, .. } | AppReq::DialogResult { kind: DialogKind::Open, path: Some(_) }
+            AppReq::Open { force: false, .. } | AppReq::DialogResult { kind: DialogKind::Open, path: Some(_), .. }
         ),
         _ => false,
     }
@@ -1666,7 +1708,7 @@ fn opens_in_tab(a: &Action) -> bool {
 
 /// An action run at once, outside the queue: a typed number written before what comes next sees the map.
 pub fn run_now(world: &mut World, action: Action) {
-    if let Some(job) = execute(world, Pending { action, reply: None, from_view: false }) {
+    if let Some(job) = execute(world, Pending { action, reply: None, from_view: false, assist: None }) {
         let mut a = world.resource_mut::<Actions>();
         if a.job.is_none() {
             a.job = Some(job);
@@ -1684,6 +1726,11 @@ fn without_access(world: &World, a: &Action) -> bool {
         Action::Save { path: None } => crate::license::may_save() && crate::app::has_map(world),
         _ => false,
     }
+}
+
+fn look(world: &mut World, c: crate::assist_look::LookCmd, p: Pending) -> Option<Job> {
+    crate::assist_look::request(world, c, p);
+    None
 }
 
 fn execute(world: &mut World, p: Pending) -> Option<Job> {
@@ -1750,6 +1797,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         Action::World(req) => crate::world::op(world, req),
         Action::Disp(req) => crate::disp_make::op(world, req),
         Action::Face(req) => crate::faces::op(world, req),
+        Action::Tone(req) => crate::tone::op(world, req),
         Action::House(req) => crate::build::op(world, req),
         Action::Opt(req) => crate::opt::op(world, req),
         Action::Cordon(req) => crate::cordon::op(world, req),
@@ -1814,7 +1862,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                     shot_tf,
                     RenderTarget::Image(image.clone().into()),
                     // without the moon's layer the flat night's moon does not reach this view
-                    if even { bevy::camera::visibility::RenderLayers::layer(0) } else { crate::env::main_layers() },
+                    if even { bevy::camera::visibility::RenderLayers::layer(0) } else { crate::env::main_layers() }.with(crate::assist_vision::HELPER_LAYER),
                     ShotCam,
                 ))
                 .id();
@@ -1832,6 +1880,25 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             let job = ShotJob { pending: p, path, cam, image, size, started: Instant::now(), frames: 0, requested: false, captured: Arc::new(Mutex::new(false)), view };
             return Some(Job::Shot(job));
         }
+        Action::RenderView(r) => {
+            crate::assist_vision::request(world, false, r, p);
+            return None;
+        }
+        Action::Pick(r) => {
+            crate::assist_vision::request(world, true, r, p);
+            return None;
+        }
+        Action::InspectObject(r) => return look(world, crate::assist_look::LookCmd::Inspect(r), p),
+        Action::LookAt(r) => return look(world, crate::assist_look::LookCmd::LookAt(r), p),
+        Action::FlyTo(r) => return look(world, crate::assist_look::LookCmd::FlyTo(r), p),
+        Action::RenderArea(r) => return look(world, crate::assist_look::LookCmd::Area(r), p),
+        Action::TopView(r) => return look(world, crate::assist_look::LookCmd::Top(r), p),
+        Action::Walkthrough(r) => return look(world, crate::assist_look::LookCmd::Walk(r), p),
+        Action::TraceRay(r) => return look(world, crate::assist_look::LookCmd::Ray(r), p),
+        Action::ImportModel(r) => {
+            crate::assist_blend::import_model(world, r, p);
+            return None;
+        }
         Action::WindowShot { path } => {
             if let Err(e) = check_png_path(&path) {
                 p.answer(Err(e));
@@ -1843,27 +1910,17 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             }
             return Some(Job::WindowShot { pending: p, path, started: Instant::now(), frames: 0, captured: Arc::new(Mutex::new(false)) });
         }
-        Action::Open { path, fresh, force } => {
+        Action::Open { path, force } => {
             let dirty = world.get_resource::<Editor>().map(|e| e.needs_save()).unwrap_or(false);
             if dirty && !force {
                 Err("there are unsaved changes: save first, or pass force".into())
+            } else if !path.exists() {
+                Err(format!("{}: no such file", path.display()))
+            } else if let Err(e) = crate::app::files::check_vmf(&path) {
+                Err(e)
             } else {
-                let paths = world.resource::<crate::AppPaths>();
-                let target = path.clone().unwrap_or_else(|| paths.0.edit_vmf());
-                if fresh || (path.is_none() && !target.exists()) {
-                    let pp = &paths.0;
-                    match owner::spawn(&pp.python, &pp.edits_py, &["open", "--no-launch"]) {
-                        Ok(proc) => return Some(Job::Script { pending: p, proc, kind: ScriptKind::Open { path: target } }),
-                        Err(e) => Err(e),
-                    }
-                } else if !target.exists() {
-                    Err(format!("{}: no such file", target.display()))
-                } else if let Err(e) = crate::app::files::check_vmf(&target) {
-                    Err(e)
-                } else {
-                    crate::start_reload(world, target);
-                    return Some(Job::Reopen { pending: p });
-                }
+                crate::start_reload(world, path);
+                return Some(Job::Reopen { pending: p });
             }
         }
         Action::App(req) => match crate::app::execute(world, req) {
@@ -1872,7 +1929,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 crate::start_reload(world, path);
                 return Some(Job::Reopen { pending: p });
             }
-            crate::app::AppOut::Then(action) => return execute(world, Pending { action, reply: p.reply, from_view: p.from_view }),
+            crate::app::AppOut::Then(action) => return execute(world, Pending { action, reply: p.reply, from_view: p.from_view, assist: p.assist }),
         },
         Action::Tabs(req) => match crate::tabs::execute(world, req) {
             crate::tabs::Out::Done(r) => r,
@@ -1883,7 +1940,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 crate::start_reload(world, path);
                 return Some(Job::Reopen { pending: p });
             }
-            crate::tabs::Out::Then(action) => return execute(world, Pending { action, reply: p.reply, from_view: p.from_view }),
+            crate::tabs::Out::Then(action) => return execute(world, Pending { action, reply: p.reply, from_view: p.from_view, assist: p.assist }),
         },
         Action::SaveAs(r) => crate::app::save_as(world, &r.path),
         Action::Recent(r) => crate::app::recent_cmd(world, r),
@@ -1901,6 +1958,9 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         Action::Mech(r) => crate::mech::action(world, r),
         Action::Game(r) => crate::gameobj::action(world, r),
         Action::Prefab(r) => crate::prefab::action(world, r),
+        Action::ToModel(r) => crate::tomodel::action(world, r),
+        Action::Cover(r) => crate::cover::action(world, r),
+        Action::Taper(r) => crate::taper::action(world, r),
         Action::Drop(r) => crate::drop::action(world, r),
         Action::Foreign { close } => Ok(crate::foreign::info(world, close)),
         Action::Leak(r) => crate::leak::op(world, r),
@@ -1908,6 +1968,45 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         Action::Cubemaps(r) => crate::cubemaps::op(world, r),
         Action::SendPack(r) => crate::content::sendpack::op(world, r),
         Action::Decal(r) => crate::decal::op(world, r),
+        Action::BatchBegin { label } => crate::assist::batch_begin(world, label, p.assist.clone()),
+        Action::BatchEnd => crate::assist::batch_end(world, p.assist.clone()),
+        Action::UndoBatch { all } => crate::assist::undo_batch(world, all, p.assist.clone()),
+        Action::GetSelection(r) => crate::assist_scene::get_selection(world, r),
+        Action::GetRegion(r) => crate::assist_scene::get_region(world, r),
+        Action::FindGaps(r) => crate::assist_space::request(world, "find_gaps", r),
+        Action::FindStretched(r) => crate::assist_space::request(world, "find_stretched", r),
+        Action::WalkMap(r) => crate::assist_space::request(world, "walk_map", r),
+        Action::WalkPath(r) => crate::assist_space::request(world, "walk_path", r),
+        Action::FindFloating(r) => crate::assist_space::request(world, "find_floating", r),
+        Action::Nearby(r) => crate::assist_space::request(world, "nearby", r),
+        Action::DescribeArea(r) => crate::assist_space::request(world, "describe_area", r),
+        Action::RegionGrid(r) => crate::assist_space::request(world, "region_grid", r),
+        Action::SceneUsage(r) => crate::assist_usage::usage(world, r),
+        Action::FindSpace(r) => crate::assist_scene::find_space(world, r),
+        Action::CheckCollisions(r) => crate::assist_scene::check_collisions(world, r),
+        Action::ValidateMap(r) => crate::assist_scene::validate_map(world, r),
+        Action::PlaceModel(r) => assist_edit::one(world, EditOp::PlaceModel(r)),
+        Action::PlaceModels(r) => assist_edit::one(world, EditOp::PlaceModels(r)),
+        Action::MakeShape(r) => assist_edit::one(world, EditOp::MakeShape(r)),
+        Action::CutOpening(r) => assist_edit::one(world, EditOp::CutOpening(r)),
+        Action::Bevel(r) => assist_edit::one(world, EditOp::Bevel(r)),
+        Action::SetUv(r) => assist_edit::one(world, EditOp::SetUv(r)),
+        Action::MoveGroup(r) => assist_edit::one(world, EditOp::MoveGroup(r)),
+        Action::CopyGroup(r) => assist_edit::one(world, EditOp::CopyGroup(r)),
+        Action::ApplyMany(r) => assist_edit::many(world, r, p.assist.clone()),
+        Action::Name(r) => assist_edit::name(world, r),
+        Action::GroupInfo(r) => assist_edit::group_info(world, r),
+        Action::Ungroup(r) => assist_edit::ungroup(world, r),
+        Action::MakeBlock(r) => crate::assist_scene::make_block(world, r),
+        Action::EditMesh(r) => crate::assist_scene::edit_mesh(world, r),
+        Action::PaintFaces(r) => crate::assist_scene::paint_faces(world, r),
+        Action::GroundEdit(r) => crate::assist_scene::ground_edit(world, r),
+        Action::OptimizeReport(r) => crate::assist_scene::optimize_report(world, r),
+        Action::OptimizeFix(r) => crate::assist_scene::optimize_fix(world, r),
+        Action::ExportRegion(r) => crate::assist_blend::export_region(world, r),
+        Action::PlaceImported(r) => crate::assist_blend::place_imported(world, r),
+        Action::ReplaceWithModel(r) => crate::assist_blend::replace_with_model(world, r),
+        Action::ModelInfo(r) => crate::assist_blend::model_info(world, r),
         Action::BuildSettings { show } => {
             if let Some(s) = show {
                 crate::ui::buildset::set_open(s);
@@ -1929,7 +2028,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                         crate::heightmap::open_after_load();
                     }
                     let action = Action::App(crate::app::AppReq::Open { path, force: r.force });
-                    return execute(world, Pending { action, reply: p.reply, from_view: p.from_view });
+                    return execute(world, Pending { action, reply: p.reply, from_view: p.from_view, assist: p.assist });
                 }
                 Err(e) => {
                     world.resource_mut::<crate::app::Session>().new_map_error = Some(e.clone());
@@ -1937,10 +2036,14 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 }
             }
         }
+        Action::Save { path: None } if world.get_resource::<Editor>().is_some_and(|e| crate::app::history::is_view_copy(&e.doc.path)) => {
+            world.resource_mut::<Actions>().quit_after_save = false;
+            Err(crate::app::history::VIEW_COPY_SAVE.into())
+        }
         // a shared map is written by its server
         Action::Save { path: None } if crate::collab::active(world) => crate::collab::client::request_save(world),
         Action::Collab(r) => crate::collab::client::request(world, r),
-        Action::Save { path: None } if crate::app::is_plain(world) => {
+        Action::Save { path: None } => {
             let r = crate::app::save_plain(world);
             let quit = std::mem::take(&mut world.resource_mut::<Actions>().quit_after_save);
             if r.is_ok() && quit {
@@ -1948,17 +2051,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             }
             r
         }
-        Action::Save { path } => match save(world, path) {
-            Ok(Some((written, proc, forget))) => {
-                return Some(Job::Script { pending: p, proc, kind: ScriptKind::Save { written, forget } });
-            }
-            Ok(None) => Ok(json!({"saved": true})),
-            Err(e) => {
-                world.resource_mut::<Actions>().quit_after_save = false;
-                Err(e)
-            }
-        },
-        Action::Build { install, gentle } => build(world, install, gentle),
+        Action::Save { path: Some(path) } => save_copy(world, &path).map(|_| json!({"saved": true})),
         Action::Compile(req) => crate::buildjob::action(world, req),
         Action::List { query, layer, mine, class, model, min, max, selected, limit, expr } => (|| {
             let expr = match expr.as_deref().map(str::trim).filter(|x| !x.is_empty()) {
@@ -2622,10 +2715,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         }
         Action::Undo | Action::Redo => {
             let redo = matches!(p.action, Action::Redo);
-            match editor::undo(world, redo) {
-                Some(label) => Ok(json!({"done": label, "undo": world.resource::<History>().undo.len(), "redo": world.resource::<History>().redo.len()})),
-                None => Err(world.resource_mut::<History>().failed.take().unwrap_or_else(|| if redo { "nothing to redo" } else { "nothing to undo" }.into())),
-            }
+            crate::assist::undo_step(world, redo, p.assist.clone())
         }
         // brush ids are framed as well as things
         Action::Focus { ids } => (|| {
@@ -2645,22 +2735,6 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             };
             focus_ids(world, &ids)
         })(),
-        Action::Teleport { name } => {
-            let list = places(world);
-            match name {
-                None => Ok(json!(list.iter().map(|(n, p, a)| json!({"name": n, "pos": p, "ang": a})).collect::<Vec<_>>())),
-                Some(n) => match list.iter().find(|(pn, _, _)| pn.eq_ignore_ascii_case(&n)) {
-                    None => Err(format!("no place {n}; places: {}", list.iter().map(|x| x.0.as_str()).collect::<Vec<_>>().join(", "))),
-                    Some((_, pos, ang)) => {
-                        let (cam, tf) = main_cam(world).ok_or("no camera").unwrap();
-                        let mut tf2 = tf;
-                        world.resource_scope(|_, mut ctl: Mut<CamCtl>| place_camera(&mut tf2, &mut ctl, Vec3::from_array(to_bevy32(*pos)), ang[0], ang[1]));
-                        world.entity_mut(cam).insert(tf2);
-                        Ok(camera_json(&tf2, world.resource::<CamCtl>()))
-                    }
-                },
-            }
-        }
         Action::Layers { show, hide, only, only_mine } => (|| {
             let show = layer_list(&show)?;
             let hide = layer_list(&hide)?;
@@ -2793,14 +2867,18 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             if list.is_empty() {
                 return Err("nothing selected".into());
             }
+            if p.assist.is_some() {
+                return assist_edit::group(world, list, ungroup);
+            }
             tools::group(world, &list, ungroup)
         })(),
         Action::Copy { ids, brushes } => crate::mapclip::copy(world, ids, brushes).map(|r| r.0),
         Action::Cut => match crate::mapclip::cut(world) {
-            Ok((_, delete)) => return execute(world, Pending { action: delete, reply: p.reply, from_view: p.from_view }),
+            Ok((_, delete)) => return execute(world, Pending { action: delete, reply: p.reply, from_view: p.from_view, assist: p.assist }),
             Err(e) => Err(e),
         },
-        Action::Paste { pos } => (|| {
+        Action::Paste { in_place: true, .. } => crate::mapclip::paste_in_place(world),
+        Action::Paste { pos, .. } => (|| {
             let at = at_or_view(world, pos)?;
             crate::mapclip::paste(world, at)
         })(),
@@ -2884,7 +2962,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                     std::fs::write(&to, text).map_err(|e| format!("{}: {e}", to.display()))?;
                     crate::crashcopy::remove(&r.file);
                     crate::wlog!("копия несохранённой работы открыта как отдельная карта: {}", to.display());
-                    world.resource_mut::<Actions>().push(Action::Open { path: Some(to.clone()), fresh: false, force: true });
+                    world.resource_mut::<Actions>().push(Action::Open { path: to.clone(), force: true });
                     return Ok(json!({"opened": to.display().to_string()}));
                 }
                 (false, false) => {
@@ -3067,15 +3145,15 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                         Ok(json!({"done": n, "ui": true}))
                     } else {
                         match crate::cmds::to_action(world, d.cmd) {
-                            Some(a) => return execute(world, Pending { action: a, reply: p.reply, from_view: p.from_view }),
+                            Some(a) => return execute(world, Pending { action: a, reply: p.reply, from_view: p.from_view, assist: p.assist }),
                             None => Ok(json!({"done": n})),
                         }
                     }
                 }
             },
         },
-        Action::Where { ids, model, class, step, select_all, clear, exact, tag, site, layer, expr } => {
-            crate::work::where_find(world, crate::work::WhereQuery { ids, model, class, exact, tag, site, layer, expr }, step, select_all, clear)
+        Action::Where { ids, model, class, step, select_all, clear, exact, tag, layer, expr } => {
+            crate::work::where_find(world, crate::work::WhereQuery { ids, model, class, exact, tag, layer, expr }, step, select_all, clear)
         }
         Action::Stats { top } => Ok(crate::work::stats_json(world, top.unwrap_or(50))),
         Action::Limits { id, open, refresh } => crate::limits::action(world, open, refresh, id),
@@ -3093,6 +3171,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             }
         })(),
         Action::History { goto } => match goto {
+            Some(_) if p.assist.is_some() => Err("history goto is not available to the assistant: it would undo or redo other people's steps; use undo_batch or undo for your own".into()),
             Some(n) => crate::work::history_goto(world, n),
             None => Ok(crate::work::history_json(world)),
         },
@@ -3270,108 +3349,15 @@ fn tags_cmd(world: &mut World, model: Option<String>, tag: Option<String>, on: b
     Ok(json!({"models": c.items.len(), "with_noun": nouns, "kind_other": other, "groups": groups, "state": format!("{:?}", c.tag_state), "sample": picks}))
 }
 
-/// Writes the working copy and starts the edits recording; `None` when a copy was written elsewhere.
-fn save(world: &mut World, path: Option<PathBuf>) -> Result<Option<(Value, Proc, Vec<String>)>, String> {
-    // this path also runs the edits script and writes copies; after access ended only the plain writer saves
+/// A copy of the map in a new file; the map stays tied to its own.
+fn save_copy(world: &World, path: &std::path::Path) -> Result<(), String> {
     if !crate::license::ok() {
-        return Err("нет доступа: рабочая копия сборки сохраняется только с ключом".into());
+        return Err("нет доступа: ключ не проверен".into());
     }
-    let paths = &world.resource::<crate::AppPaths>().0;
-    let edit_vmf = paths.edit_vmf();
-    let python = paths.python.clone();
-    let script = paths.edits_py.clone();
-    let backups = paths.edit_dir.join("backups");
-    let ed = world.resource::<Editor>();
-    let text = ed.doc.render();
-    let changed = ed.doc.changed_ids().len();
-    let changed_brushes = ed.doc.changed_solids().len();
-    let same = |a: &std::path::Path, b: &std::path::Path| match (a.canonicalize(), b.canonicalize()) {
-        (Ok(x), Ok(y)) => x == y,
-        _ => a == b,
-    };
-    if let Some(p) = path {
-        if p.exists() {
-            return Err(format!("{}: exists; a copy is only written to a new file", p.display()));
-        }
-        doc::write_atomic(&p, &text, None)?;
-        return Ok(None);
+    if path.exists() {
+        return Err(format!("{}: exists; a copy is only written to a new file", path.display()));
     }
-    if !same(&ed.doc.path, &edit_vmf) {
-        return Err(format!(
-            "{} is not the working copy ({}); only the working copy is saved in place - pass path to write a copy",
-            ed.doc.path.display(),
-            edit_vmf.display()
-        ));
-    }
-    // the build reads the working copy and records the owner edits itself: a save in the middle would
-    // hand it another revision and race it on the same owner_edits.json
-    if crate::buildjob::running(world) {
-        return Err("идёт сборка: сохранить можно, когда она закончится".into());
-    }
-    ed.doc.check_disk()?;
-    let backup = doc::write_atomic_keep(&edit_vmf, &text, Some(&backups), crate::app::project::backups_keep(world))?;
-    let bytes = text.len();
-    {
-        let mut ed = world.resource_mut::<Editor>();
-        ed.doc.disk = doc::stamp(&edit_vmf);
-        ed.doc.rebase(text)?;
-        ed.saved_revision = ed.revision;
-    }
-    crate::minimap::on_saved(world);
-    let taken = crate::brushes::take_forget(world);
-    let forget = taken.join(",");
-    let mut args = vec!["save"];
-    if !forget.is_empty() {
-        args.push("--forget");
-        args.push(&forget);
-    }
-    let proc = match owner::spawn(&python, &script, &args) {
-        Ok(p) => p,
-        Err(e) => {
-            crate::brushes::restore_forget(world, taken);
-            world.resource_mut::<Editor>().unrecorded = Some(e.clone());
-            return Err(e);
-        }
-    };
-    let written = json!({"file": edit_vmf.display().to_string(), "bytes": bytes, "changed_entities": changed, "changed_brushes": changed_brushes, "backup": backup.map(|b| b.display().to_string())});
-    Ok(Some((written, proc, taken)))
-}
-
-fn build(world: &mut World, install: bool, gentle: bool) -> ActionResult {
-    if world.resource::<Actions>().build.as_ref().map(|b| !b.proc.done()).unwrap_or(false) {
-        return Err("a build is already running".into());
-    }
-    if let Some(why) = crate::buildnav::busy(world) {
-        return Err(why.into());
-    }
-    let paths = &world.resource::<crate::AppPaths>().0;
-    let edit_vmf = paths.edit_vmf();
-    let (python, script) = (paths.python.clone(), paths.edits_py.clone());
-    let backups = paths.edit_dir.join("backups");
-    let ed = world.resource::<Editor>();
-    if ed.doc.path.canonicalize().ok() != edit_vmf.canonicalize().ok() {
-        return Err("only the working copy can be built".into());
-    }
-    // the script records the edits itself before compiling, so the file just has to be current
-    if ed.doc.is_dirty() {
-        ed.doc.check_disk()?;
-        let text = ed.doc.render();
-        doc::write_atomic_keep(&edit_vmf, &text, Some(&backups), crate::app::project::backups_keep(world))?;
-        let mut ed = world.resource_mut::<Editor>();
-        ed.doc.disk = doc::stamp(&edit_vmf);
-        ed.doc.rebase(text)?;
-        ed.saved_revision = ed.revision;
-    }
-    let mut args = vec!["build"];
-    if install {
-        args.push("--install");
-    }
-    if gentle {
-        args.push("--gentle");
-    }
-    let proc = owner::spawn(&python, &script, &args)?;
-    world.resource_mut::<Actions>().build = Some(BuildState { proc, started: Instant::now() });
-    Ok(json!({"started": true, "install": install, "gentle": gentle}))
+    doc::write_atomic(path, &world.resource::<Editor>().doc.render(), None).map(|_| ())
 }
 
 /// `ids` widened to their whole groups. A group is one thing even in a work mode that picks only some of
@@ -3477,59 +3463,6 @@ fn poll_job(world: &mut World, job: Job) -> Option<Job> {
             } else {
                 Some(Job::WindowShot { pending, path, started, frames, captured })
             }
-        }
-        Job::Script { pending, proc, kind } => {
-            if !proc.done() {
-                return Some(Job::Script { pending, proc, kind });
-            }
-            let lines = proc.lines();
-            let code = proc.exit().unwrap_or(-1);
-            match kind {
-                ScriptKind::Save { written, forget } => {
-                    let (summary, warnings) = owner::save_summary(&lines);
-                    let ok = code == 0;
-                    let quit = std::mem::take(&mut world.resource_mut::<Actions>().quit_after_save);
-                    if ok {
-                        crate::wlog!("сохранено: {}, правки записаны{}", written["file"], if quit { ", выход" } else { "" });
-                    } else {
-                        crate::wlog!("сохранено: {}, запись правок не прошла: {}", written["file"], lines.join(" | "));
-                    }
-                    if ok {
-                        world.resource_mut::<Editor>().unrecorded = None;
-                        editor::read_recorded(world);
-                        if quit {
-                            world.resource_mut::<Actions>().push(Action::Quit);
-                        }
-                    } else {
-                        // keep the forget list and the unsaved state, so the next save retries all of it
-                        crate::brushes::restore_forget(world, forget);
-                        world.resource_mut::<Editor>().unrecorded = Some(lines.last().cloned().unwrap_or_else(|| format!("edits.py exit {code}")));
-                    }
-                    world.resource_mut::<Actions>().report = Some(Report {
-                        title: if ok { "Сохранено".into() } else { "Файл записан, но запись правок не прошла".into() },
-                        lines: summary.clone(),
-                        warnings: warnings.clone(),
-                        error: !ok,
-                    });
-                    let r = if ok {
-                        Ok(json!({"written": written, "edits_script": {"exit": code, "summary": summary, "warnings": warnings}}))
-                    } else {
-                        Err(format!("file written ({}), but edits.py save failed: {}", written["file"], lines.join(" | ")))
-                    };
-                    finish(world, pending, r);
-                }
-                ScriptKind::Open { path } => {
-                    if code != 0 {
-                        world.resource_mut::<Actions>().report =
-                            Some(Report { title: "Рабочая копия не собрана".into(), lines: lines.clone(), warnings: vec![], error: true });
-                        finish(world, pending, Err(lines.join(" | ")));
-                        return None;
-                    }
-                    crate::start_reload(world, path);
-                    return Some(Job::Reopen { pending });
-                }
-            }
-            None
         }
         Job::Reopen { pending } => {
             let loaded = world.resource::<Loaded>();
@@ -3644,6 +3577,9 @@ pub fn run_actions(world: &mut World) {
             world.resource_mut::<Actions>().queue.push_back(p);
         }
     }
+    crate::assist_vision::tick(world);
+    crate::assist_look::tick(world);
+    crate::assist_blend::tick(world);
     if let Some(job) = world.resource_mut::<Actions>().side.take() {
         let left = poll_job(world, job);
         world.resource_mut::<Actions>().side = left;
@@ -3652,7 +3588,7 @@ pub fn run_actions(world: &mut World) {
     if ready && world.resource::<Actions>().pic.is_none() {
         if let Some(action) = world.resource_mut::<Actions>().pic_req.take() {
             let (tx, _) = mpsc::channel();
-            let job = execute(world, Pending { action, reply: Some(tx), from_view: false });
+            let job = execute(world, Pending { action, reply: Some(tx), from_view: false, assist: None });
             world.resource_mut::<Actions>().pic = job;
         }
     }
@@ -3708,7 +3644,18 @@ pub fn run_actions(world: &mut World) {
                 }
             }
         }
-        if let Some(job) = execute(world, p) {
+        if let Some(o) = &p.assist {
+            if let Err(e) = crate::assist::still_valid(world, o).and_then(|_| crate::assist::not_waiting(world, o)) {
+                finish(world, p, Err(e));
+                continue;
+            }
+        }
+        let mark = p.assist.as_ref().map(|o| crate::assist::before(world, &p.action, o));
+        let job = execute(world, p);
+        if let Some(m) = mark {
+            crate::assist::after(world, m);
+        }
+        if let Some(job) = job {
             world.resource_mut::<Actions>().job = Some(job);
             return;
         }
@@ -3726,7 +3673,7 @@ mod map_change_tests {
         a.push(Action::Delete { ids: Some(vec![12, 13]) });
         a.push(Action::Tabs(crate::tabs::TabsReq::LessonOver));
         let (tx, _rx) = mpsc::channel();
-        a.queue.push_back(Pending { action: Action::Delete { ids: Some(vec![12]) }, reply: Some(tx), from_view: false });
+        a.queue.push_back(Pending { action: Action::Delete { ids: Some(vec![12]) }, reply: Some(tx), from_view: false, assist: None });
         assert_eq!(a.drop_old_map(), 1);
         // the tabs request needs no map, the control port's command is the check's own
         assert_eq!(a.queue.len(), 2);

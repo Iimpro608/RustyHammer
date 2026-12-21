@@ -3,7 +3,7 @@ with an icon folder where the by-points icons (water, flat, fence, road) are tha
 shoots it. usage: shape_icons.py a b c   (variants assets/icons/<id>_<letter>.svg)"""
 import os, shutil, sys
 
-SB = 'C:/rh_sandbox'
+SB = 'C:/Users/user/AppData/Local/Temp/tmp/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad'
 os.environ.setdefault('TER_SB', SB + '/sbshape')
 os.environ.setdefault('TER_PORT', os.environ.get('SHAPE_PORT', '27893'))
 os.environ.setdefault('TER_EXE', SB + '/shapetarget/release/rusty-hammer.exe')

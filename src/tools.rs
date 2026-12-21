@@ -1,7 +1,7 @@
 //! Editing helpers beyond one-entity edits: scatter and eraser strokes, random turn and size, standing
 //! on the ground's slope, selecting by model or radius, groups, copy and paste, measuring, scale figures.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use bevy::prelude::*;
@@ -336,7 +336,7 @@ pub fn select_like(world: &mut World, same_model: bool, radius: Option<f32>, cen
 
 // ------------------------------------------------------------------------------------------ groups
 
-/// Entities that move together; kept beside the working copy, by entity id with its model to notice
+/// Entities that move together; kept beside the map, by entity id with its model to notice
 /// when an id now names something else.
 #[derive(Resource, Default)]
 pub struct Groups {
@@ -517,8 +517,9 @@ impl Groups {
 
     pub fn expand(&self, ids: &[u64]) -> Vec<u64> {
         let mut out: Vec<u64> = ids.to_vec();
+        let mut seen = std::collections::HashSet::new();
         for id in ids {
-            if let Some(g) = self.of.get(id) {
+            if let Some(g) = self.of.get(id).filter(|g| seen.insert(**g)) {
                 out.extend(self.list[g].iter().copied());
             }
         }
@@ -528,12 +529,18 @@ impl Groups {
     }
 
     pub fn text(&self, doc: &crate::doc::Doc) -> String {
+        self.named_text(doc, &[], true)
+    }
+
+    fn named_text(&self, doc: &crate::doc::Doc, changes: &[crate::assist_edit::Rename], redo: bool) -> String {
         let groups: Vec<Value> = self
             .list
             .values()
             .map(|ids| json!(ids.iter().filter_map(|id| member_sig(doc, *id).map(|s| json!([id, s]))).collect::<Vec<_>>()))
             .collect();
-        serde_json::to_string_pretty(&json!({"groups": groups})).unwrap_or_default()
+        let mut v = json!({"groups": groups});
+        crate::assist_edit::write_names(&mut v, self, doc, changes, redo);
+        serde_json::to_string_pretty(&v).unwrap_or_default()
     }
 
     pub fn save(&self, doc: &crate::doc::Doc) -> Result<(), String> {
@@ -549,23 +556,34 @@ pub fn groups_file(doc_path: &std::path::Path) -> PathBuf {
 /// Writes `g` to its sidecar file and updates `doc`'s `groups` aside so memory, sidecar, and
 /// shared-editing wire state move together.
 pub fn persist_groups(g: &Groups, doc: &mut crate::doc::Doc) -> Result<(), String> {
+    persist_named(g, doc, &[], true)
+}
+
+pub(crate) fn persist_named(g: &Groups, doc: &mut crate::doc::Doc, changes: &[crate::assist_edit::Rename], redo: bool) -> Result<(), String> {
     let key = crate::doc::NetKey::Aside(crate::collab::server::GROUPS.to_string());
     let revert_to_none = g.list.is_empty() && matches!(doc.net_before_of(&key), Some(crate::doc::NetState::Aside(None)));
     if revert_to_none {
         if let Some(f) = &g.file {
             std::fs::remove_file(f)
                 .or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
-                .map_err(|e| format!("группы не записаны: {e}"))?;
+                .map_err(|e| not_written(&e))?;
         }
         doc.set_aside(crate::collab::server::GROUPS, None);
     } else {
-        let text = g.text(doc);
+        let text = g.named_text(doc, changes, redo);
         if let Some(f) = &g.file {
-            crate::settings::write_atomic(f, &text).map_err(|e| format!("группы не записаны: {e}"))?;
+            crate::settings::write_atomic(f, &text).map_err(|e| not_written(&e))?;
         }
         doc.set_aside(crate::collab::server::GROUPS, Some(text));
     }
     Ok(())
+}
+
+/// The full reason, with the file's path, goes to the log; the message itself names no path, since it may be
+/// read out to the assistant.
+fn not_written(e: &dyn std::fmt::Display) -> String {
+    crate::wlog!("группы не записаны: {e}");
+    "группы не записаны: файл групп недоступен для записи".into()
 }
 
 /// Brings in-memory `Groups` and the sidecar file in line with `Editor::doc`'s `groups` aside.
@@ -581,10 +599,10 @@ pub fn sync_groups_from_doc(world: &mut World) -> Result<(), String> {
     g.reindex();
     world.insert_resource(g);
     match text {
-        Some(t) => crate::settings::write_atomic(&file, &t).map_err(|e| format!("группы не записаны: {e}")),
+        Some(t) => crate::settings::write_atomic(&file, &t).map_err(|e| not_written(&e)),
         None => std::fs::remove_file(&file)
             .or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
-            .map_err(|e| format!("группы не записаны: {e}")),
+            .map_err(|e| not_written(&e)),
     }
 }
 
@@ -634,11 +652,8 @@ pub fn group(world: &mut World, ids: &[u64], ungroup: bool) -> ActionResult {
     if ungroup {
         let blocked = {
             let doc = &world.resource::<Editor>().doc;
-            uniq.iter().any(|id| {
-                g.of.get(id)
-                    .and_then(|k| g.list.get(k))
-                    .is_some_and(|members| crate::modeldoor::is_pair_group(doc, members))
-            })
+            let keys: BTreeSet<u32> = uniq.iter().filter_map(|id| g.of.get(id).copied()).collect();
+            keys.iter().filter_map(|k| g.list.get(k)).any(|members| crate::modeldoor::is_pair_group(doc, members))
         };
         if blocked {
             world.insert_resource(g);
@@ -721,6 +736,19 @@ mod tests {
     use super::*;
     use crate::doc::Doc;
 
+    #[test]
+    fn group_write_error_names_no_path() {
+        let dir = std::env::temp_dir().join(format!("rh_groups_err_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("taken")).unwrap();
+        let mut doc = sample_doc();
+        let mut g = Groups { file: Some(dir.join("taken")), ..Default::default() };
+        g.list.insert(1, vec![40, 41]);
+        g.reindex();
+        let e = persist_groups(&g, &mut doc).unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!e.contains(&*dir.to_string_lossy()) && !e.contains("rh_groups_err") && !e.contains(":\\"), "{e}");
+    }
+
     fn sample_doc() -> Doc {
         let solid = |id: u64, z0: i32, z1: i32| {
             format!(
@@ -757,5 +785,41 @@ mod tests {
         let (pts, sols) = split_members(&doc, &[20, 21, 40]);
         assert_eq!(pts, vec![40]);
         assert_eq!(sols, vec![21]);
+    }
+
+    /// Hundreds of blocks of one brush entity: the model-door look at every member read that entity's whole text
+    /// once per member and per group member, and an ungroup of 650 blocks took 15 s.
+    #[test]
+    fn ungroup_of_hundreds_of_blocks_is_quick() {
+        let n = 700u64;
+        let cube = |id: u64, x: u64| {
+            let (x0, x1) = (x * 64, x * 64 + 64);
+            let side = |s: u64, p: String| format!("\t\tside\n\t\t{{\n\t\t\t\"id\" \"{s}\"\n\t\t\t\"plane\" \"{p}\"\n\t\t\t\"material\" \"DEV/A\"\n\t\t\t\"uaxis\" \"[1 0 0 0] 0.25\"\n\t\t\t\"vaxis\" \"[0 -1 0 0] 0.25\"\n\t\t}}\n");
+            let planes = [
+                format!("({x0} 64 64) ({x1} 64 64) ({x1} 0 64)"),
+                format!("({x0} 0 0) ({x1} 0 0) ({x1} 64 0)"),
+                format!("({x0} 64 64) ({x0} 0 64) ({x0} 0 0)"),
+                format!("({x1} 64 0) ({x1} 0 0) ({x1} 0 64)"),
+                format!("({x1} 64 64) ({x0} 64 64) ({x0} 64 0)"),
+                format!("({x1} 0 0) ({x0} 0 0) ({x0} 0 64)"),
+            ];
+            let sides: String = planes.into_iter().enumerate().map(|(k, p)| side(id * 10 + k as u64, p)).collect();
+            format!("\tsolid\n\t{{\n\t\t\"id\" \"{id}\"\n{sides}\t}}\n")
+        };
+        let solids: String = (0..n).map(|i| cube(100_000 + i, i)).collect();
+        let vmf = format!("versioninfo\n{{\n\t\"editorversion\" \"400\"\n}}\nworld\n{{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n}}\nentity\n{{\n\t\"id\" \"20\"\n\t\"classname\" \"func_detail\"\n{solids}}}\n");
+        let doc = Doc::from_text(PathBuf::from("many_blocks.vmf"), vmf).unwrap();
+        let mut w = World::new();
+        let bvh = std::sync::Arc::new(crate::pick::Bvh::new(Vec::new()));
+        w.insert_resource(Editor { doc, world_bvh: bvh.clone(), water_bvh: bvh, revision: 0, saved_revision: 0, touched: Default::default(), found: Default::default() });
+        w.init_resource::<Groups>();
+        let ids: Vec<u64> = (0..n).map(|i| 100_000 + i).collect();
+        group(&mut w, &ids, false).unwrap();
+        assert!(w.resource::<Groups>().has_exact(&ids));
+        let t = std::time::Instant::now();
+        group(&mut w, &ids, true).unwrap();
+        let ms = t.elapsed().as_millis();
+        assert!(w.resource::<Groups>().list.is_empty());
+        assert!(ms < 2000, "ungroup of {n} blocks took {ms} ms");
     }
 }

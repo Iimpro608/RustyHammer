@@ -144,6 +144,31 @@ fn src(v: Vec3) -> [f64; 3] {
     [s[0] as f64, s[1] as f64, s[2] as f64]
 }
 
+/// The grid on the face a hole is drawn on, its lines through the wall's own (u, v) zero, and the corner the
+/// pointer pulls; the hole's size is said by the pointer. A wall at a slant has no straight grid of its own.
+pub(crate) fn guide(world: &World, lk: &super::workgrid::Look) -> Option<super::workgrid::Guide> {
+    use super::workgrid::{Frame3, Guide};
+    let u = world.get_resource::<UiState>()?;
+    if u.tool != super::Tool::Cutout {
+        return None;
+    }
+    let d = u.cut.drag.as_ref()?;
+    let fr = d.frame;
+    if dot(fr.n, fr.t).abs() > 1e-6 {
+        return None;
+    }
+    let f = Frame3 { o: fr.at([0.0, 0.0], fr.front), u: fr.t, v: [0.0, 0.0, 1.0], n: fr.n };
+    let v = world.resource::<ViewState>();
+    let step = if v.snap && !lk.ctrl { (v.grid as f64).max(1.0) } else { 1.0 };
+    let (lo, hi) = d.rect?;
+    let far = |k: usize| if (d.press[k] - lo[k]).abs() < (d.press[k] - hi[k]).abs() { hi[k] } else { lo[k] };
+    let at = fr.at([far(0), far(1)], fr.front);
+    let mut g = Guide::new(f, vec![fr.at(lo, fr.front), fr.at(hi, fr.front)], step);
+    g.free = step <= 1.0;
+    g.mark = Some(at);
+    Some(g)
+}
+
 /// A press on a block's upright face starts a hole there.
 fn start(world: &mut World, o: [f64; 3], d: [f64; 3]) {
     let found = {

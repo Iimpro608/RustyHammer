@@ -1859,10 +1859,9 @@ fn sides_count(p: &Plan) -> (usize, usize) {
 fn presets(world: &mut World) {
     let path = world.get_resource::<crate::editor::Editor>().map(|e| e.doc.path.clone());
     if path != world.resource::<BuildUi>().preset_for {
-        let widows = path.as_ref().and_then(|p| p.file_name()).is_some_and(|n| n.to_string_lossy().to_lowercase().contains("widowsfield"));
         let mut u = world.resource_mut::<BuildUi>();
         u.preset_for = path;
-        default_materials(&mut u, widows);
+        default_materials(&mut u);
         // heights of another map mean nothing here
         u.level = None;
         u.last_top = None;
@@ -3339,6 +3338,51 @@ fn ensure_mats(world: &mut World) {
     }
 }
 
+/// The grid round the point the tool snaps to: on the level the part starts at, its lines through where the
+/// snap counts from. A rectangle being drawn is measured along its sides; walls, towers and the rest already
+/// say their lengths by the pointer.
+pub(crate) fn guide(world: &World, lk: &crate::ui::workgrid::Look) -> Option<crate::ui::workgrid::Guide> {
+    use crate::ui::workgrid::{Frame3, Guide, Sizes};
+    if world.get_resource::<crate::ui::UiState>()?.tool != crate::ui::Tool::Build {
+        return None;
+    }
+    let u = world.get_resource::<BuildUi>()?;
+    let (at, kind) = world.get_resource::<GhostLines>()?.marker?;
+    let view = world.resource::<ViewState>();
+    let grid = view.block_grid() as f64;
+    let p = to_source(at).map(|x| x as f64);
+    if let Some(g) = &u.grab {
+        // a room wall goes by whole steps from where it was taken
+        let f = Frame3::level(g.z, 0.0, [g.from[0], g.from[1], g.z]);
+        let to = add2(g.from, mul2(g.n, g.by));
+        let mut gd = Guide::new(f, vec![[g.from[0], g.from[1], g.z]], grid);
+        gd.free = lk.ctrl || !view.snap;
+        gd.mark = Some([to[0], to[1], g.z]);
+        return Some(gd);
+    }
+    if u.copy.is_none() && matches!(u.kind, Kind::Opening | Kind::Roof | Kind::Edit) || u.kind == Kind::Fence && u.fence_gate {
+        return None;
+    }
+    let draw = u.draw.as_ref();
+    let origin = match (kind, draw) {
+        (SnapKind::Angle, Some(d)) => [d.start[0], d.start[1], p[2]],
+        // a corner or a wall's line is a place of its own, not a node of the world's grid
+        (SnapKind::End | SnapKind::OnWall, _) => p,
+        _ => [0.0; 3],
+    };
+    let mut g = Guide::level_at(p, origin, grid, kind == SnapKind::Free);
+    if let Some(d) = draw {
+        g.pts.push([d.start[0], d.start[1], d.base]);
+        let s = u.snap.map_or([p[0], p[1]], |s| s.p);
+        if matches!(u.kind, Kind::Room | Kind::Floor | Kind::Ceiling | Kind::Found) && u.copy.is_none() {
+            let (lo, hi) = ([d.start[0].min(s[0]), d.start[1].min(s[1])], [d.start[0].max(s[0]), d.start[1].max(s[1])]);
+            let h = if matches!(u.kind, Kind::Room) { (d.top - d.base).max(0.0) } else { 0.0 };
+            g.sizes = (hi[0] - lo[0] >= 1.0 && hi[1] - lo[1] >= 1.0).then(|| Sizes::of_box([lo[0], lo[1], d.base], [hi[0], hi[1], d.base + h], false));
+        }
+    }
+    Some(g)
+}
+
 /// What every frame of the tool works out first, for the wall and the area tools.
 struct Frame {
     ray: Option<(Vec2, Ray3d)>,
@@ -4330,14 +4374,10 @@ fn show_ghost_lines(world: &mut World, p: &Plan) {
 }
 
 /// The roof tool: the room under the cursor gets the card's roof on a click; R turns the ridge.
-/// The card's materials for a new map. Any map gets materials from the game's own archives (hl2_misc,
-/// garrysmod), which every install has; Widows Field ships its content, so it gets its own set.
-fn default_materials(u: &mut BuildUi, widows: bool) {
-    let m = if widows {
-        ["CS_ITALY/STONEWALL02", "CS_ITALY/MARKETWALL03B", "WOOD/MILBEAMS002", "WOOD/WOODFLOOR007A", "WOOD/MILBEAMS003", "WOOD/SHINGLES004", "WOOD/MILBEAMS003", "STONE/STONEWALL013", "STONE/STONEFLOOR002"]
-    } else {
-        ["STONE/STONEWALL006A", "PLASTER/PLASTERWALL003A", "WOOD/WOODBEAM001A", "WOOD/WOODFLOOR005A", "WOOD/MILBEAMS001", "WOOD/WOODWALL003A", "WOOD/MILBEAMS001", "CONCRETE/CONCRETEWALL001A", "CONCRETE/CONCRETEFLOOR001A"]
-    };
+/// The card's materials for a new map: from the game's own archives (hl2_misc, garrysmod), which every
+/// install has.
+fn default_materials(u: &mut BuildUi) {
+    let m = ["STONE/STONEWALL006A", "PLASTER/PLASTERWALL003A", "WOOD/WOODBEAM001A", "WOOD/WOODFLOOR005A", "WOOD/MILBEAMS001", "WOOD/WOODWALL003A", "WOOD/MILBEAMS001", "CONCRETE/CONCRETEWALL001A", "CONCRETE/CONCRETEFLOOR001A"];
     let [out, inn, edge, fm, cm, mr, mu, stone, stone_top] = m.map(String::from);
     u.mats = Mats { out, inn, edge };
     (u.fm, u.cm, u.mr, u.mu, u.stone, u.stone_top) = (fm, cm, mr, mu, stone, stone_top);
@@ -5317,8 +5357,11 @@ fn area_frame(world: &mut World, f: Frame, kind: Kind, draw: Option<Draw>) {
         }
     }
     {
+        let sizes_on = world.get_resource::<crate::settings::Settings>().is_some_and(|s| s.block_sizes);
         let mut u = world.resource_mut::<BuildUi>();
         u.readout = match &pending {
+            // with sizes along its sides (workgrid) the rectangle is not measured twice
+            Some(Pending::Room { .. } | Pending::Rect { .. }) if sizes_on => None,
             Some(Pending::Room { a, b, .. } | Pending::Rect { a, b, .. }) => {
                 let (w, h) = ((b[0] - a[0]).abs(), (b[1] - a[1]).abs());
                 let m = |v: f64| format!("{:.2}", v / UNITS_PER_M).replace('.', ",");

@@ -4,7 +4,7 @@ import json, os, shutil, socket, subprocess, sys, time
 
 import ownport
 
-SB = 'C:/rh_sandbox'
+SB = 'C:/Users/user/AppData/Local/Temp/tmp/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad'
 W = SB + '/sbworld'
 SHOTS = W + '/shots'
 # WF_EXE: check a published build instead of this branch's own
@@ -253,7 +253,7 @@ def keys(info, code):
 
 def saved_bytes(ed, name):
     """The map as the editor writes it, through a copy that is gone right after: each copy of Widows Field
-    is 28 MB, a runner keeps at most two."""
+    is 28 MB, an agent keeps at most two."""
     path = W + '/maps/' + name
     ed.call(cmd='save', path=path)
     try:

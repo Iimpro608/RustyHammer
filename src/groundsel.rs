@@ -293,7 +293,8 @@ fn src(o: Vec3, d: Vec3) -> (V3, V3) {
 pub fn all_ground(world: &World) -> BTreeSet<u64> {
     let (Some(t), Some(ed)) = (world.get_resource::<Terrain>(), world.get_resource::<Editor>()) else { return BTreeSet::new() };
     let hidden = world.get_resource::<Brushes>().map(|b| &b.hidden);
-    t.by_solid.keys().copied().filter(|id| matches!(ed.doc.solid_owner(*id), Some(SolidOwner::World)) && ed.doc.solid(*id).is_some() && !hidden.is_some_and(|h| h.contains(id))).collect()
+    // paint on the sides of blocks is not ground: it goes with its block
+    t.by_solid.iter().filter(|(_, ps)| !ps.iter().any(|&i| t.patches[i].sheet)).map(|(id, _)| *id).filter(|id| matches!(ed.doc.solid_owner(*id), Some(SolidOwner::World)) && ed.doc.solid(*id).is_some() && !hidden.is_some_and(|h| h.contains(id))).collect()
 }
 
 /// The ground square a Bevy-space ray meets first, and how far along it.
@@ -304,7 +305,7 @@ pub fn hit(world: &World, o: Vec3, d: Vec3) -> Option<(u64, f64)> {
     let (os, ds) = src(o, d);
     let mut best: Option<(u64, f64)> = None;
     for p in &t.patches {
-        if b.is_some_and(|b| b.hidden.contains(&p.solid)) || !matches!(ed.doc.solid_owner(p.solid), Some(SolidOwner::World)) {
+        if p.sheet || b.is_some_and(|b| b.hidden.contains(&p.solid)) || !matches!(ed.doc.solid_owner(p.solid), Some(SolidOwner::World)) {
             continue;
         }
         if let Some(h) = p.ray(os, ds, best.map_or(1e7, |b| b.1)) {
@@ -1742,10 +1743,6 @@ mod tests {
             saved_revision: 0,
             touched: Default::default(),
             found: Default::default(),
-            unrecorded: None,
-            forget: Vec::new(),
-            recorded: Default::default(),
-            opened_recorded: None,
         });
         w.init_resource::<crate::editor::History>();
         let mut g = GroundSel::default();

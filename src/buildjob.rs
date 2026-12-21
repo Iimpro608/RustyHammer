@@ -1,9 +1,7 @@
 //! «Собрать»: the build dialog with its modes (черновик, область, полная), live progress per stage,
-//! cancel, and the first error in plain Russian with a jump to the place. The work itself is
-//! `edits.py build --mode=…` (build_hammer/tools/buildmodes.py); it reports through `@@ {json}` lines.
+//! cancel, and the first error in plain Russian with a jump to the place. The work itself is `plainbuild`.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -117,14 +115,9 @@ fn game_name_words(n: &str) -> String {
     format!("В игре карта будет называться «{n}»: в имени её файла есть буквы или знаки, которых игра не понимает. Сам файл не переименован.")
 }
 
-/// The log file of a stage: a plain build keeps them in `log_dir`, the working copy's build in its own output.
-fn stage_log(job: &Job, st: &JobState, stage: &str) -> PathBuf {
-    if let Some(d) = &st.log_dir {
-        return d.join(format!("{stage}.log"));
-    }
-    let d = std::env::var_os("WF_OUT_DIR").map(PathBuf::from).unwrap_or_else(|| crate::scene::default_paths().wf.join("build_hammer/out"));
-    let d = if job.mode == "area" { d.join("area") } else { d };
-    d.join(format!("{stage}.log"))
+/// The log file of a stage, once the build has said where its logs are.
+fn stage_log(st: &JobState, stage: &str) -> Option<PathBuf> {
+    st.log_dir.as_ref().map(|d| d.join(format!("{stage}.log")))
 }
 
 fn shown_window(world: &mut World) -> bool {
@@ -221,8 +214,6 @@ pub struct BuildUi {
     pub job: Option<Job>,
     pub show_job: bool,
     pub copied: Option<Instant>,
-    /// The open map is not the working copy: built by plainbuild, without area and install.
-    pub plain: bool,
     /// Why the last «Собрать» of the open dialog did not start.
     pub refused: Option<String>,
     /// «Собрать навигацию», and why it cannot be ticked here (no NavGen).
@@ -236,7 +227,7 @@ pub struct BuildUi {
 
 impl Default for BuildUi {
     fn default() -> Self {
-        Self { dialog: false, mode: "draft".into(), install: false, launch: false, gentle: false, around_selection: false, radius: 1536.0, plan: None, job: None, show_job: false, copied: None, plain: false, refused: None, nav: false, nav_off: None, opened_log: None, copy_asked: false }
+        Self { dialog: false, mode: "draft".into(), install: false, launch: false, gentle: false, around_selection: false, radius: 1536.0, plan: None, job: None, show_job: false, copied: None, refused: None, nav: false, nav_off: None, opened_log: None, copy_asked: false }
     }
 }
 
@@ -285,10 +276,9 @@ pub fn busy() -> bool {
     BUSY.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Any build of the working copy still running, mode build or the older plain one.
+/// A build of the open map is still running.
 pub fn running(world: &World) -> bool {
     world.get_resource::<BuildUi>().is_some_and(|b| b.job.as_ref().is_some_and(|j| j.running()))
-        || world.get_resource::<Actions>().is_some_and(|a| a.build.as_ref().is_some_and(|b| !b.proc.done()))
 }
 
 pub fn add(app: &mut App) {
@@ -302,7 +292,7 @@ fn open_requests(mut b: ResMut<BuildUi>, mut actions: ResMut<Actions>) {
         let st = job.state.lock().unwrap();
         error = st.error.is_some();
         let failed = st.error.as_ref().and_then(|e| e.get("log")).and_then(|x| x.as_str()).filter(|l| !l.is_empty()).map(str::to_string);
-        let ran = st.current.as_deref().filter(|s| matches!(*s, "vbsp" | "vvis" | "vrad")).map(|s| stage_log(job, &st, s).display().to_string());
+        let ran = st.current.as_deref().filter(|s| matches!(*s, "vbsp" | "vvis" | "vrad")).and_then(|s| stage_log(&st, s)).map(|p| p.display().to_string());
         if let Some(l) = failed.or(ran) {
             *LAST_LOG.lock().unwrap() = Some(l);
         }
@@ -349,7 +339,7 @@ fn after_finish(mut b: ResMut<BuildUi>, paths: Res<crate::AppPaths>) {
     let st = job.state.lock().unwrap();
     let Some(fin) = st.finished.clone() else { return };
     drop(st);
-    let map = fin.get("map").and_then(|m| m.as_str()).unwrap_or(crate::limits::TEST_NAME).to_string();
+    let map = fin.get("map").and_then(|m| m.as_str()).unwrap_or_default().to_string();
     if let Some(g) = fin.get("gmod").and_then(|g| g.as_str()) {
         gmod = g.into();
     }
@@ -368,97 +358,6 @@ fn no_window(c: &mut Command) {
 }
 #[cfg(not(windows))]
 fn no_window(_: &mut Command) {}
-
-/// The project's own content folder: the compilers search it first and the packer takes from it. The plan gets
-/// it too — what a build may reuse depends on the folders it reads.
-const OWN_CONTENT: &str = "WF_PROJECT_CONTENT";
-
-fn spawn(python: &std::path::Path, script: &std::path::Path, args: &[String], own: Option<&std::path::Path>) -> Result<(u32, Arc<Mutex<JobState>>), String> {
-    let mut c = Command::new(python);
-    c.arg("-u").arg(script).args(args).env("PYTHONIOENCODING", "utf-8").env("PYTHONUTF8", "1");
-    if let Some(d) = own {
-        c.env(OWN_CONTENT, d);
-    }
-    if let Some(dir) = script.parent() {
-        c.current_dir(dir);
-    }
-    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    no_window(&mut c);
-    let mut child = c.spawn().map_err(|e| format!("{}: {e}", python.display()))?;
-    let pid = child.id();
-    let state = Arc::new(Mutex::new(JobState::default()));
-    let out = child.stdout.take().unwrap();
-    let err = child.stderr.take().unwrap();
-    let s1 = state.clone();
-    let t1 = crate::bg::spawn(move || {
-        for l in BufReader::new(out).lines().map_while(Result::ok) {
-            take_line(&s1, l);
-        }
-    });
-    let s2 = state.clone();
-    let t2 = crate::bg::spawn(move || {
-        for l in BufReader::new(err).lines().map_while(Result::ok) {
-            s2.lock().unwrap().lines.push(l);
-        }
-    });
-    let s3 = state.clone();
-    crate::bg::spawn(move || {
-        let code = child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
-        let _ = t1.join();
-        let _ = t2.join();
-        let out = s3.lock().unwrap().finished.as_ref().and_then(|f| f.get("out")?.as_str().map(std::path::PathBuf::from));
-        let lost = out.filter(|_| code == 0).map(|p| crate::opt::lost_of(&p)).unwrap_or_default();
-        let mut s = s3.lock().unwrap();
-        s.lost = lost;
-        s.exit = Some(code);
-    });
-    Ok((pid, state))
-}
-
-fn take_line(st: &Arc<Mutex<JobState>>, l: String) {
-    let mut s = st.lock().unwrap();
-    let Some(js) = l.strip_prefix("@@ ") else {
-        s.lines.push(l);
-        return;
-    };
-    let Ok(v) = serde_json::from_str::<Value>(js) else { return };
-    let get = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
-    match v.get("ev").and_then(|e| e.as_str()).unwrap_or("") {
-        "plan" => {
-            s.stages = v.get("stages").and_then(|x| x.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
-            s.why = get("why");
-            if let Some(m) = v.get("estimate").and_then(|e| e.as_object()) {
-                for (k, x) in m {
-                    if let Some(f) = x.as_f64() {
-                        s.estimate.insert(k.clone(), f);
-                    }
-                }
-            }
-        }
-        "stage" => {
-            s.current = Some(get("stage"));
-            s.stage_started = Some(Instant::now());
-        }
-        "pct" => {
-            let pct = v.get("pct").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-            s.step.insert(get("stage"), (get("step"), pct));
-        }
-        "done" => {
-            let sec = v.get("sec").and_then(|x| x.as_f64()).unwrap_or(0.0);
-            s.done.insert(get("stage"), sec);
-        }
-        "error" => {
-            if s.error.is_none() {
-                s.error = Some(v.clone());
-            }
-        }
-        "finished" => s.finished = Some(v.clone()),
-        "area" => s.area = Some(v.clone()),
-        "pak" => s.pak = Some(v.clone()),
-        "reuse" => s.reused.extend(v.get("items").and_then(|x| x.as_array()).into_iter().flatten().filter_map(|x| x.as_str().map(String::from))),
-        _ => {}
-    }
-}
 
 fn kill_tree(pid: u32) {
     let mut c = Command::new("taskkill");
@@ -579,9 +478,6 @@ fn start(world: &mut World, mut req: CompileReq) -> Result<Value, String> {
     if world.resource::<BuildUi>().job.as_ref().is_some_and(|j| j.running()) {
         return Err("a build is already running".into());
     }
-    if world.resource::<Actions>().build.as_ref().is_some_and(|b| !b.proc.done()) {
-        return Err("a build is already running".into());
-    }
     if let Some(why) = crate::buildnav::busy(world) {
         return Err(why.into());
     }
@@ -612,123 +508,31 @@ fn start(world: &mut World, mut req: CompileReq) -> Result<Value, String> {
     }
     // ensure files referenced by the map's ground blends (flat normal, companions) exist before packing
     crate::paint::ensure_map_blend_files(world);
-    if crate::app::is_plain(world) {
-        let area = if mode == "area" { Some(area_box(world, &req)?) } else { None };
-        let parts = req.areas.clone().filter(|p| !p.is_empty());
-        return crate::plainbuild::start(world, &req, area.map(|(b, s)| (parts.unwrap_or_else(|| vec![b]), s)));
+    // recoloured faces name copies of their materials: the compilers and the packing need the files
+    if let Err(e) = crate::tone::bake_map(world) {
+        crate::ui::modebar::say(world, e, None);
     }
-    let paths = &world.resource::<crate::AppPaths>().0;
-    let edit_vmf = paths.edit_vmf();
-    let (python, script) = (paths.python.clone(), paths.edits_py.clone());
-    let backups = paths.edit_dir.join("backups");
-    let out = crate::limits::out_dir(paths);
     if world.get_resource::<Editor>().is_none() {
         return Err("the map is not loaded".into());
     }
     let area = if mode == "area" { Some(area_box(world, &req)?) } else { None };
-    {
-        let ed = world.resource::<Editor>();
-        if ed.doc.path.canonicalize().ok() != edit_vmf.canonicalize().ok() {
-            return Err("only the working copy can be built".into());
-        }
-    }
-    // edits.py records the edits itself before compiling, so the file only has to be current
-    if world.resource::<Editor>().doc.is_dirty() {
-        world.resource::<Editor>().doc.check_disk()?;
-        let text = world.resource::<Editor>().doc.render();
-        crate::doc::write_atomic(&edit_vmf, &text, Some(&backups))?;
-        let mut ed = world.resource_mut::<Editor>();
-        ed.doc.disk = crate::doc::stamp(&edit_vmf);
-        ed.doc.rebase(text)?;
-        ed.saved_revision = ed.revision;
-    }
-    if mode != "area" {
-        crate::limits::write_snapshot(&out, &world.resource::<Editor>().doc);
-    }
-    // nothing goes into the game folder unless asked for
-    let install = req.install.unwrap_or(false);
-    let launch = req.launch.unwrap_or(false) && install;
-    let gentle = req.gentle.unwrap_or(false);
-    let mut args = vec!["build".to_string(), format!("--mode={mode}")];
-    if install {
-        args.push("--install".into());
-    }
-    if gentle {
-        args.push("--gentle".into());
-    }
-    if let Some((b, s)) = area {
-        args.push(format!("--box={},{},{},{},{},{}", b[0], b[1], b[2], b[3], b[4], b[5]));
-        args.push(format!("--spawn={},{},{}", s[0], s[1], s[2]));
-    }
-    let own = crate::content::shared().root.clone().filter(|d| d.is_dir());
-    let (pid, state) = spawn(&python, &script, &args, own.as_deref())?;
-    // the generator's own build knows nothing of «Материалы модели»
-    {
-        let swapped = world.resource::<Editor>().doc.points().filter(|(_, e)| !crate::slots::keys_of(e).is_empty()).count();
-        if swapped > 0 {
-            let ru = format!("У {swapped} моделей заменены материалы, но эта карта собирается своей программой — в игре они будут со своими материалами.");
-            let mut s = state.lock().unwrap();
-            s.lines.push(format!("внимание: {ru}"));
-            s.notes.push(ru);
-        }
-    }
-    // ground or water dug under the map's floor is lost in the game; this flow cannot lower the floor
-    {
-        let (text, st) = (world.resource::<Editor>().doc.render(), state.clone());
-        crate::bg::spawn(move || {
-            if let Some(line) = crate::plainbuild::seal_under(&edit_vmf, text).ok().and_then(|(_, u)| u.say_generated()) {
-                crate::wlog!("сборка: {line}");
-                let mut s = st.lock().unwrap();
-                s.lines.push(line.to_string());
-                s.note = Some((line.to_string(), true));
-            }
-        });
-    }
-    let mut b = world.resource_mut::<BuildUi>();
-    b.job = Some(Job { mode: mode.clone(), pid, started: Instant::now(), launch, launched: None, state, nav: crate::buildnav::Step::asked(req.nav.unwrap_or(false), &mode) });
-    b.dialog = false;
-    b.show_job = true;
-    Ok(json!({"started": true, "mode": mode, "install": install, "launch": launch, "gentle": gentle, "box": area.map(|a| a.0), "spawn": area.map(|a| a.1)}))
+    let parts = req.areas.clone().filter(|p| !p.is_empty());
+    crate::plainbuild::start(world, &req, area.map(|(b, s)| (parts.unwrap_or_else(|| vec![b]), s)))
 }
 
 fn plan(world: &mut World) -> Result<Value, String> {
-    let plain = crate::app::is_plain(world);
-    world.resource_mut::<BuildUi>().plain = plain;
-    if plain {
-        // the readiness list at the top of the dialog, without the hole test: the build itself finds holes
-        crate::ready::scan(world);
-        let v = crate::plainbuild::plan(world);
-        let mut b = world.resource_mut::<BuildUi>();
-        // a map of its own goes into the game only when ticked for this build
-        b.install = false;
-        b.launch = false;
-        b.plan = Some(Arc::new(Mutex::new(PlanState { result: Some(Ok(v.clone())) })));
-        return Ok(v);
+    if world.get_resource::<Editor>().is_none() {
+        return Err("the map is not loaded".into());
     }
-    let paths = &world.resource::<crate::AppPaths>().0;
-    let (python, script) = (paths.python.clone(), paths.edits_py.clone());
-    let out = crate::limits::out_dir(paths);
-    let Some(ed) = world.get_resource::<Editor>() else { return Err("the map is not loaded".into()) };
-    // the document as it is now, saved or not
-    let tmp = out.join(".plan.vmf");
-    let _ = std::fs::create_dir_all(&out);
-    std::fs::write(&tmp, ed.doc.render()).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    let own = crate::content::shared().root.clone().filter(|d| d.is_dir());
-    let slot = Arc::new(Mutex::new(PlanState::default()));
-    let s2 = slot.clone();
-    crate::bg::spawn(move || {
-        let env: Vec<(&str, &std::path::Path)> = own.iter().map(|d| (OWN_CONTENT, d.as_path())).collect();
-        let r = crate::owner::run_env(&python, &script, &["plan", &tmp.display().to_string()], &env).and_then(|(code, lines)| {
-            let last = lines.iter().rev().find(|l| l.trim_start().starts_with('{')).cloned().unwrap_or_default();
-            if code != 0 {
-                return Err(lines.join(" | "));
-            }
-            serde_json::from_str::<Value>(&last).map_err(|e| format!("plan: {e}"))
-        });
-        s2.lock().unwrap().result = Some(r);
-    });
-    world.resource_mut::<BuildUi>().plan = Some(slot);
-    Ok(json!({"planning": true}))
+    // the readiness list at the top of the dialog, without the hole test: the build itself finds holes
+    crate::ready::scan(world);
+    let v = crate::plainbuild::plan(world);
+    let mut b = world.resource_mut::<BuildUi>();
+    // a map goes into the game only when ticked for this build
+    b.install = false;
+    b.launch = false;
+    b.plan = Some(Arc::new(Mutex::new(PlanState { result: Some(Ok(v.clone())) })));
+    Ok(v)
 }
 
 /// A stage's own time swings by a second or two between runs, so only a clear overrun counts.
@@ -912,7 +716,7 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
     let mut over: Vec<String> = Vec::new();
     egui::Window::new("Собрать карту").constrain_to(work).open(&mut open).collapsible(false).resizable(false).default_width(460.0).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
         egui::ScrollArea::vertical().id_salt("build_dialog").max_height(body_max).auto_shrink([false, true]).show(ui, |ui| {
-        if b.plain {
+        {
             let rows = crate::ready::rows();
             if !rows.is_empty() {
                 form::boxed(ui, icons, Some(Icon::Problems), "Перед сборкой", "build:ready_box", |ui| {
@@ -941,11 +745,6 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
                 let text = format!("{} Что вне их, в сборку не попадёт; каждая область закрыта небом.", crate::cordon::say_names("Соберутся только области сборки", &on));
                 let r = ui.add(egui::Label::new(egui::RichText::new(text).size(13.0).color(theme::ACCENT)).wrap());
                 theme::mark(ui.ctx(), "build:cordon", r.rect);
-                // the generator of this map cuts one box: the one around all the areas
-                if !b.plain && c.build_boxes().len() > 1 {
-                    let r = ui.add(egui::Label::new(theme::faint("Для этой карты сборка возьмёт и место между областями.")).wrap());
-                    theme::mark(ui.ctx(), "build:cordon:between", r.rect);
-                }
                 let tex = icons.and_then(|i| i.tex.get(crate::icons::Icon::OptAreaAll.id()));
                 let all = match tex {
                     Some(t) => ui.add(egui::Button::image_and_text(egui::Image::new((t.id(), egui::vec2(16.0, 16.0))).tint(theme::TEXT), "Собирать всю карту")),
@@ -960,18 +759,10 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
             ui.add_space(4.0);
         }
         form::boxed(ui, icons, Some(Icon::Settings), "Как собрать", "build:modes", |ui| {
-            let whys: Vec<String> = MODES
-                .iter()
-                .map(|(id, _, _)| {
-                    let why = plan.as_ref().and_then(|p| p.as_ref().ok()).and_then(|p| p.get(*id)).and_then(|m| m.get("why")).and_then(|w| w.as_str()).unwrap_or("");
-                    if why.is_empty() || *id == "area" || b.plain { String::new() } else { why.to_string() }
-                })
-                .collect();
             let list: Vec<form::Tile> = MODES
                 .iter()
-                .zip(&whys)
                 .zip([Icon::BuildDraft, Icon::BuildArea, Icon::BuildFull])
-                .map(|(((id, label, about), why), icon)| form::Tile {
+                .map(|((id, label, about), icon)| form::Tile {
                     icon: Some(icon),
                     title: *label,
                     right: match &plan {
@@ -982,7 +773,7 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
                         None => "считаю…".into(),
                     },
                     about,
-                    faint: why.clone(),
+                    faint: String::new(),
                     mark: format!("build:mode:{id}"),
                 })
                 .collect();
@@ -1011,14 +802,14 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
             if let Some(Err(e)) = &plan {
                 ui.colored_label(theme::WARN, format!("Время не посчитать: {}", crate::log::ru(e)));
             } else {
-                crate::opt::cost::summary(ui, plan.as_ref().and_then(|p| p.as_ref().ok()), b.plain, actions);
+                crate::opt::cost::summary(ui, plan.as_ref().and_then(|p| p.as_ref().ok()), actions);
             }
         });
-        missing = match (&plan, b.plain) {
-            (Some(Ok(p)), true) => p.get("missing").and_then(|m| m.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
+        missing = match &plan {
+            Some(Ok(p)) => p.get("missing").and_then(|m| m.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
             _ => Vec::new(),
         };
-        if b.plain && !missing.is_empty() {
+        if !missing.is_empty() {
             let (_, pressed) = form::warning(ui, icons, None, true, &missing.join("\n"), "Без этого карту не собрать.", "Настройки сборки…", "build:settings", false);
             if pressed {
                 crate::ui::buildset::open();
@@ -1033,7 +824,7 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
             }
         }
         form::boxed(ui, icons, Some(Icon::BuildAfter), "После сборки", "build:after", |ui| {
-            if b.plain {
+            {
                 let (to, exists) = match &plan {
                     Some(Ok(p)) => (p.get("install_to").and_then(|x| x.as_str()).map(String::from), p.get("install_exists").and_then(|x| x.as_bool()).unwrap_or(false)),
                     _ => (None, false),
@@ -1055,13 +846,6 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
                 if !b.install {
                     b.launch = false;
                 }
-            } else {
-                form::check(ui, &mut b.install, "Положить в игру как rp_wf_edit", "", "build:install");
-                form::nested(ui, |ui| {
-                    ui.add_enabled_ui(b.install, |ui| {
-                        form::check(ui, &mut b.launch, "Открыть карту в Garry's Mod после сборки", "", "");
-                    });
-                });
             }
             form::check(ui, &mut b.gentle, "Щадящий режим", "", "build:gentle")
                 .on_hover_text("Сборка идёт в фоне на половине ядер: компьютером можно пользоваться, но собирается в несколько раз дольше.");
@@ -1071,9 +855,6 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
                 theme::mark(ui.ctx(), "build:own", r.rect);
             }
         });
-        if ed.is_some_and(|e| e.doc.is_dirty()) {
-            form::note(ui, "Несохранённые правки сначала запишутся в рабочую копию.");
-        }
         });
         // outside the scrolled part: the choice it offers is made right before «Собрать»
         ui.add_space(4.0);
@@ -1089,13 +870,11 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
         if let Some(why) = &b.refused {
             let r = ui.add(egui::Label::new(egui::RichText::new(format!("Сборка не началась: {why}")).size(13.5).color(theme::ERROR)).wrap());
             theme::mark(ui.ctx(), "build:refused", r.rect);
-            if b.plain {
-                let r = ui.button("Настройки сборки…");
-                theme::mark(ui.ctx(), "build:settings", r.rect);
-                if r.clicked() {
-                    crate::ui::buildset::open();
-                    close_for_settings = true;
-                }
+            let r = ui.button("Настройки сборки…");
+            theme::mark(ui.ctx(), "build:settings", r.rect);
+            if r.clicked() {
+                crate::ui::buildset::open();
+                close_for_settings = true;
             }
         }
     });
@@ -1414,7 +1193,7 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
         }
         if let Some(f) = &st.finished {
             theme::rule(ui);
-            let map = f.get("map").and_then(|x| x.as_str()).unwrap_or(crate::limits::TEST_NAME);
+            let map = f.get("map").and_then(|x| x.as_str()).unwrap_or_default();
             let mb = f.get("mb").and_then(|x| x.as_f64()).map(|m| format!(", {m:.0} МБ")).unwrap_or_default();
             ui.label(egui::RichText::new(format!("Карта собрана{mb}.")).color(theme::AXIS[1]));
             if let Some(n) = st.pak.as_ref().and_then(|p| p.get("own_files")).and_then(|n| n.as_u64()) {
@@ -1492,7 +1271,7 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
             });
             if let Some(stage) = st.current.as_deref().filter(|s| matches!(*s, "vbsp" | "vvis" | "vrad")) {
                 if ui.small_button(format!("Открыть журнал {stage}")).clicked() {
-                    open_log = Some(stage_log(job, &st, stage).display().to_string());
+                    open_log = stage_log(&st, stage).map(|p| p.display().to_string());
                 }
             }
         });

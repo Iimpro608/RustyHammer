@@ -183,10 +183,16 @@ pub fn snap(p: V3, step: f64) -> V3 {
     [(p[0] / step).round() * step, (p[1] / step).round() * step, p[2]]
 }
 
-/// Catmull-Rom through the points, sampled about every `step` units, with the width carried along. A closed
-/// outline wraps around; its last sample is not repeated.
+/// The most samples a curve takes: a line longer than this many steps is sampled more sparsely.
+pub const CURVE_SAMPLES: f64 = 20_000.0;
+
+/// Catmull-Rom through the points, sampled about every `step` units (at most [`CURVE_SAMPLES`] in all), with the
+/// width carried along. A closed outline wraps around; its last sample is not repeated.
 pub fn curve(pts: &[V3], widths: &[f64], closed: bool, step: f64) -> Vec<(V3, f64)> {
     let n = pts.len();
+    let ring = if closed && n > 2 { n } else { n.saturating_sub(1) };
+    let total: f64 = (0..ring).map(|i| d2(pts[i], pts[(i + 1) % n])).filter(|x| x.is_finite()).sum();
+    let step = step.max(total / CURVE_SAMPLES);
     let w = |i: usize| widths.get(i).copied().unwrap_or(0.0);
     if n < 2 {
         return pts.iter().enumerate().map(|(i, p)| (*p, w(i))).collect();

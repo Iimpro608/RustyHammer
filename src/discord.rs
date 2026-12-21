@@ -399,7 +399,6 @@ fn feed(
     ed: Option<Res<crate::editor::Editor>>,
     view: Option<Res<crate::editor::ViewState>>,
     build: Option<Res<crate::buildjob::BuildUi>>,
-    actions: Option<Res<crate::actions::Actions>>,
 ) {
     let now = Instant::now();
     if next.is_some_and(|t| now < t) && !set.is_changed() {
@@ -410,7 +409,7 @@ fn feed(
         let on_map = crate::license::ok() && !session.start && ed.is_some();
         let name = ed.as_ref().filter(|_| set.discord_map).and_then(|e| e.doc.path.file_stem().map(|s| s.to_string_lossy().into_owned()));
         let mode = view.as_ref().map(|v| v.mode).filter(|m| *m != crate::modes::Mode::All).map(|m| m.def().label);
-        let building = build.as_ref().is_some_and(|b| b.job.as_ref().is_some_and(|j| j.running())) || actions.as_ref().is_some_and(|a| a.build.as_ref().is_some_and(|b| !b.proc.done()));
+        let building = build.as_ref().is_some_and(|b| b.job.as_ref().is_some_and(|j| j.running()));
         status(&Seen { start_screen: !on_map, building, together: crate::collab::client::shared(), map: name.as_deref(), mode })
     });
     if last.as_ref() == Some(&want) {

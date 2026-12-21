@@ -309,6 +309,9 @@ fn top_block_at(text: &str, names: &[&str]) -> Option<usize> {
 }
 
 fn connections_block(subs: &str) -> String {
+    if !subs.contains("connections") {
+        return String::new();
+    }
     let mut out = String::new();
     let mut depth = 0i32;
     let mut inside = false;
@@ -415,6 +418,17 @@ impl IdPreview {
     }
 }
 
+/// Shared by selection, handles and the property card. Duplicate names must remain distinguishable.
+#[derive(Default)]
+pub struct LinkLookup {
+    pub named: BTreeMap<String, Vec<u64>>,
+    pub children: BTreeMap<String, Vec<u64>>,
+    pub brushes: BTreeMap<u64, Vec<u64>>,
+    pub repairs: BTreeMap<String, u64>,
+    pub door_refs: BTreeMap<String, Vec<u64>>,
+    pub senders: Vec<u64>,
+}
+
 pub struct Doc {
     pub path: PathBuf,
     text: String,
@@ -447,6 +461,7 @@ pub struct Doc {
     /// The same for what names and links read: an entity coming or going, its keyvalues other than its place
     /// and turn, its outputs. Dragging a thing about leaves it alone.
     links_rev: u64,
+    links: std::sync::OnceLock<LinkLookup>,
     /// Which opening of a map this is: a save rebases the Doc (new epoch) but keeps it.
     pub opened: u64,
     /// Size and time of `path` on disk when it was read or last written here; None when not known.
@@ -844,6 +859,7 @@ impl Doc {
             extras: BTreeMap::new(),
             solids_rev: next_heads(),
             links_rev: next_heads(),
+            links: Default::default(),
             lease: None,
             lease_next: None,
             asides: BTreeMap::new(),
@@ -1347,6 +1363,7 @@ impl Doc {
         self.heads_rev = next_heads();
         if self.link_sig(id) != before {
             self.links_rev = next_heads();
+            self.links.take();
         }
         if let Some(s) = self.slots.get(&id) {
             if s.orig != s.cur {
@@ -1469,6 +1486,7 @@ impl Doc {
         self.net_note(NetKey::Head(id));
         self.heads_rev = next_heads();
         self.links_rev = next_heads();
+        self.links.take();
         let mut touched = Vec::new();
         for (sid, s) in self.solids.iter_mut() {
             if let SolidOwner::New { id: e, .. } = &s.owner {
@@ -1484,19 +1502,69 @@ impl Doc {
         Ok(touched)
     }
 
-    /// Every live entity's id with its head: point entities, brush entities of the file and new ones.
-    pub fn heads(&self) -> Vec<(u64, Head)> {
-        let mut out: Vec<(u64, Head)> = self.order.iter().filter_map(|id| self.get(*id).map(|e| (*id, Head { kv: e.kv.clone(), conn: e.conn() }))).filter(|(id, _)| self.slots[id].point || !self.emptied(*id)).collect();
-        let mut seen: BTreeSet<u64> = BTreeSet::new();
-        for s in self.solids.values() {
-            if let (SolidOwner::New { id, .. }, Some(_)) = (&s.owner, &s.cur) {
-                if seen.insert(*id) {
-                    if let Some(h) = self.head(*id) {
-                        out.push((*id, h));
-                    }
+    pub fn links(&self) -> &LinkLookup {
+        self.links.get_or_init(|| {
+            let mut ix = LinkLookup::default();
+            for (sid, owner) in self.solids() {
+                if let Some(id) = owner.entity() {
+                    ix.brushes.entry(id).or_default().push(sid);
                 }
             }
+            self.visit_heads(|id, kv, subs| {
+                let value = |key: &str| kv.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.trim()).filter(|v| !v.is_empty());
+                if let Some(n) = value("targetname") {
+                    ix.named.entry(n.to_ascii_lowercase()).or_default().push(id);
+                }
+                if let Some(n) = value("parentname") {
+                    ix.children.entry(n.to_ascii_lowercase()).or_default().push(id);
+                }
+                for k in ["slavename", "chainstodoor"] {
+                    if let Some(n) = value(k) {
+                        ix.door_refs.entry(n.to_ascii_lowercase()).or_default().push(id);
+                    }
+                }
+                if value("rh_fix_part") == Some("fix") && let Some(n) = value("rh_fix_of") {
+                    ix.repairs.entry(n.to_ascii_lowercase()).or_insert(id);
+                }
+                if subs.contains("connections") {
+                    ix.senders.push(id);
+                }
+            });
+            ix
+        })
+    }
+
+    /// File order, followed by new brush owners in first live brush order. Find emptied owners
+    /// in one pass instead of searching all brushes for every entity.
+    pub fn visit_heads(&self, mut visit: impl FnMut(u64, &[(String, String)], &str)) {
+        let mut removed = BTreeSet::new();
+        let mut live = BTreeSet::new();
+        let mut new = Vec::new();
+        for s in self.solids.values() {
+            match &s.owner {
+                SolidOwner::Entity(id) if s.cur.is_some() => { live.insert(*id); }
+                SolidOwner::Entity(id) if s.range.is_some() => { removed.insert(*id); }
+                SolidOwner::New { id, kv, conn } if s.cur.is_some() && live.insert(*id) => new.push((*id, kv, conn)),
+                _ => {}
+            }
         }
+        for id in &self.order {
+            let s = &self.slots[id];
+            if let Some(e) = &s.cur && (s.point || !removed.contains(id) || live.contains(id)) {
+                visit(*id, &e.kv, &e.subs);
+            }
+        }
+        for (id, kv, conn) in new {
+            let mut all = vec![("id".to_string(), id.to_string())];
+            all.extend(kv.iter().filter(|(k, _)| k != "id").cloned());
+            visit(id, &all, conn);
+        }
+    }
+
+    /// Every live entity's id with its head: point entities, brush entities of the file and new ones.
+    pub fn heads(&self) -> Vec<(u64, Head)> {
+        let mut out = Vec::with_capacity(self.order.len());
+        self.visit_heads(|id, kv, subs| out.push((id, Head { kv: kv.to_vec(), conn: connections_block(subs) })));
         out
     }
 
@@ -1591,6 +1659,7 @@ impl Doc {
             // removing or restoring a brush can take its entity away or bring it back
             if s.cur.is_some() != text.is_some() {
                 self.links_rev = next_heads();
+                self.links.take();
             }
         }
         self.solids_rev = next_heads();
@@ -1620,6 +1689,7 @@ impl Doc {
         if owner != SolidOwner::World {
             self.heads_rev = next_heads();
             self.links_rev = next_heads();
+            self.links.take();
         }
         self.solids_rev = next_heads();
         // its sides carry ids of their own: a brush laid back from elsewhere (a parked tab, a crash copy) may hold
@@ -2108,6 +2178,26 @@ mod tests {
     const SAMPLE: &str = "versioninfo\n{\n\t\"editorversion\" \"400\"\n}\nworld\n{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n\tsolid\n\t{\n\t\t\"id\" \"2\"\n\t}\n}\nentity\n{\n\t\"id\" \"5\"\n\t\"classname\" \"prop_static\"\n\t\"origin\" \"1 2 3\"\n\tconnections\n\t{\n\t\t\"OnUser1\" \"a,b,,0,-1\"\n\t}\n}\nentity\n{\n\t\"id\" \"9\"\n\t\"classname\" \"func_detail\"\n\tsolid\n\t{\n\t\t\"id\" \"10\"\n\t}\n}\ncameras\n{\n\t\"activecamera\" \"-1\"\n}\n";
 
     #[test]
+    fn link_lookup_tracks_renames_and_last_brush_removal() {
+        let mut d = Doc::from_text("test.vmf".into(), "world\n{\n\t\"id\" \"1\"\n}\n".into()).unwrap();
+        let owner = SolidOwner::New { id: 3, kv: vec![("classname".into(), "func_door".into()),
+            ("targetname".into(), "Gate".into())], conn: String::new() };
+        d.add_solid(4, "solid\n{\n\"id\" \"4\"\n}\n".into(), owner).unwrap();
+        assert_eq!(d.links().named["gate"], [3]);
+        let mut h = d.head(3).unwrap();
+        h.set("targetname", "West");
+        d.set_head(3, &h).unwrap();
+        assert!(!d.links().named.contains_key("gate"));
+        assert_eq!(d.links().named["west"], [3]);
+        let text = d.solid(4).unwrap().to_string();
+        d.put_solid(4, None).unwrap();
+        assert!(d.links().named.is_empty());
+        d.put_solid(4, Some(text)).unwrap();
+        assert_eq!(d.links().brushes[&3], [4]);
+        assert_eq!(d.links().named["west"], [3]);
+    }
+
+    #[test]
     fn unchanged_is_identical() {
         let d = Doc::from_text("x.vmf".into(), SAMPLE.into()).unwrap();
         assert_eq!(d.render(), SAMPLE);
@@ -2452,7 +2542,7 @@ mod tests {
     /// Set WF_FOREIGN_VMF to another one; without the file the test says so and passes.
     #[test]
     fn foreign_outputs_round_trip() {
-        let path = std::env::var("WF_FOREIGN_VMF").unwrap_or_else(|_| "C:/rh_sandbox/sbmech/fixtures/ttt_traps.vmf".into());
+        let path = std::env::var("WF_FOREIGN_VMF").unwrap_or_else(|_| "scripts/checks/fixtures/ttt_traps.vmf".into());
         let Ok(text) = std::fs::read_to_string(&path) else {
             eprintln!("foreign_outputs_round_trip: no {path}, skipped");
             return;

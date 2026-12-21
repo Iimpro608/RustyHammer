@@ -1,4 +1,4 @@
-//! «Собрать» for a map that is not the Widows Field working copy: vbsp, vvis and vrad run straight from here
+//! «Собрать» for the open map: vbsp, vvis and vrad run straight from here
 //! with the game, content and compilers of the map's project, into the project's output folder. Nothing is put
 //! into the game. Progress goes into the same job state the build window shows.
 
@@ -2090,16 +2090,6 @@ impl Under {
             ),
         }
     }
-
-    /// The same for a map the generator builds: its shell comes from the generator and is not lowered.
-    pub fn say_generated(&self) -> Option<&'static str> {
-        match self {
-            Under::Lowered(..) => Some(
-                "Земля или вода опущены ниже дна карты. Эту карту собирает генератор, дно здесь не опускается — то, что ниже, в игру не попадёт. Поднимите дно канавы и воду.",
-            ),
-            other => other.say(),
-        }
-    }
 }
 
 struct Piece {
@@ -3834,7 +3824,7 @@ mod tests {
             let dd = crate::doc::Doc::from_text(p.clone(), dug.clone()).unwrap();
             let low = dd.solids().filter_map(|(id, _)| dd.solid(id).map(|t| (id, t))).filter(|(_, t)| crate::brushedit::has_disp(t)).flat_map(|(id, t)| crate::terrain::patches_of(id, t)).map(|p| p.lo[2]).fold(f64::MAX, f64::min);
             let (_, u) = seal_under(&p, dug).unwrap();
-            println!("ground down to {low:.0}: {u:?} -> {:?}", u.say_generated());
+            println!("ground down to {low:.0}: {u:?} -> {:?}", u.say());
         }
     }
 

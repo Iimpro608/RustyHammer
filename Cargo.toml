@@ -4,7 +4,7 @@ version = "0.9.2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Rusty Hammer: a map editor for Source engine maps (VMF)"
-homepage = "https://github.com/Iimpro608"
+homepage = "https://github.com/Iimpro608/RustyHammer"
 build = "build.rs"
 
 [workspace]
@@ -57,6 +57,7 @@ rcgen = { version = "0.14", default-features = false, features = ["ring", "crypt
 [target.'cfg(windows)'.dependencies]
 clipboard-win = "5.4"
 raw-window-handle = "0.6"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading"] }
 
 [profile.dev]
 opt-level = 1

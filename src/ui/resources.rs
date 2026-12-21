@@ -850,6 +850,9 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
             if waiting > 1 {
                 ui.label(theme::faint(format!("ещё ждут: {}", waiting - 1)));
             }
+        });
+        // Отдельной строкой: рядом с «Сохранить» и «Отмена» в узком окне не помещаются.
+        ui.horizontal(|ui| {
             if let Some((m, (_, archived))) = own {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let b = ui

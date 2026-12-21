@@ -542,6 +542,7 @@ pub fn op(world: &mut World, r: DispReq) -> ActionResult {
         "make" => make(world, &r),
         "remove" => remove(world, &r),
         "sew" => sew(world, &r),
+        "wall_make" | "wall_remove" | "wall_seams" | "wall_info" => crate::wallpaint::op(world, &r),
         "power" => {
             let p = r.power.ok_or("power")?;
             if !(2..=4).contains(&p) {

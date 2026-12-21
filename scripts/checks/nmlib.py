@@ -5,13 +5,13 @@ import glob, json, os, shutil, socket, subprocess, sys, time
 import ownport
 
 # WF_NM_SB: a sandbox of one's own
-SB = os.environ.get('WF_NM_SB', 'C:/rh_sandbox')
+SB = os.environ.get('WF_NM_SB', 'C:/Users/user/AppData/Local/Temp/tmp/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad')
 W = SB + '/sbnew'
 SHOTS = W + '/shots'
 MAPS = W + '/maps'
 BUILT = SB + '/newtarget/release/rusty-hammer.exe'
 EXE = W + '/bin/wfnew.exe'
-# each runner checks on its own range, e.g. WF_CHECK_PORTS=27980-27999
+# each agent checks on its own range, e.g. WF_CHECK_PORTS=27980-27999
 _lo, _hi = (int(x) for x in os.environ.get('WF_CHECK_PORTS', '27940-27959').split('-'))
 PORTS = range(_lo, _hi + 1)
 

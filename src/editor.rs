@@ -22,19 +22,10 @@ pub struct Editor {
     /// Bumped on every change, so autosave and the UI know when to look again.
     pub revision: u64,
     pub saved_revision: u64,
-    /// Entities that differ from how this session found them, saved or not ("my edits" together with the edits mark).
+    /// Entities that differ from how this session found them, saved or not ("my edits").
     pub touched: HashSet<u64>,
     /// How this session found each entity it changed, so undoing back to it clears the mark.
     pub found: HashMap<u64, Option<Ent>>,
-    /// The file was written but edits.py did not record it: regeneration still uses the older log.
-    pub unrecorded: Option<String>,
-    /// Brush records (or rec:hash) to drop from the owner edits on the next save.
-    pub forget: Vec<String>,
-    /// Entities with a record in the owner edits that already had one when the map was opened; a record made
-    /// this session counts through `touched`, so an undo past the save takes the thing back off «моё».
-    pub recorded: HashSet<u64>,
-    /// The records found at open; `None` until the first read.
-    pub opened_recorded: Option<HashSet<u64>>,
 }
 
 impl Editor {
@@ -53,13 +44,13 @@ impl Editor {
         }
     }
 
-    /// Something is not yet durable: unwritten changes, or written but not recorded.
+    /// Something is not yet written to the file.
     pub fn needs_save(&self) -> bool {
         // a shared map is saved by its server; this copy is only what this editor sees of it
         if crate::collab::client::shared() {
             return false;
         }
-        self.doc.is_dirty() || self.unrecorded.is_some() || !self.forget.is_empty()
+        self.doc.is_dirty()
     }
 }
 
@@ -96,7 +87,7 @@ pub struct Ents {
     pub roots: HashMap<u64, Entity>,
     pub pick: HashMap<u64, PickInfo>,
     pub layer: HashMap<u64, Layer>,
-    /// Added or changed by the owner: the edits mark from the working copy, or touched this session.
+    /// Added or changed by the owner this session.
     pub mine: HashSet<u64>,
     /// Point entities without a model, drawn as icons.
     pub markers: HashSet<u64>,
@@ -170,8 +161,6 @@ pub struct Group {
     pub solids: Vec<SolidChange>,
     /// A brush stroke's dabs share one step.
     pub stroke: Option<u64>,
-    /// Brush records this step queued for dropping at save.
-    pub forget: Vec<String>,
     /// World keyvalues (the sky): key, before, after.
     pub world: Vec<(String, Option<String>, Option<String>)>,
     /// Keyvalues and outputs of brush entities: id, before, after.
@@ -183,10 +172,17 @@ pub struct Group {
     pub shells: Vec<Shell>,
     /// Groups («Сгруппировать») created atomically by this step (canonical sorted member id lists).
     pub groups: Vec<Vec<u64>>,
+    pub removed_groups: Vec<Vec<u64>>,
+    pub group_names: Vec<crate::assist_edit::Rename>,
     /// Strict atomic ground-size transaction: requires exact server seq and full solid states in Online.
     pub strict_ground_size: bool,
     /// Unique id of a strict step so a server refusal can unwind its exact undo/redo entry.
     pub strict_id: Option<u64>,
+    /// The assistant connection whose step this is (assist.rs); `None` for the person's steps.
+    pub assist_conn: Option<u64>,
+    /// In «Онлайн», the change (its number) this step first went out in: a refusal of that change takes the step
+    /// out of the history.
+    pub net_op: Option<u64>,
 }
 
 static STRICT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -201,7 +197,8 @@ impl Group {
             + self.solids.iter().map(|c| s(&c.before) + s(&c.after) + 48).sum::<usize>()
             + self.heads.iter().map(|(_, a, b)| head(a) + head(b) + 16).sum::<usize>()
             + self.shells.iter().map(|(_, h, r)| head(h) + r.len() + 16).sum::<usize>()
-            + self.groups.iter().map(|ids| ids.len() * std::mem::size_of::<u64>() + 24).sum::<usize>()
+            + self.group_names.iter().map(crate::assist_edit::Rename::bytes).sum::<usize>()
+            + self.groups.iter().chain(&self.removed_groups).map(|ids| ids.len() * std::mem::size_of::<u64>() + 24).sum::<usize>()
     }
 }
 
@@ -434,7 +431,7 @@ pub fn pose_of(e: &Ent) -> crate::model::ModelPose {
 /// Spawns the visual of one model at a transform; returns the root. Used for map props, the placement
 /// preview and catalogue thumbnails.
 pub fn spawn_model(world: &mut World, path: &str, skin: usize, tf: Transform, layers: Option<RenderLayers>) -> Entity {
-    spawn_model_with(world, path, skin, &[], crate::model::ModelPose::Rest, (tf, Visibility::default()), layers)
+    spawn_model_with(world, path, skin, &[], crate::model::ModelPose::Rest, (tf, Visibility::default()), layers, false)
 }
 
 /// [`spawn_model`] in the pose the model will stand in once placed with its default class: a model that can
@@ -446,7 +443,7 @@ pub fn spawn_placed_model(world: &mut World, path: &str, tf: Transform) -> Entit
         return e;
     }
     world.entity_mut(e).despawn();
-    spawn_model_with(world, path, 0, &[], crate::model::ModelPose::Seq0, (tf, Visibility::default()), None)
+    spawn_model_with(world, path, 0, &[], crate::model::ModelPose::Seq0, (tf, Visibility::default()), None, false)
 }
 
 /// [`spawn_model`] with the root's own components given at once, so the root is not moved between
@@ -459,7 +456,9 @@ fn spawn_model_with(
     pose: crate::model::ModelPose,
     root: impl Bundle,
     layers: Option<RenderLayers>,
+    static_prop: bool,
 ) -> Entity {
+    let gpu_only = static_prop && crate::visibility::gpu_only(world);
     world.resource_scope(|world, mut lib: Mut<Lib>| {
         let mut over: Vec<(usize, Handle<WfMaterial>)> = Vec::new();
         world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
@@ -496,7 +495,17 @@ fn spawn_model_with(
             world.entity_mut(root).insert(l.clone());
         }
         for (m, aabb, mat) in parts {
+            // Sorted glass needs the per-view CPU order. A MeshTag for baked lighting
+            // stays per instance, separate from the shared mesh and material handles.
+            let batch = static_prop && world.resource::<Assets<WfMaterial>>().get(&mat)
+                .is_some_and(crate::visibility::instance_material);
             let mut c = world.spawn((Mesh3d(m), MeshMaterial3d(mat), aabb, ChildOf(root)));
+            if batch {
+                c.insert(crate::visibility::StaticPart);
+            }
+            if gpu_only && batch {
+                c.insert(bevy::camera::visibility::NoCpuCulling);
+            }
             if let Some(l) = &layers {
                 c.insert(l.clone());
             }
@@ -512,7 +521,7 @@ fn spawn_ent(world: &mut World, id: u64, e: &Ent) -> Entity {
     let vis = if world.resource::<ViewState>().hidden.contains(&id) { Visibility::Hidden } else { Visibility::default() };
     let bundle = (tf, vis, EntRoot { id }, kind.clone(), EntPose(pose));
     let root = match &kind {
-        Kind::Model { path, skin, mats } => spawn_model_with(world, path, *skin, mats, pose, bundle, None),
+        Kind::Model { path, skin, mats } => spawn_model_with(world, path, *skin, mats, pose, bundle, None, e.class().eq_ignore_ascii_case("prop_static")),
         // drawn as icons over the view; the pick box stands in for the body
         Kind::Marker(_) => world.spawn(bundle).id(),
     };
@@ -538,7 +547,7 @@ fn update_pick(world: &mut World, id: u64, tf: &Transform, kind: &Kind, pose: cr
         let ed = world.resource::<Editor>();
         let cat = world.get_resource::<crate::catalog::Catalog>().filter(|c| c.ready());
         match ed.doc.get(id) {
-            Some(e) => (layers::of(e, cat), e.get(crate::owner::MARK).is_some() || ed.touched.contains(&id) || ed.recorded.contains(&id), crate::modes::thing_of_ent(e), crate::mechcount::backstage(e) || crate::rope::is_node(e)),
+            Some(e) => (layers::of(e, cat), ed.touched.contains(&id), crate::modes::thing_of_ent(e), crate::mechcount::backstage(e) || crate::rope::is_node(e)),
             None => (Layer::Other, false, crate::modes::Thing::Game, false),
         }
     };
@@ -629,43 +638,6 @@ pub fn sync(world: &mut World, id: u64) {
             }
             let root = spawn_ent(world, id, &e);
             world.resource_mut::<Ents>().roots.insert(id, root);
-        }
-    }
-}
-
-/// Reads which entities have a record in the owner edits (the id map edits.py keeps next to the working
-/// copy) and marks them as mine; other documents have none.
-pub fn read_recorded(world: &mut World) {
-    let file = {
-        let paths = &world.resource::<crate::AppPaths>().0;
-        let ed = world.resource::<Editor>();
-        crate::app::recent::same_path(&ed.doc.path, &paths.edit_vmf()).then(|| paths.edit_dir.join(".snapshot.json"))
-    };
-    let ids: HashSet<u64> = file
-        .and_then(|f| std::fs::read_to_string(f).ok())
-        .and_then(|t| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&t).ok())
-        .map(|m| m.keys().filter_map(|k| k.parse().ok()).collect())
-        .unwrap_or_default();
-    let ids: HashSet<u64> = {
-        let mut ed = world.resource_mut::<Editor>();
-        let at_open = ed.opened_recorded.get_or_insert_with(|| ids.clone());
-        ids.intersection(at_open).copied().collect()
-    };
-    let mine: Vec<(u64, bool)> = {
-        let ed = world.resource::<Editor>();
-        let all: HashSet<u64> = ed.recorded.union(&ids).copied().collect();
-        all.into_iter().map(|id| (id, ids.contains(&id) || ed.touched.contains(&id) || ed.doc.get(id).is_some_and(|e| e.get(crate::owner::MARK).is_some()))).collect()
-    };
-    world.resource_mut::<Editor>().recorded = ids;
-    let mut ents = world.resource_mut::<Ents>();
-    for (id, m) in mine {
-        if !ents.pick.contains_key(&id) {
-            continue;
-        }
-        if m {
-            ents.mine.insert(id);
-        } else {
-            ents.mine.remove(&id);
         }
     }
 }
@@ -845,7 +817,7 @@ fn apply_mixed_inner(
     groups: Vec<Vec<u64>>,
     strict_id: Option<u64>,
 ) -> Result<(usize, bool, Vec<u64>), String> {
-    if ents.is_empty() && solids.is_empty() && heads.is_empty() {
+    if ents.is_empty() && solids.is_empty() && heads.is_empty() && groups.is_empty() {
         return Ok((0, false, Vec::new()));
     }
     crate::collab::client::allow_edit(world)?;
@@ -860,12 +832,16 @@ fn apply_mixed_inner(
     let mut groups = groups;
     let wait = crate::collab::client::waiting_for_ids(world);
     let door_infos = crate::modeldoor::preload_infos(world, &ents, &solids, &heads);
+    let wall_links = crate::wallpaint::preload(world, &solids);
+    let held = crate::assist_edit::held(world);
     let mut added_groups: Vec<Vec<u64>> = Vec::new();
     let mut group_res = world.remove_resource::<crate::tools::Groups>();
     let apply_res: Result<(), String> = (|| {
         let mut ed = world.resource_mut::<Editor>();
         crate::ladder::follow(&mut ed.doc, &mut ents);
         crate::modeldoor::follow(&mut ed.doc, &door_infos, &mut ents, &mut solids, &mut heads, &mut groups)?;
+        crate::wallpaint::follow(&mut ed.doc, &wall_links, &mut solids);
+        crate::assist_edit::check_final(&held, &ed.doc, &ents, &solids, &heads, &groups)?;
         if wait { check_existing(&ed.doc, &ents, &solids)?; }
         for (id, after) in ents {
             let before = ed.doc.get(id).cloned();
@@ -1080,26 +1056,6 @@ pub fn apply_world_key_stroke(world: &mut World, label: &str, key: &str, value: 
     Ok(())
 }
 
-/// A step that only queues brush records for dropping at save (or adds them to the step just made).
-pub fn queue_forget(world: &mut World, label: &str, keys: Vec<String>, join_last: bool) {
-    let mut ed = world.resource_mut::<Editor>();
-    let keys: Vec<String> = keys.into_iter().filter(|k| !ed.forget.contains(k)).collect();
-    if keys.is_empty() {
-        return;
-    }
-    ed.forget.extend(keys.iter().cloned());
-    ed.revision += 1;
-    let mut h = world.resource_mut::<History>();
-    match h.undo.last_mut() {
-        Some(g) if join_last => g.forget.extend(keys),
-        _ => {
-            h.redo.clear();
-            h.branch += 1;
-            h.undo.push(Group { label: label.to_string(), forget: keys, ..Default::default() });
-        }
-    }
-}
-
 /// What undo did to the document, to take it back when the rest of the step cannot be applied.
 enum Back {
     Ent(u64, Option<Ent>),
@@ -1133,11 +1089,6 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
             Some(if there { CHANGED } else { GONE }.to_string())
         })
     };
-    // a save already dropped these records from the owner edits: nothing left to take back
-    let blocked = blocked.or_else(|| {
-        let ed = world.resource::<Editor>();
-        (!redo && !g.forget.is_empty() && !g.forget.iter().any(|k| ed.forget.contains(k))).then(|| "правки блоков уже удалены из файла правок при сохранении".to_string())
-    });
     // in shared editing a step goes back only over the things as it left them
     let blocked = blocked.or_else(|| crate::collab::client::undo_refusal(world, &g, redo));
     if let Some(why) = blocked {
@@ -1148,7 +1099,7 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
     }
     let strict_base = (g.strict_ground_size && crate::collab::client::active(world)).then(|| crate::collab::client::current_seq(world));
     let mut head_brushes: Vec<u64> = Vec::new();
-    let mut group_res = if !g.groups.is_empty() {
+    let mut group_res = if !g.groups.is_empty() || !g.removed_groups.is_empty() || !g.group_names.is_empty() {
         Some(world.remove_resource::<crate::tools::Groups>().unwrap_or_default())
     } else {
         None
@@ -1222,13 +1173,10 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
             }
             if let Some(gr) = group_res.as_mut() {
                 before_groups = Some((gr.list.clone(), gr.of.clone()));
-                let changed = if redo {
-                    !gr.add_groups(&ed.doc, &g.groups).is_empty()
-                } else {
-                    gr.remove_groups(&g.groups)
-                };
-                if changed {
-                    crate::tools::persist_groups(gr, &mut ed.doc)?;
+                let (add, remove) = if redo { (&g.groups, &g.removed_groups) } else { (&g.removed_groups, &g.groups) };
+                let changed = gr.remove_groups(remove) | !gr.add_groups(&ed.doc, add).is_empty();
+                if changed || !g.group_names.is_empty() {
+                    crate::tools::persist_named(gr, &mut ed.doc, &g.group_names, redo)?;
                 }
             }
             Ok(())
@@ -1288,22 +1236,7 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
         if redo { h.redo.push(g) } else { h.undo.push(g) }
         return None;
     }
-    {
-        let mut ed = world.resource_mut::<Editor>();
-        if redo {
-            for k in &g.forget {
-                if !ed.forget.contains(k) {
-                    ed.forget.push(k.clone());
-                }
-            }
-        } else {
-            ed.forget.retain(|k| !g.forget.contains(k));
-        }
-        ed.revision += 1;
-    }
-    if !g.forget.is_empty() {
-        world.resource_mut::<crate::brushes::Brushes>().rev += 1;
-    }
+    world.resource_mut::<Editor>().revision += 1;
     let mut sids: Vec<u64> = g.solids.iter().map(|c| c.id).collect();
     sids.extend(head_brushes.into_iter().filter(|id| !g.solids.iter().any(|c| c.id == *id)));
     if !sids.is_empty() {
@@ -1534,10 +1467,6 @@ mod tests {
             saved_revision: 0,
             touched: HashSet::new(),
             found: HashMap::new(),
-            unrecorded: None,
-            forget: Vec::new(),
-            recorded: HashSet::new(),
-            opened_recorded: None,
         });
         let mut h = History::default();
         h.undo.push(g);
@@ -1726,7 +1655,7 @@ mod tests {
     #[test]
     fn history_counts_what_a_step_keeps_of_entities() {
         let h = crate::doc::Head { kv: vec![("classname".into(), "func_detail".into())], conn: "x".repeat(1000) };
-        let g = Group { label: String::new(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new(), heads: vec![(1, h.clone(), h.clone())], cordons: None, shells: vec![(1, h, "y".repeat(500))], groups: Vec::new(), strict_ground_size: false, strict_id: None };
+        let g = Group { label: String::new(), changes: Vec::new(), solids: Vec::new(), stroke: None, world: Vec::new(), heads: vec![(1, h.clone(), h.clone())], cordons: None, shells: vec![(1, h, "y".repeat(500))], groups: Vec::new(), removed_groups: Vec::new(), group_names: Vec::new(), strict_ground_size: false, strict_id: None, assist_conn: None, net_op: None };
         assert!(g.bytes() >= 3500, "{}", g.bytes());
     }
 

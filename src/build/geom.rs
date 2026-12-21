@@ -428,6 +428,12 @@ pub fn face_axes(n: V3) -> (V3, V3) {
     (u, v)
 }
 
+/// World axes on a face that looks along a world axis, else axes in its plane: world axes on a turned wall or
+/// a slope leave the face and stretch the picture.
+pub fn lay_axes(n: V3) -> (V3, V3) {
+    if n.iter().any(|c| c.abs() > 1.0 - 1e-6) { world_axes(n) } else { face_axes(n) }
+}
+
 /// Three points in the plane winding so that the plane faces `n` (Source: (p2-p0)×(p1-p0) is out).
 pub fn oriented(p: [V3; 3], n: V3) -> [V3; 3] {
     let c = cross3(sub3(p[2], p[0]), sub3(p[1], p[0]));
@@ -447,7 +453,7 @@ pub fn piece_sides(pc: &Piece, mat: &dyn Fn(Lab) -> String, along: AlongMap) -> 
         zh = zh.max(pc.hi.at(*p));
     }
     let world = |nrm: V3| {
-        let (u, v) = if nrm[2].abs() > 1e-9 && nrm[2].abs() < 1.0 - 1e-9 { face_axes(nrm) } else { world_axes(nrm) };
+        let (u, v) = lay_axes(nrm);
         ((u, 0.0), (v, 0.0))
     };
     let mut out = Vec::with_capacity(n + 2);
@@ -1213,7 +1219,7 @@ pub fn wall_sides(w: &Wall, cuts: &[EndCut; 2], uoff: f64) -> Result<Vec<Vec<Sid
         _ => None,
     };
     let world = |nrm: V3| {
-        let (u, v) = if nrm[2].abs() > 1e-9 && nrm[2].abs() < 1.0 - 1e-9 { face_axes(nrm) } else { world_axes(nrm) };
+        let (u, v) = lay_axes(nrm);
         ((u, 0.0), (v, 0.0))
     };
     let (zl, zh) = (w.bottom, w.top);
@@ -1249,7 +1255,8 @@ pub fn wall_sides(w: &Wall, cuts: &[EndCut; 2], uoff: f64) -> Result<Vec<Vec<Sid
     }
     let at3 = |e: V2| [w.a[0] + d[0] * e[0], w.a[1] + d[1] * e[0], e[1]];
     let size = 2.0 * (w.len() + (w.top - w.bottom) + w.t) + 1024.0;
-    let jamb_u = world_axes(d3).0;
+    // across the wall's thickness, which lies in every arch face: on a turned wall a world axis does not
+    let jamb_u = if dot3(world_axes(d3).0, n3) >= 0.0 { n3 } else { mul3(n3, -1.0) };
     let mut out = Vec::with_capacity(cut.cells.len() + cut.merlons.len());
     for c in &cut.cells {
         let mut sides = own.clone();

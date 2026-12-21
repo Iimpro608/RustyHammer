@@ -24,6 +24,7 @@ pub enum Cmd {
     ToolMeasure,
     ToolFigure,
     ToolFaces,
+    FaceSync,
     ToolTerrain,
     ToolBuild,
     ToolBlock,
@@ -44,6 +45,8 @@ pub enum Cmd {
     JoinBrushes,
     ReachBrush,
     EdgeStrip,
+    Cover,
+    Taper,
     ToWorld,
     TieEntity,
     Undo,
@@ -72,6 +75,7 @@ pub enum Cmd {
     Copy,
     Cut,
     Paste,
+    PastePlace,
     Delete,
     Group,
     Ungroup,
@@ -95,6 +99,7 @@ pub enum Cmd {
     FencePoints,
     RoadPoints,
     TerrainNew,
+    WallPaint,
     TerrainImage,
     GroundSelect,
     GroundMaterial,
@@ -134,10 +139,13 @@ pub enum Cmd {
     ViewTop,
     ViewFront,
     ViewSide,
+    ViewLayout,
     GridSmaller,
     GridBigger,
     Snap,
     GroundGrid,
+    WorkGrid,
+    BlockSizes,
     Markers,
     Daylight,
     CatalogBig,
@@ -235,9 +243,12 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::JoinBrushes, id: "brush.join", label: "Состыковать блоки: встык, без нахлёста", words: "состыковать стык встык сварка сварить соединить примкнуть подогнать развилка развязка перекрёсток дороги нахлёст обрезать join weld fit junction fork", icon: Icon::Join, need: Need::Sel, keys: &[], hammer: None },
     Def { cmd: Cmd::ReachBrush, id: "brush.reach", label: "Дотянуть блок до другого: вытянуть гранью и поставить встык", words: "дотянуть вытянуть продлить удлинить достать дотянуть до стены упереть примкнуть стык встык extend reach stretch", icon: Icon::Reach, need: Need::Sel, keys: &[], hammer: None },
     Def { cmd: Cmd::EdgeStrip, id: "brush.edge_strip", label: "Полоса вдоль края: тротуар, ограждение, вторая полоса", words: "полоса край вдоль тротуар бордюр ограждение отбойник обочина кайма вторая полоса дорога кромка пешеходная strip edge sidewalk pavement curb barrier border lane", icon: Icon::EdgeStrip, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::Cover, id: "brush.cover", label: "Накрыть сверху: плита по форме выбранных блоков", words: "накрыть крышка колпак плита верх сверху зубец навес козырёк перекрытие закрыть проём кольцо cap cover slab top", icon: Icon::Cover, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::Taper, id: "brush.taper", label: "Сузить кверху: верх блока меньше низа, бока наклонные", words: "сузить скос откос пирамида трапеция цоколь сужение наклон бока усечённая расширить кверху книзу taper batter plinth frustum", icon: Icon::Taper, need: Need::Sel, keys: &[], hammer: None },
     Def { cmd: Cmd::ToWorld, id: "brush.to_world", label: "Блоки в мир", words: "мир worldspawn отвязать move to world", icon: Icon::AlignWorld, need: Need::Sel, keys: &[], hammer: Some(&[ctrl_shift(K::KeyW)]) },
     Def { cmd: Cmd::TieEntity, id: "brush.tie", label: "Блоки в сущность (func_detail)", words: "привязать сущность деталь tie entity func_detail", icon: Icon::Tie, need: Need::Sel, keys: &[], hammer: Some(&[ctrl(K::KeyT)]) },
     Def { cmd: Cmd::ToolTerrain, id: "tool.terrain", label: "Рельеф: лепить землю", words: "рельеф земля холм яма поднять опустить сгладить выровнять шум краска кисть terrain sculpt displacement", icon: Icon::ToolTerrain, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::FaceSync, id: "face.sync", label: "Синхронизировать текстуру", words: "синхронизировать подряд текстура рисунок стыки углы швы без разрывов одним куском обёртка кирпич кладка грани блоки sync wrap texture seams", icon: Icon::ToolFaces, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::ToolFaces, id: "tool.faces", label: "Грани и материал", words: "текстура материал грань стена пол покрасить пипетка texture material face", icon: Icon::ToolFaces, need: Need::Map, keys: &[k(K::KeyG)], hammer: Some(&[shift(K::KeyA)]) },
     Def { cmd: Cmd::ToolBuild, id: "tool.build", label: "Строить: стены и комнаты", words: "стена комната дом постройка пол потолок build wall room", icon: Icon::ToolBuild, need: Need::Map, keys: &[k(K::KeyK)], hammer: None },
     Def { cmd: Cmd::Undo, id: "edit.undo", label: "Отменить", words: "назад undo", icon: Icon::Undo, need: Need::Map, keys: &[ctrl(K::KeyZ)], hammer: None },
@@ -266,6 +277,7 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::Copy, id: "sel.copy", label: "Копировать", words: "буфер copy другая карта", icon: Icon::ClipCopy, need: Need::Sel, keys: &[ctrl(K::KeyC)], hammer: None },
     Def { cmd: Cmd::Cut, id: "sel.cut", label: "Вырезать", words: "буфер cut убрать перенести другая карта", icon: Icon::ClipCut, need: Need::Sel, keys: &[ctrl(K::KeyX)], hammer: None },
     Def { cmd: Cmd::Paste, id: "edit.paste", label: "Вставить у курсора", words: "буфер paste другая карта", icon: Icon::Paste, need: Need::Map, keys: &[ctrl(K::KeyV)], hammer: None },
+    Def { cmd: Cmd::PastePlace, id: "edit.paste_place", label: "Вставить на прежнее место", words: "вставить то же место прежнее место туда же вернуть восстановить на место координаты другая карта копия буфер paste in place", icon: Icon::PastePlace, need: Need::Map, keys: &[ctrl_shift(K::KeyV)], hammer: None },
     Def { cmd: Cmd::Delete, id: "sel.delete", label: "Удалить", words: "убрать стереть delete", icon: Icon::Delete, need: Need::Sel, keys: &[k(K::Delete)], hammer: None },
     Def { cmd: Cmd::Group, id: "sel.group", label: "Сгруппировать", words: "связать group", icon: Icon::Group, need: Need::Sel, keys: &[ctrl(K::KeyG)], hammer: None },
     Def { cmd: Cmd::Ungroup, id: "sel.ungroup", label: "Разгруппировать", words: "развязать ungroup", icon: Icon::Ungroup, need: Need::Sel, keys: &[ctrl_shift(K::KeyG)], hammer: Some(&[ctrl(K::KeyU)]) },
@@ -282,6 +294,7 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::Props, id: "sel.props", label: "Свойства выбранного", words: "карточка параметры properties", icon: Icon::Props, need: Need::Sel, keys: &[], hammer: Some(&[alt(K::Enter)]) },
     Def { cmd: Cmd::Minimap, id: "view.minimap", label: "Карта сверху", words: "миникарта план", icon: Icon::Minimap, need: Need::Map, keys: &[k(K::KeyM)], hammer: None },
     Def { cmd: Cmd::TerrainImage, id: "terrain.image", label: "Рельеф из картинки высот…", words: "рельеф земля картинка высоты карта высот heightmap png raw r16 горы импорт экспорт", icon: Icon::TerrainImage, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::WallPaint, id: "face.wallpaint", label: "Красить эту сторону: мох, грязь поверх стены", words: "красить покрасить сторона стена мох грязь трава пятна швы кладка поверх смесь кисть wall paint moss blend dirt", icon: Icon::WallPaint, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::TerrainNew, id: "terrain.new", label: "Новый рельеф", words: "рельеф земля новая участок холм нарисовать прямоугольник displacement terrain new", icon: Icon::TerrainNew, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::GroundSelect, id: "ground.select", label: "Выбрать всю землю", words: "земля рельеф вся выбрать выделить грунт пол поверхность ground terrain select all", icon: Icon::GroundAll, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::GroundMaterial, id: "ground.material", label: "Материал всей земли…", words: "земля рельеф материал текстура вид трава грязь камень песок покрасить всю сменить ground terrain material texture", icon: Icon::GroundMaterial, need: Need::Map, keys: &[], hammer: None },
@@ -328,10 +341,13 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::ViewTop, id: "view.2d_top", label: "2D-вид сверху", words: "план орто hammer top", icon: Icon::View2dTop, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::ViewFront, id: "view.2d_front", label: "2D-вид спереди", words: "орто front", icon: Icon::View2dFront, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::ViewSide, id: "view.2d_side", label: "2D-вид сбоку", words: "орто side", icon: Icon::View2dSide, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::ViewLayout, id: "view.layout", label: "3D и 2D-виды рядом", words: "раскладка четыре вида план сверху 2d hammer layout", icon: Icon::ViewLayout, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::GridSmaller, id: "view.grid_smaller", label: "Сетка мельче", words: "шаг привязки", icon: Icon::GridSmaller, need: Need::Always, keys: &[k(K::BracketLeft)], hammer: None },
     Def { cmd: Cmd::GridBigger, id: "view.grid_bigger", label: "Сетка крупнее", words: "шаг привязки", icon: Icon::GridBigger, need: Need::Always, keys: &[k(K::BracketRight)], hammer: None },
     Def { cmd: Cmd::Snap, id: "view.snap", label: "Привязка к сетке", words: "snap", icon: Icon::Snap, need: Need::Always, keys: &[], hammer: Some(&[shift(K::KeyW)]) },
     Def { cmd: Cmd::GroundGrid, id: "view.ground_grid", label: "Сетка на земле", words: "сетка размер карты метры границы линии grid", icon: Icon::ViewGrid, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::WorkGrid, id: "view.work_grid", label: "Сетка у курсора", words: "сетка шаг привязка клетки ориентир точка где работаю блок grid snap", icon: Icon::ViewGrid, need: Need::Always, keys: &[], hammer: None },
+    Def { cmd: Cmd::BlockSizes, id: "view.block_sizes", label: "Размеры при работе", words: "размер размеры длина ширина высота габариты метры единицы подписи сдвиг блок фундамент пол вода зона dimensions size", icon: Icon::Measure, need: Need::Always, keys: &[], hammer: None },
     Def { cmd: Cmd::Markers, id: "view.markers", label: "Значки сущностей", words: "значки свет звук иконки markers icons", icon: Icon::ViewMarkers, need: Need::Always, keys: &[], hammer: None },
     Def { cmd: Cmd::Daylight, id: "view.daylight", label: "Править при свете", words: "свет ровный как в игре ночь освещение daylight", icon: Icon::Daylight, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::CatalogBig, id: "view.catalog_big", label: "Каталог крупно", words: "каталог модели плитки большой весь экран catalog", icon: Icon::CatalogBig, need: Need::Map, keys: &[], hammer: None },
@@ -814,6 +830,10 @@ pub fn to_action(world: &mut World, c: Cmd) -> Option<Action> {
         Cmd::Hide => Action::Hide { ids: None },
         Cmd::ShowAll => Action::Show { ids: None },
         Cmd::Duplicate => Action::Duplicate { ids: None, offset: None },
+        Cmd::FaceSync => {
+            let on = world.get_resource::<crate::faces::FaceSel>().is_some_and(|s| s.wrap);
+            Action::Face(crate::faces::FaceReq { op: "wrap".into(), on: Some(!on), ..Default::default() })
+        }
         Cmd::Hollow => Action::Brush(crate::brushes::BrushReq { op: "hollow".into(), ..Default::default() }),
         Cmd::MergeBrushes => Action::Brush(crate::brushes::BrushReq { op: "merge".into(), ..Default::default() }),
         Cmd::SubtractBrush => Action::Brush(crate::brushes::BrushReq { op: "subtract".into(), ..Default::default() }),
@@ -827,6 +847,8 @@ pub fn to_action(world: &mut World, c: Cmd) -> Option<Action> {
                 None => Action::Brush(crate::brushes::BrushReq { op: "edge_strip".into(), side: Some(0), ..Default::default() }),
             }
         }
+        Cmd::Cover => Action::Cover(crate::cover::CoverReq::Open),
+        Cmd::Taper => Action::Taper(crate::taper::TaperReq::Open),
         Cmd::ToWorld => Action::Brush(crate::brushes::BrushReq { op: "to_world".into(), ..Default::default() }),
         Cmd::TieEntity => Action::Brush(crate::brushes::BrushReq { op: "tie".into(), ..Default::default() }),
         Cmd::Copy => Action::Copy { ids: None, brushes: None },
@@ -840,9 +862,9 @@ pub fn to_action(world: &mut World, c: Cmd) -> Option<Action> {
         Cmd::Isolate => Action::Isolate,
         Cmd::SameModel => Action::SelectLike { same_model: true, radius: None, center: None, layers: None, add: false },
         Cmd::InRadius => Action::SelectLike { same_model: false, radius: Some(512.0), center: None, layers: None, add: false },
-        Cmd::Where => Action::Where { ids: Some(sel), model: None, class: None, step: None, select_all: false, clear: false, exact: false, tag: None, site: None, layer: None, expr: None },
-        Cmd::WhereNext => Action::Where { ids: None, model: None, class: None, step: Some(1), select_all: false, clear: false, exact: false, tag: None, site: None, layer: None, expr: None },
-        Cmd::WherePrev => Action::Where { ids: None, model: None, class: None, step: Some(-1), select_all: false, clear: false, exact: false, tag: None, site: None, layer: None, expr: None },
+        Cmd::Where => Action::Where { ids: Some(sel), model: None, class: None, step: None, select_all: false, clear: false, exact: false, tag: None, layer: None, expr: None },
+        Cmd::WhereNext => Action::Where { ids: None, model: None, class: None, step: Some(1), select_all: false, clear: false, exact: false, tag: None, layer: None, expr: None },
+        Cmd::WherePrev => Action::Where { ids: None, model: None, class: None, step: Some(-1), select_all: false, clear: false, exact: false, tag: None, layer: None, expr: None },
         Cmd::Deselect => Action::Select { ids: None, add: false, remove: false, toggle: false, clear: true, min: None, max: None, exact: true },
         Cmd::Minimap => Action::Minimap { show: Some(!world.resource::<crate::minimap::Minimap>().show), refresh: false, path: None },
         Cmd::Night => Action::Env { night: Some(!world.resource::<crate::env::EnvState>().night), sky: None },
@@ -859,9 +881,11 @@ pub fn to_action(world: &mut World, c: Cmd) -> Option<Action> {
                 let sticker = world.get_resource::<crate::ui::UiState>().is_some_and(|u| matches!(u.tool, crate::ui::Tool::Decal));
                 return Some(Action::Assets(crate::content::AssetsReq::PastePicture { png: None, sticker, or_paste: own }));
             }
-            let at = world.get_resource::<crate::ui::UiState>().and_then(|u| u.hit.map(|h| h.0)).map(to_source);
-            Action::Paste { pos: at }
+            // over a flat view the paste lands where its pointer is
+            let at = world.get_resource::<crate::ui::UiState>().and_then(|u| u.flat_point().or_else(|| u.hit.map(|h| to_source(h.0))));
+            Action::Paste { pos: at, in_place: false }
         }
+        Cmd::PastePlace => Action::Paste { pos: None, in_place: true },
         Cmd::Bookmark => Action::Bookmark { save: Some(String::new()), go: None, delete: None },
         // with brushes selected, [ and ] change how much of the building is taken
         Cmd::GridSmaller | Cmd::GridBigger if sel.is_empty() && world.get_resource::<crate::brushes::BrushSel>().is_some_and(|s| s.seed.is_some()) => {
@@ -905,7 +929,7 @@ pub fn counts(world: &World) -> (bool, usize, usize) {
 
 /// The verbs that also work on a brush or mixed selection.
 pub fn brush_verb(c: Cmd) -> bool {
-    matches!(c, Cmd::Delete | Cmd::Duplicate | Cmd::Copy | Cmd::Cut | Cmd::Hide | Cmd::Ground | Cmd::Focus | Cmd::Group | Cmd::Ungroup | Cmd::MirrorX | Cmd::MirrorY | Cmd::MirrorZ | Cmd::AlignXMin | Cmd::AlignXMid | Cmd::AlignXMax | Cmd::AlignYMin | Cmd::AlignYMid | Cmd::AlignYMax | Cmd::AlignZMin | Cmd::SpreadX | Cmd::SpreadY | Cmd::Hollow | Cmd::MergeBrushes | Cmd::SubtractBrush | Cmd::JoinBrushes | Cmd::ReachBrush | Cmd::EdgeStrip | Cmd::ToWorld | Cmd::TieEntity)
+    matches!(c, Cmd::Delete | Cmd::Duplicate | Cmd::Copy | Cmd::Cut | Cmd::Hide | Cmd::Ground | Cmd::Focus | Cmd::Group | Cmd::Ungroup | Cmd::MirrorX | Cmd::MirrorY | Cmd::MirrorZ | Cmd::AlignXMin | Cmd::AlignXMid | Cmd::AlignXMax | Cmd::AlignYMin | Cmd::AlignYMid | Cmd::AlignYMax | Cmd::AlignZMin | Cmd::SpreadX | Cmd::SpreadY | Cmd::Hollow | Cmd::MergeBrushes | Cmd::SubtractBrush | Cmd::JoinBrushes | Cmd::ReachBrush | Cmd::EdgeStrip | Cmd::Cover | Cmd::Taper | Cmd::ToWorld | Cmd::TieEntity)
 }
 
 /// `counts` for one command: the verbs that also work on brushes count both selected entities and brushes.
@@ -914,9 +938,10 @@ pub fn counts_for(world: &World, c: Cmd) -> (bool, usize, usize) {
     if sel == 0 && matches!(c, Cmd::Delete | Cmd::Deselect | Cmd::Copy | Cmd::Cut) && crate::groundsel::selected(world) {
         return (ready, world.resource::<crate::groundsel::GroundSel>().ids.len(), props);
     }
+    let held = if matches!(c, Cmd::Copy) { crate::collab::client::held_copy(world).map_or(0, |(p, b)| p.len() + b.len()) } else { 0 };
     if brush_verb(c) {
         let brushes = world.get_resource::<crate::brushes::BrushSel>().map_or(0, |b| b.ids.len());
-        return (ready, sel + brushes, props);
+        return (ready, sel + brushes + held, props);
     }
     (ready, sel, props)
 }

@@ -4,7 +4,7 @@ an own material picked) and in the card of a made road; and every row's chips li
 usage: road_fit.py   env TER_EXE, TER_SB, TER_PORT"""
 import os, shutil, sys, time
 
-SB = 'C:/rh_sandbox'
+SB = 'C:/Users/user/AppData/Local/Temp/tmp/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad'
 os.environ.setdefault('TER_SB', SB + '/sbmat')
 os.environ.setdefault('TER_PORT', '27945')
 os.environ.setdefault('TER_EXE', SB + '/mattarget/release/rusty-hammer.exe')

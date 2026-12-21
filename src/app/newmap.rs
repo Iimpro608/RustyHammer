@@ -1,6 +1,6 @@
 //! «Новая карта»: a whole map made from nothing. Ground of displacement squares, a sealed sky box around it with
 //! room above, sun, fog, shadows and a spawn on the ground; a project file beside it. The result is an ordinary
-//! VMF, opened in the plain-map mode like any other file.
+//! VMF, opened like any other file.
 
 use std::path::{Path, PathBuf};
 
@@ -648,7 +648,6 @@ pub fn make_with(r: &NewMapReq, vfs: Option<&crate::vfs::Vfs>) -> Result<(PathBu
         path: path.clone(),
         opened: super::time::unix(std::time::SystemTime::now()),
         bytes: text.len() as u64,
-        mode: super::MapMode::Plain.code().into(),
         view: Some(view),
         ..Default::default()
     });

@@ -47,9 +47,9 @@ pub static STOCK: &[(&str, &str)] = &[
 
 const PALETTE: &[[u8; 3]] = &[[120, 190, 110], [220, 170, 90], [150, 140, 210], [110, 110, 150], [190, 130, 100], [230, 210, 140], [90, 150, 170], [110, 200, 210], [90, 170, 240], [200, 120, 170], [240, 150, 200]];
 
-/// The plain-named soundscapes for this map: its own on the working copy, the stock ones elsewhere.
-pub fn kinds(plain: bool) -> &'static [(&'static str, &'static str)] {
-    if plain { STOCK } else { KINDS }
+/// The plain-named soundscapes every install has.
+pub fn kinds() -> &'static [(&'static str, &'static str)] {
+    STOCK
 }
 
 fn known(name: &str) -> Option<(usize, &'static str)> {
@@ -58,8 +58,8 @@ fn known(name: &str) -> Option<(usize, &'static str)> {
 }
 
 /// Kind of a new zone when none was picked: the first plain-named one the content has.
-pub fn default_kind(plain: bool, names: &[String]) -> String {
-    let l = kinds(plain);
+pub fn default_kind(names: &[String]) -> String {
+    let l = kinds();
     l.iter().find(|(k, _)| names.iter().any(|n| n.eq_ignore_ascii_case(k))).unwrap_or(&l[0]).0.to_string()
 }
 
@@ -210,7 +210,7 @@ pub fn op(world: &mut World, r: &WorldReq) -> Option<ActionResult> {
             p[2] += 64.0;
             let name = {
                 let w = world.resource::<WorldUi>();
-                r.scape.clone().or_else(|| w.zone_kind.clone()).unwrap_or_else(|| default_kind(w.plain, w.scape_names.as_deref().unwrap_or_default()))
+                r.scape.clone().or_else(|| w.zone_kind.clone()).unwrap_or_else(|| default_kind(w.scape_names.as_deref().unwrap_or_default()))
             };
             let radius = r.radius.unwrap_or(NEW_RADIUS);
             let e = Ent {
@@ -256,7 +256,7 @@ pub fn state(world: &mut World) -> Value {
         "zones_on": w.zones_on,
         "adding": w.zone_add,
         "kind_for_new": w.zone_kind,
-        "kinds": kinds(w.plain).iter().filter(|(k, _)| w.scape_names.as_ref().is_some_and(|n| n.iter().any(|n| n.eq_ignore_ascii_case(k)))).map(|(k, t)| json!({"name": k, "title": t})).collect::<Vec<_>>(),
+        "kinds": kinds().iter().filter(|(k, _)| w.scape_names.as_ref().is_some_and(|n| n.iter().any(|n| n.eq_ignore_ascii_case(k)))).map(|(k, t)| json!({"name": k, "title": t})).collect::<Vec<_>>(),
         "listening": l.and_then(|l| l.previewing()),
         "selected": sel,
         "count": zs.len(),

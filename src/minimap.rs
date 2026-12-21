@@ -162,19 +162,6 @@ pub fn try_disk(world: &mut World) {
     m.map_file = Some(png);
 }
 
-/// After a save, a picture drawn from the current state matches the file again.
-pub fn on_saved(world: &mut World) {
-    let rev = world.resource::<Editor>().revision;
-    let path = world.resource::<Editor>().doc.path.clone();
-    let m = world.resource::<Minimap>();
-    if m.busy || m.outdated || m.from_disk || m.rendered_rev != Some(rev) {
-        return;
-    }
-    let Some(png) = m.map_file.clone() else { return };
-    let meta = json!({"map": path.display().to_string(), "map_mtime": mtime(&path), "min": [m.min.x, m.min.y], "max": [m.max.x, m.max.y]});
-    let _ = std::fs::write(png.with_extension("json"), meta.to_string());
-}
-
 /// Drops a drawing that never finished, so the next request starts over. The picture on show stays.
 pub fn cancel(world: &mut World) {
     let job = {

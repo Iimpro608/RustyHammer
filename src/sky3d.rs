@@ -32,7 +32,7 @@ const DISC_DIST: f32 = 30000.0;
 const DEFAULT_SPRITE: &str = "sprites/light_glow02_add_noz";
 
 #[derive(Component)]
-struct SkyCam;
+pub(crate) struct SkyCam;
 
 #[derive(Component)]
 struct SkyPart;
@@ -156,7 +156,7 @@ fn build_room(world: &mut World, st: &mut Sky3d) {
                 continue;
             }
             for (k, a) in br.faces(*id).map(|v| v.as_slice()).unwrap_or(&[]) {
-                by_mat.entry((k.0.clone(), k.3)).or_default().append(a);
+                by_mat.entry((k.0.clone(), k.2)).or_default().append(a);
             }
         }
     }

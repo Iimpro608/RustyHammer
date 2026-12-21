@@ -989,16 +989,22 @@ pub struct Index {
 
 pub fn index(doc: &Doc, rev: u64) -> Index {
     let mut ix = Index { rev, ..Default::default() };
-    for (id, h) in doc.heads() {
-        let t = h.get("targetname").unwrap_or("").to_string();
+    doc.visit_heads(|id, kv, subs| {
+        let get = |key: &str| kv.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).map_or("", |(_, v)| v.as_str());
+        let class = get("classname");
+        let t = get("targetname");
         if !t.is_empty() {
             ix.by_name.entry(t.to_ascii_lowercase()).or_default().push(id);
         }
-        ix.info.insert(id, (h.class().to_string(), t, shown_name(&h)));
-        if !h.conn.is_empty() || !shown_name(&h).is_empty() || kind_of(h.class()) != Kind::Other {
-            ix.heads.insert(id, h);
+        let shown = get(NAME_KEY);
+        let shown = if shown.is_empty() { t } else { shown };
+        ix.info.insert(id, (class.to_string(), t.to_string(), shown.to_string()));
+        if !shown.is_empty() || kind_of(class) != Kind::Other || subs.contains("connections") {
+            if let Some(h) = doc.head(id) {
+                ix.heads.insert(id, h);
+            }
         }
-    }
+    });
     ix
 }
 
@@ -1421,7 +1427,7 @@ fn one() -> u8 {
 /// The brushes of an entity and their box (Source).
 pub fn brushes_of(world: &World, id: u64) -> (Vec<u64>, Option<([f64; 3], [f64; 3])>) {
     let ed = world.resource::<Editor>();
-    let ids: Vec<u64> = ed.doc.solids().filter(|(_, o)| o.entity() == Some(id)).map(|(s, _)| s).collect();
+    let ids = ed.doc.links().brushes.get(&id).cloned().unwrap_or_default();
     let b = world.get_resource::<crate::brushes::Brushes>();
     let mut bx: Option<([f64; 3], [f64; 3])> = None;
     for s in &ids {

@@ -40,10 +40,10 @@ pub fn show(ui: &mut egui::Ui, set: &IconSet, current: Option<&Path>, dirty: boo
             if r.clicked() {
                 actions.push(Action::App(crate::app::AppReq::Dialog { kind: crate::app::DialogKind::Open }));
             }
-            if !tabs::keeper() {
+            if !tabs::keeper() && tabs::other_keeper_alive() {
                 ui.add_space(8.0);
-                let r = ui.label(egui::RichText::new("Вкладки открыты в другом окне редактора — здесь только эта карта").color(TEXT_DIM).size(13.0)).on_hover_text(
-                    "Отложенные карты и их несохранённые правки — в первом окне. Здесь можно открыть одну карту; другая откроется вместо неё, с обычным вопросом о сохранении.",
+                let r = ui.label(egui::RichText::new("Второе окно редактора: здесь только одна карта, вкладки — в первом окне").color(theme::WARN).size(13.0)).on_hover_text(
+                    "Отложенные карты и их несохранённые правки — в первом окне. Здесь можно открыть одну карту; другая откроется вместо неё, с вопросом о сохранении. Чтобы работать с вкладками, закройте это окно и откройте карту в первом.",
                 );
                 theme::mark(ui.ctx(), "tab:other_window", r.rect);
             }
